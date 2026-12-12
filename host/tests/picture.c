@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include "video0_aspect.h"
+#include "video0_scale.h"
+
+static struct v0_filter filter;
+static uint8_t src[360][640], dst[1080][1936];
+
+static void check_aspect(unsigned h)
+{
+    struct v0_aspect s = {0};
+    memset(src, 16, sizeof src);
+    for (int i = 0; i < 50; ++i) v0_aspect_update(&s, 0, 5806, h, *src);
+    assert(!s.crop && s.width == 1440);
+    memset(src[h/8], 150, 640 * (h - 2*(h/8)));
+    for (int i = 0; i < 29; ++i) v0_aspect_update(&s, 0, 5806, h, *src);
+    assert(!s.crop);
+    v0_aspect_update(&s, 0, 5806, h, *src);
+    assert(s.crop == h/8 && s.width == 1920);
+    memset(src, 150, sizeof src);
+    for (int i = 0; i < 29; ++i) v0_aspect_update(&s, 0, 5806, h, *src);
+    assert(s.crop);
+    v0_aspect_update(&s, 0, 5806, h, *src);
+    assert(!s.crop && s.width == 1440);
+    v0_aspect_update(&s, 2, 5806, h, *src);
+    assert(!s.crop && s.width == 1920);
+    v0_aspect_update(&s, 1, 5806, h, *src);
+    assert(!s.crop && s.width == 1440);
+    s.evidence = 30;
+    v0_aspect_update(&s, 0, 5865, h, *src);
+    assert(!s.evidence);
+    v0_aspect_update(&s, 0, 5865, 0, NULL);
+    assert(!s.crop && s.width == 1920);
+}
+
+static double pattern(double x, double y)
+{
+    return 125 + 95 * sin(0.61*x + 0.73*y);
+}
+
+static void check_filter(unsigned h, unsigned width)
+{
+    v0_filter_init(&filter, width);
+    unsigned pad = (1920-width)/2;
+    for (unsigned uv = 0; uv < 2; ++uv) {
+#ifdef __aarch64__
+        if (width == 1920) break; /* 3x uses no table on ARM. */
+#endif
+        for (unsigned i = 0; i < width/16; ++i) {
+            struct v0_taps *t = &filter.taps[uv][i];
+            assert(t->offset <= 624);
+            for (int j = 0; j < 16; ++j)
+                assert(t->left[j] < 16 && t->right[j] < 16 && t->weight[j] <= 16);
+        }
+    }
+    /* Cross-check every horizontal output against the pixel-centre formula,
+     * including both clamped ends and alternating UV byte lanes. */
+    for (unsigned uv = 0; uv <= 1; ++uv) {
+        for (int i = 0; i < 640; ++i) src[0][i] = (i*73 + i/7) & 255;
+        v0_horizontal(&filter, src[0], dst[0], uv);
+        int step = 1 + uv;
+        for (unsigned i = 0; i < width; ++i) {
+            double pos = ((i / step) + 0.5) * 640 / width - 0.5;
+            if (pos < 0) pos = 0;
+            if (pos > 640/step-1) pos = 640/step-1;
+            int a = (int)pos * step + (i % step);
+            int b = a + step < 640 ? a + step : a;
+            int w = (int)((pos - (int)pos) * 16 + 0.5);
+            assert(dst[0][i] == ((16-w)*src[0][a] + w*src[0][b] + 8)/16);
+        }
+    }
+    memset(dst, 7, sizeof dst);
+    for (unsigned y = 0; y < h; ++y)
+        for (unsigned x = 0; x < 640; ++x)
+            src[y][x] = (uint8_t)(pattern(x,y)+0.5);
+    v0_resample(&filter,*src,h,0,h,0,1080,0,*dst,1936,NULL,NULL,NULL);
+    double old = 0, now = 0;
+    for (unsigned y = 0; y < 1080; ++y) {
+        assert(dst[y][1920] == 7);
+        if (pad) assert(dst[y][pad-1] == 16 && dst[y][pad+width] == 16);
+        for (unsigned x = 0; x < width; x += 7) {
+            double ideal = pattern((x+0.5)*640/width-0.5, (y+0.5)*h/1080-0.5);
+            old += fabs(ideal - src[y*h/1080][x*640/width]);
+            now += fabs(ideal - dst[y][x+pad]);
+        }
+    }
+    printf("%u -> %u, diagonal luma MAE reduction %.1f%%\n", h,width,100*(1-now/old));
+    assert(now < old*0.5);
+    for (unsigned y = 0; y < h/2; ++y)
+        for (unsigned x = 0; x < 640; ++x) src[y][x] = x%2 ? 211 : 41;
+    v0_resample(&filter,*src,h/2,0,h/2,0,540,1,*dst,1936,NULL,NULL,NULL);
+    for (unsigned y = 0; y < 540; ++y)
+        for (unsigned x = 0; x < 1920; ++x)
+            assert(dst[y][x] == (x < pad || x >= pad+width ? 128 : x%2 ? 211 : 41));
+}
+
+static void check_detail(void)
+{
+    uint8_t in[640], out[640];
+    for (unsigned x = 0; x < 640; ++x) in[x] = 100 + x%4;
+    v0_detail(in, out);
+    assert(memcmp(in, out, sizeof in) == 0);
+    memset(in, 40, 320);
+    memset(in+320, 200, 320);
+    v0_detail(in, out);
+    assert(memcmp(in, out, sizeof in) == 0);
+    /* A blurred edge gains contrast without a halo. */
+    in[319] = 85;
+    in[320] = 155;
+    v0_detail(in, out);
+    assert(out[319] == 73 && out[320] == 167);
+    for (unsigned x = 0; x < 640; ++x) assert(out[x] >= 40 && out[x] <= 200);
+}
+
+int main(void)
+{
+    check_detail();
+    check_aspect(240);
+    check_aspect(288);
+    unsigned heights[] = {180,216,240,288,360};
+    for (int i = 0; i < 5; ++i) {
+        check_filter(heights[i],1440);
+        check_filter(heights[i],1920);
+    }
+    return 0;
+}

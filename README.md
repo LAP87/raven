@@ -1,0 +1,57 @@
+<p align="center">
+  <img src="docs/readme/hero.webp" alt="Raven Analog G3: analog FPV inside your DJI Goggles 3" width="100%">
+</p>
+
+<p align="center">
+  <a href="docs/TRY-ON-TINKERGLASS.md"><img src="https://img.shields.io/badge/Goggles_3-01.00.1600-ed0101?style=for-the-badge" alt="Goggles 3 firmware 01.00.1600"></a>
+  <a href="https://github.com/tinkerglass-org/tinkerglass"><img src="https://img.shields.io/badge/Runs_on-tinkerglass-13181e?style=for-the-badge" alt="Runs on tinkerglass"></a>
+  <a href="NOTICE"><img src="https://img.shields.io/badge/License-AGPL--3.0-13181e?style=for-the-badge" alt="AGPL-3.0-or-later"></a>
+</p>
+
+<p align="center">
+  <b>5.8 GHz analog on the receiver already in your goggles.</b><br>
+  Open <b>ANALOG</b> in <i>Select Aircraft</i>, press <b>5D</b> for the menu. That's it.
+</p>
+
+<br>
+
+## ✦ QuadFusion
+
+All four antennas are combined **coherently** on the radio chip, not switched. The goggles decode
+the picture in fixed-point NEON and put it straight on the video layer under the DJI OSD.
+
+<p align="center">
+  <img src="docs/readme/pipeline.png" alt="Raven pipeline: four antennas, QuadFusion on the Sparrow2, CVBS decode on the goggles, VIDEO0 and the OLED" width="720">
+</p>
+
+## ✦ On the goggles
+
+| Quick menu | Band scan |
+| :---: | :---: |
+| <img src="docs/readme/menu.webp" alt="Quick menu"> | <img src="docs/readme/scan.webp" alt="Scan result with spectrum"> |
+| **Channel grid** | **Receiver · Auto / 4:3 / 16:9** |
+| <img src="docs/readme/grid.webp" alt="Channel grid of all bands"> | <img src="docs/readme/receiver.webp" alt="Receiver settings"> |
+
+<p align="center"><sub>Rendered with Raven's own UI code (<a href="docs/readme/render.py">docs/readme/render.py</a>) · <a href="docs/ui/raven/README.md">more screens</a></sub></p>
+
+## ✦ Try it
+
+```sh
+git clone https://github.com/raven-analog/raven.git && cd raven/host
+pip install ziglang
+python -m raven_analog.tryout doctor
+python -m raven_analog.tryout go F4
+```
+
+A RAM try on top of your tinkerglass: nothing is written to `/system`, a reboot puts everything back.
+Full guide: **[Try Raven](docs/TRY-ON-TINKERGLASS.md)** · deep dive: **[How QuadFusion works](docs/CP-FUSION.md)**
+
+<br>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/logo-dark.png">
+    <img src="docs/readme/logo-light.png" alt="Raven" width="180">
+  </picture><br>
+  <sub>AGPL-3.0-or-later · credits in <a href="NOTICE">NOTICE</a> · background photo by michasager on Pixabay, free for use under the Pixabay Content License</sub>
+</p>

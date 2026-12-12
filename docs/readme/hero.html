@@ -1,0 +1,34 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Raven hero</title><style>
+/* Source of docs/readme/hero.png:
+   chrome --headless --hide-scrollbars --force-device-scale-factor=2 --window-size=1600,680 --screenshot=hero.png hero.html
+   Background: feed.jpg, photo by michasager on Pixabay (Pixabay Content License). */
+*{box-sizing:border-box;margin:0}
+html,body{width:1600px;height:680px;overflow:hidden;background:#0b0e12}
+body{font-family:"Segoe UI",Inter,Helvetica,Arial,sans-serif;color:#fff;position:relative}
+.bg{position:absolute;inset:0;background:url(feed.jpg) center/cover;filter:saturate(1.1) brightness(.9)}
+.shade{position:absolute;inset:0;background:
+  linear-gradient(90deg,#0b0e12 0%,#0b0e12f2 30%,#0b0e1299 52%,#0b0e1200 75%),
+  linear-gradient(0deg,#0b0e12 0%,#0b0e1200 30%)}
+.left{position:absolute;left:84px;top:118px;width:640px}
+.left img{width:560px;display:block}
+.tag{margin-top:40px;font-size:46px;font-weight:700;line-height:1.08;letter-spacing:-1px}
+.tag span{color:#ff2a2a}
+.sub{margin-top:18px;font-size:21px;color:#b8c0cc;line-height:1.45}
+.chips{display:flex;gap:10px;margin-top:30px}
+.chips div{padding:8px 15px;border-radius:999px;background:#ffffff12;border:1px solid #ffffff26;font-size:15px;font-weight:600;color:#e8ecf2;backdrop-filter:blur(6px)}
+.chips div b{color:#ff4040}
+.screen{position:absolute;right:70px;top:92px;width:780px;border-radius:22px;overflow:hidden;
+  box-shadow:0 40px 90px #000c,0 0 0 1px #ffffff2e,0 0 0 9px #05070a,0 0 0 10px #ffffff1a;
+  transform:perspective(1800px) rotateY(-9deg) rotateX(2deg)}
+.screen img{width:100%;display:block}
+.glare{position:absolute;inset:0;background:linear-gradient(115deg,#ffffff1c 0%,#ffffff00 35%)}
+</style></head><body>
+<div class="bg"></div><div class="shade"></div>
+<div class="left">
+ <img src="logo-dark.png" alt="">
+ <div class="tag">Analog FPV,<br><span>inside</span> your Goggles 3.</div>
+ <div class="sub">Four antennas fused into one picture.<br>No module, no extra hardware.</div>
+ <div class="chips"><div><b>4×</b> QuadFusion</div><div>60 fields/s</div><div>5.8 GHz · 7 bands</div></div>
+</div>
+<div class="screen"><img src="menu.webp" alt=""><div class="glare"></div></div>
+</body></html>

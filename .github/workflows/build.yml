@@ -1,0 +1,45 @@
+# Build Raven (QuadFusion on the CP, Goggles 3 1600) and publish downloadable artifacts.
+#
+#   test-and-hook   host tests (incl. the qemu-arm kernel check), the Sparrow2 hook and CP image,
+#                   rk_analogd. Artifact "s2-hooks-and-daemon".
+#
+# The tinkerglass package is built locally (python -m raven_analog.tryout build), see AGENTS.md.
+name: build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  test-and-hook:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Toolchains
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm qemu-user
+          python -m pip install -q numpy pytest ziglang
+      - name: Host tests
+        run: python -m pytest -q host/tests
+      - name: Sparrow2 hook and CP image
+        run: |
+          bash s2/build.sh
+          ls -l build
+      - name: rk_analogd
+        run: bash device/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: s2-hooks-and-daemon
+          path: |
+            build/*.bin
+            build/rk_analogd
+          if-no-files-found: error
+

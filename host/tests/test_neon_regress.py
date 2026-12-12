@@ -1,0 +1,345 @@
+"""#23 regression: shared FM_S8 inputs through the decoder's stream API, and the SIMD audit."""
+import hashlib
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from raven_analog import neon_regress as nr
+
+
+@pytest.mark.parametrize("pal", [False, True])
+@pytest.mark.parametrize("disturbance", ["random", "pairs", "ramp"])
+def test_porch_errors_do_not_brighten_whole_rows(tmp_path, monkeypatch, pal, disturbance):
+    """Disturb only blanking, keeping active picture samples identical."""
+    monkeypatch.setattr(nr, "BARS", [(50.0, 0.0, 0.0)] * 7)
+    signal = nr.composite(pal, 6, box=False)
+    starts = nr.line_starts(pal, 6)
+    if disturbance == "ramp":
+        # Long enough to pull a rolling median off target and leave a decaying band.
+        affected = starts.reshape(6, -1)[:, 80:96].flat
+    elif disturbance == "pairs":
+        # Repeated pairs defeat a three-line median even on a clean signal.
+        affected = starts.reshape(6, -1)[:, [80, 81, 118, 119]].flat
+    else:
+        affected = starts[np.random.default_rng(42).random(len(starts)) < 0.055]
+    for start in affected:
+        signal[start + int(5e-6 * nr.FS):start + int(8.8e-6 * nr.FS)] -= 0.01 if disturbance == "random" else 0.02
+    src, dump = tmp_path / "grey.fm8", tmp_path / "rows.bin"
+    nr.to_fm_s8(signal).tofile(src)
+    subprocess.run([nr.build_host(tmp_path), f"in={src}", f"dump={dump}",
+                    "color=1", "std=pal" if pal else "std=ntsc"], check=True)
+    rows = np.fromfile(dump, dtype="<u4").reshape(-1, 642)
+    active = (rows[:, 0] > 1) & (rows[:, 1] > 15) & (rows[:, 1] < 220)
+    levels = (rows[active, 32:602] & 255).mean(axis=1)
+    assert len(levels) >= 800
+    if disturbance != "random":
+        assert np.max(abs(levels - np.median(levels))) <= 1
+    assert levels.std() < 0.5
+    assert np.percentile(abs(levels - np.median(levels)), 99) <= 1
+
+
+def test_inputs_are_deterministic():
+    a = [hashlib.sha256(c.data.tobytes()).hexdigest() for c in nr.make_cases()]
+    b = [hashlib.sha256(c.data.tobytes()).hexdigest() for c in nr.make_cases()]
+    assert a == b and len(set(a)) == len(a)
+
+
+def test_decoder_regression_on_this_pc():
+    """The golden output, edges against the true line starts, the same output however the stream
+    is cut (whole, uneven and small blocks, gaps), queued decoding and repeatability."""
+    rep = nr.host()
+    assert rep["problems"] == []
+    for name in ("bars_ntsc", "bars_pal", "fade_pal", "clip_ntsc"):
+        assert rep["cases"][name]["split7/gaps"]["fields"] >= 5
+
+
+def _case_file(tmp_path, case):
+    path = tmp_path / f"{case.name}.fm8"
+    case.data.view("uint8").tofile(path)
+    return path
+
+
+def test_golden_output_is_complete_and_matches_the_cases():
+    """Phase C4: the recorded output covers every case, whole and with gaps, and says what the
+    cases promise (lock, colour, standard)."""
+    g = nr.golden()
+    for case in nr.make_cases():
+        for tag in ("whole", "gaps"):
+            r = g[f"{case.name}/{tag}"]
+            assert len(r["nv12"]) == len(r["fields"]) and all(r["nv12"]), (case.name, tag)
+            if case.locks:
+                assert r["summary"]["synced"] == "1" and len(r["fields"]) >= case.fields - 1, (case.name, tag)
+                assert r["summary"]["std"] == ("pal" if "pal" in case.name else "ntsc"), (case.name, tag)
+            else:
+                assert r["summary"]["synced"] == "0", (case.name, tag)
+            if case.colored:
+                assert all(color for _rows, color, _h in r["fields"]), (case.name, tag)
+
+
+def test_a_wrong_edge_or_pixel_breaks_the_golden_check(tmp_path):
+    """The golden check must catch a changed decoder: one field hash, one NV12 hash, the edges
+    and the summary are each compared."""
+    case = [c for c in nr.make_cases() if c.name == "bars_ntsc"][0]
+    plan = {"split": 0}
+    g = nr.golden()["bars_ntsc/whole"]
+    r = {"fields": [tuple(f) for f in g["fields"]], "summary": dict(g["summary"])}
+    nv = {"nv12": list(g["nv12"])}
+    assert nr.golden_problems(case, plan, r, nv, g["edges_sha256"]) == []
+    bad = dict(r, fields=[*r["fields"][:-1], (240, 240, "0" * 16)])
+    assert nr.golden_problems(case, plan, bad)
+    assert nr.golden_problems(case, plan, r, {"nv12": [*nv["nv12"][:-1], "0" * 16]})
+    assert nr.golden_problems(case, plan, r, nv, "0" * 64)
+    assert nr.golden_problems(case, plan, dict(r, summary=dict(r["summary"], hsync="1")))
+
+
+@pytest.mark.parametrize("split", [0, 7])
+def test_auto_standard_detects_pal_and_keeps_ntsc(tmp_path, split):
+    """#21: with set-std auto the stream decoder switches to PAL from the field length (it used to
+    stay NTSC: the NTSC line clock wraps at 263, so a PAL V-sync never came above line 285), keeps
+    decoding with colour, and NTSC inputs stay NTSC."""
+    exe = nr.build_host(tmp_path)
+    for case in nr.make_cases():
+        if case.name not in ("bars_pal", "fade_pal", "bars_ntsc", "clip_ntsc"):
+            continue
+        case.std = "auto"
+        r = nr.run_local(exe, case, {"split": split}, _case_file(tmp_path, case))
+        want = "pal" if "pal" in case.name else "ntsc"
+        assert r["summary"]["std"] == want, case.name
+        assert len(r["fields"]) >= 4, case.name
+        if case.name.startswith("bars"):
+            assert any(color for _rows, color, _hash in r["fields"]), case.name
+
+
+def test_noise_is_shown_as_static_and_does_not_lock(tmp_path):
+    """#18: with no carrier the decoder draws the noise (static) on its flywheel instead of
+    blanking every line, and never claims a lock."""
+    exe = nr.build_host(tmp_path)
+    case = [c for c in nr.make_cases() if c.name == "noise"][0]
+    r = nr.run_local(exe, case, {"split": 0}, _case_file(tmp_path, case))
+    full = r["fields"][:-1]           # the input ends mid-field
+    assert len(full) >= 8 and all(rows >= 230 for rows, _c, _h in full)   # free-running flywheel
+    assert r["summary"]["synced"] == "0"
+
+
+@pytest.mark.parametrize("name", ["noise", "bars_ntsc"])
+def test_a_long_running_stream_counts_real_fields_only(tmp_path, name):
+    """#18 (goggles, 2026-12-11): the sync stage kept the H-sync edge as a float stream index.
+    Past 2^24 samples (~1.1 s) a float no longer holds every sample; ~70 s in its round-up could
+    put the edge after `now`, the unsigned difference wrapped and the flywheel then ended a line
+    on every 4-sample group: 3,000-25,000 "fields"/s on noise and on video. lead= starts the
+    stream 1.1e9 samples (~72 s) in; the fields counted after it must be the input's own."""
+    exe = nr.build_host(tmp_path)
+    case = [c for c in nr.make_cases() if c.name == name][0]
+    path = _case_file(tmp_path, case)
+    lead = 1_100_000_000
+    ref = nr.run_local(exe, case, {"split": 0}, path)
+    got = nr.run_local(exe, case, {"split": 0, "lead": lead}, path)
+    lead_fields = lead / (15_360_000 / 15734.2657 * 263)    # the flywheel's fields over the gap
+    extra = int(got["summary"]["frames"]) - int(ref["summary"]["frames"]) - lead_fields
+    assert abs(extra) <= 3, (name, ref["summary"]["frames"], got["summary"]["frames"], lead_fields)
+    assert abs(len(got["fields"]) - len(ref["fields"])) <= 2, name
+
+
+def test_output_does_not_depend_on_block_size_ring_or_decode_thread(tmp_path):
+    """#21 F11 / C3: the sync stage carries a 4-sample group cut by a block boundary into the next
+    block, and a ring slot is reused only once no line needs it (the harness overwrites it at
+    once), so 37-, 701- and 4097-sample blocks, random sizes, small rings, the queued decode and
+    the decode thread give exactly the fields of whole blocks, also across gaps (one of them 3
+    samples). Blocks under ~16 samples are not supported: the decoder's 64-entry block map then
+    cannot hold one line (the hook sends 32736-sample blocks)."""
+    exe = nr.build_host(tmp_path)
+    for case in nr.make_cases():
+        if case.name not in ("bars_ntsc", "fade_pal"):
+            continue
+        path = _case_file(tmp_path, case)
+        for extra in ({}, {"gaps": nr.gaps_for(case)}):
+            ref = nr.run_local(exe, case, {"split": 0, **extra}, path)["fields"]
+            assert len(ref) >= 5
+            for plan in ({"blk": 37, "ring": 1024}, {"blk": 701, "ring": 160},
+                         {"blk": 4097, "ring": 16}, {"split": 5, "async": 2, "blk": 4000, "ring": 128},
+                         {"split": 3, "async": 1, "blk": 700, "ring": 160}):
+                got = nr.run_local(exe, case, {"split": 0, **plan, **extra}, path)
+                assert got["fields"] == ref, (case.name, plan, extra)
+
+
+def test_decoder_writes_the_same_nv12_rows_as_the_packed_path(tmp_path):
+    """Phase B: with an NV12 target the decoder writes luma and chroma rows straight into the
+    field (no packed fb, no copy in the sink). Per field the rows equal what the daemon's sink
+    made from the packed rows before Phase B: the same luma bytes, pixel-pair chroma averaged over
+    the field's even/odd row pair. Across uneven blocks, known gaps (rows whose partner is missing
+    carry their own chroma), the queued decode and the decode thread."""
+    exe = nr.build_host(tmp_path)
+    for case in nr.make_cases():
+        path = _case_file(tmp_path, case)
+        gaps = nr.gaps_for(case)
+        for plan in ({"split": 0}, {"split": 7, "gaps": gaps}, {"split": 0, "blk": 700, "async": 1},
+                     {"split": 7, "gaps": gaps, "async": 2}):
+            ref = nr.run_local(exe, case, plan, path)
+            got = nr.run_local(exe, case, {**plan, "out": "nv12"}, path)
+            assert [f[:2] for f in got["fields"]] == [f[:2] for f in ref["fields"]], (case.name, plan)
+            assert got["nv12"] == ref["nv12"] and all(ref["nv12"]), (case.name, plan)
+
+
+def test_sync_edges_sit_on_the_true_line_starts(tmp_path):
+    """Phase C2 sync stage against the generated line starts: on clean bars and on clipped video
+    every edge within SYNC_EDGE_TOLERANCE samples; on the fading channel no more off than
+    EDGE_OFF_MAX_PCT; and a deliberately late edge would be caught."""
+    exe = nr.build_host(tmp_path)
+    for case in nr.make_cases():
+        if case.name not in nr.EDGE_OFF_MAX_PCT:
+            continue
+        e = tmp_path / f"{case.name}.edges"
+        nr.run_local(exe, case, {"split": 0, "edges": str(e)}, _case_file(tmp_path, case))
+        edges = nr.read_edges(e)
+        rep, problems = nr.edge_problems(case, {"split": 0}, edges)
+        assert problems == [] and rep["edges"] > 1500, (case.name, rep)
+        late = {k: (v + 3 if v is not None else None) for k, v in edges.items()}
+        assert nr.edge_problems(case, {"split": 0}, late)[1], case.name
+
+
+def _a53_object(tmp_path, name, extra):
+    """The decoder as a Cortex-A53 object: with the NDK as the release build does, else with zig."""
+    obj = tmp_path / f"{name}.o"
+    try:
+        cmd = [str(nr.ndk_clang()), "--target=aarch64-linux-android28", *nr.A53]
+    except SystemExit:
+        cmd = [sys.executable, "-m", "ziglang", "cc", "-target", "aarch64-linux-musl", "-mcpu=cortex_a53",
+               "-O2", "-fno-math-errno"]
+    r = subprocess.run([*cmd, *extra, "-c", f"-I{nr.OPENDJI}", f"-I{nr.DEVICE}",
+                        str(nr.DEVICE / "rk_cvbs_demod.c"), "-o", str(obj)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    return obj
+
+
+def test_reference_build_is_really_scalar_and_neon_build_is_not(tmp_path):
+    """The plain-C reference must contain no vector instructions (else the comparison compares
+    NEON with NEON); the release build must contain the hand-written NEON paths."""
+    if not nr.objdump():
+        pytest.skip("llvm-objdump not installed")
+    neon_obj, ref_obj = _a53_object(tmp_path, "neon", []), _a53_object(tmp_path, "ref", nr.REF)
+    simd = {f["name"]: f["simd"] for f in nr.audit(neon_obj)}
+    # the FM_S8 -> Q12 conversion with its declick (rk_fx_q12, inlined into the sync stage in
+    # rk_cvbs_feed) and the pixel stage (rk_line_decode_fx, inlined into rk_line_finish)
+    assert simd["rk_cvbs_feed"] > 0 and simd["rk_line_finish"] > 0
+    # the fused click check: 16-wide |code|, compare, any-click test
+    assert {"abs", "cmhs", "umaxv"} <= nr.mnemonics(neon_obj, "rk_cvbs_feed")
+    assert not {"abs", "cmhs", "umaxv"} & nr.mnemonics(ref_obj, "rk_cvbs_feed")
+    # the reference has no SIMD arithmetic at all, only block copies / zeroing on q registers
+    assert {f["name"]: f["simd"] for f in nr.audit(ref_obj) if f["simd"]} == {}
+
+
+def test_q12_declick_matches_a_reference(tmp_path):
+    """rk_fx_q12 (FM_S8 -> Q12 radians with the fused click check) against a Python model: random
+    codes with clicks and -128, both FM signs, lengths around the 8- and 16-sample NEON blocks,
+    declick on/off. The click table must also be a threshold (every |code| from first_click up is
+    a click, none below), which the NEON fast skip relies on."""
+    import ctypes
+    import numpy as np
+    shim = tmp_path / "declick.c"
+    shim.write_text('#include "rk_cvbs_demod.c"\n'
+                    'static fm_cvbs_demod_t d;\n'
+                    'int setup(void) { fm_cvbs_init(&d, 15360000, 1); rk_fx_tables(&d, 15360000, 0);'
+                    ' return TX.first_click; }\n'
+                    'int clk(int b) { return TX.clk[b]; }\n'
+                    'void run(const uint8_t *p, int16_t *q, int n, int sgn, int dc, int32_t *last)\n'
+                    '{ rk_fx_q12(p, q, n, sgn, dc, last); }\n', encoding="utf-8")
+    dll = tmp_path / "declick.dll"
+    subprocess.run([sys.executable, "-m", "ziglang", "cc", "-shared", "-O2", f"-I{nr.DEVICE}", f"-I{nr.OPENDJI}",
+                    str(shim), "-o", str(dll)], check=True)
+    lib = ctypes.CDLL(str(dll))
+    first = lib.setup()
+    assert 0 < first <= 128
+    clicks = [bool(lib.clk(b)) for b in range(256)]
+    assert clicks == [abs(b - 256 if b > 127 else b) >= first for b in range(256)]
+    rng = np.random.default_rng(23)
+    for n in (0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 1000):
+        for sgn in (25939, -25939):
+            for dc in (0, 1):
+                codes = rng.integers(-128, 128, n).astype(np.int8)
+                codes[rng.random(n) < 0.8] //= 8            # mostly quiet, some clicks
+                if n > 5:
+                    codes[5] = -128
+                conv = ((codes.astype(np.int32) * sgn + 128) >> 8).astype(np.int16)
+                want, last = conv.copy(), -7
+                if dc:
+                    for k in range(n):
+                        if clicks[int(codes[k]) & 255]:
+                            want[k] = last
+                        else:
+                            last = int(want[k])
+                elif n:
+                    last = int(want[-1])
+                got, got_last = np.zeros(n, np.int16), ctypes.c_int32(-7)
+                lib.run(codes.view(np.uint8).ctypes.data_as(ctypes.c_void_p),
+                        got.ctypes.data_as(ctypes.c_void_p), n, sgn, dc, ctypes.byref(got_last))
+                assert np.array_equal(got, want), (n, sgn, dc)
+                assert got_last.value == last, (n, sgn, dc)
+
+
+def test_compare_dumps_sees_rounding_and_missing_rows():
+    """The device check's row comparison (release build vs plain C)."""
+    import numpy as np
+    def dump(rows):
+        return np.array([[f, r, *px] for f, r, px in rows], dtype=np.uint32).tobytes()
+    px = [0x00808010 + i for i in range(640)]
+    off = list(px)
+    off[5] += 1 << 8                       # U one code higher
+    a = dump([(0, 0, px), (0, 1, px)])
+    assert nr.compare_dumps(a, a) == {"rows": 2, "rows_only_one_side": 0, "rows_differ": 0, "max_code_diff": 0}
+    assert nr.compare_dumps(a, dump([(0, 0, px), (0, 1, off)]))["max_code_diff"] == 1
+    assert nr.compare_dumps(a, dump([(0, 0, px)]))["rows_only_one_side"] == 1
+
+
+def _bar_colour(exe, tmp_path, pal, burst_scale, acc=1):
+    """Colour strength of the 75 % bars as a share of their correct Cb/Cr, and the largest hue
+    error (degrees), with the burst and the chroma both at burst_scale x nominal."""
+    import math
+    from raven_analog.fmrec import read_dump
+    src = tmp_path / "bars.fm8"
+    src.write_bytes(nr.to_fm_s8(nr.composite(pal, 8, burst_ire=20.0, cscale=burst_scale)).tobytes())
+    dump = tmp_path / "bars.dump"
+    subprocess.run([str(exe), f"in={src}", "color=1", "std=" + ("pal" if pal else "ntsc"), f"acc={acc}",
+                    f"dump={dump}"], check=True, capture_output=True)
+    d = read_dump(dump.read_bytes())
+    px = np.array([d[sorted(d)[5]][r] for r in range(30, 60)])
+    share, hue = [], []
+    for i, c in enumerate([(1, 1, 0), (0, 1, 1), (0, 1, 0), (1, 0, 1), (1, 0, 0), (0, 0, 1)], 1):
+        seg = px[:, int((i + .3) * 640 / 7):int((i + .7) * 640 / 7)]
+        cb = np.median(((seg >> 8) & 255).astype(int)) - 128
+        cr = np.median(((seg >> 16) & 255).astype(int)) - 128
+        r, g, b = (0.75 * v for v in c)
+        y = 0.299 * r + 0.587 * g + 0.114 * b
+        ecb, ecr = 224 * (b - y) / 1.772, 224 * (r - y) / 1.402
+        share.append(math.hypot(cb, cr) / math.hypot(ecb, ecr))
+        hue.append(abs((math.degrees(math.atan2(cr, cb) - math.atan2(ecr, ecb)) + 180) % 360 - 180))
+    return float(np.mean(share)), max(hue)
+
+
+def test_colour_ntsc_bars_have_their_level_and_a_weak_burst_keeps_colour(tmp_path):
+    """ACC + phase colour killer (cvbs_acc=1): bars at a nominal burst come out at their level,
+    a burst at 0.4x nominal (what an FM link often leaves) still in colour, hue right. The old
+    path (acc=0) killed colour below ~0.95x and gave 0.6x of the level."""
+    exe = nr.build_host(tmp_path)
+    for scale, lo, hi in ((1.0, 0.9, 1.1), (0.7, 0.9, 1.1), (0.4, 0.75, 1.1)):
+        share, hue = _bar_colour(exe, tmp_path, False, scale)
+        assert lo <= share <= hi, (scale, share)
+        assert hue < 10.0, (scale, hue)
+    share, _ = _bar_colour(exe, tmp_path, False, 0.7, acc=0)
+    assert share == 0.0
+
+
+def test_colour_noise_stays_grey(tmp_path):
+    from raven_analog.fmrec import read_dump
+    exe = nr.build_host(tmp_path)
+    src = tmp_path / "noise.fm8"
+    src.write_bytes(np.random.default_rng(1).integers(-127, 128, 15360000 // 2, dtype=np.int8).tobytes())
+    dump = tmp_path / "noise.dump"
+    subprocess.run([str(exe), f"in={src}", "color=1", f"dump={dump}"], check=True, capture_output=True)
+    d = read_dump(dump.read_bytes())
+    px = np.array([d[f][r] for f in d for r in d[f]])
+    coloured = np.mean(np.any((((px >> 8) & 255) != 128) | (((px >> 16) & 255) != 128), axis=1))
+    assert coloured < 0.02, coloured

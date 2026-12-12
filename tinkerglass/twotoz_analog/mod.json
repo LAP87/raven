@@ -1,0 +1,144 @@
+{
+  "schema": 2,
+  "id": "twotoz_analog",
+  "name": "Twotoz-Analog",
+  "version": "0.1.00",
+  "summary": "Standalone Native DJI UI, Band Search & VIDEO0 analog receiver for DJI Goggles 3.",
+  "description": "QuadFusion on Sparrow2 CP, FM demodulation on Sparrow2 AP and CVBS decode on E3T. Experimental RAM build for Goggles 3 fw 01.00.1600.",
+  "authors": [
+    "Twotoz"
+  ],
+  "license": "AGPL-3.0-or-later",
+  "links": {
+    "source": "https://github.com/raven-analog/raven"
+  },
+  "requires": [
+    "core.menu",
+    "core.display"
+  ],
+  "default": false,
+  "capabilities": [
+    "Adds ANALOG to the stock Select Aircraft menu (with armed-aircraft guard)",
+    "Presents QuadFusion analog video on VIDEO0 beneath the original DJI OSD and menus",
+    "Supports native DJI DVR recording and Album playback pause while analog is active",
+    "Runs the bundled daemon with a prepared Sparrow receiver and restores digital on exit"
+  ],
+  "assets": [
+    "assets/NOTICE",
+    "assets/tile.rgba",
+    "assets/icon.rgba",
+    "assets/raven_logo.rgba",
+    "assets/rk_s2_hook_g3_1600_fm_quad.bin",
+    "assets/rk_cp_fusion_g3_1600.bin"
+  ],
+  "build": {
+    "preload": {
+      "src": [
+        "native_ui/*.c"
+      ],
+      "include": [
+        "native_ui"
+      ]
+    },
+    "bins": {
+      "analog_view": {
+        "src": [
+          "analog_view.c",
+          "ui/raven_ui.c"
+        ],
+        "include": [
+          "receiver/s2"
+        ],
+        "use": [
+          "ui"
+        ],
+        "libs": [
+          "dl",
+          "m"
+        ]
+      },
+      "analog_channels": {
+        "src": [
+          "analog_channels.c",
+          "ui/raven_ui.c"
+        ],
+        "use": [
+          "ui"
+        ],
+        "libs": [
+          "m"
+        ]
+      },
+      "rk_analogd": {
+        "src": [
+          "receiver/device/rk_analogd.c",
+          "receiver/device/rk_cvbs_demod.c"
+        ],
+        "cflags": [
+          "-ffreestanding",
+          "-fno-builtin",
+          "-fno-stack-protector",
+          "-mno-outline-atomics",
+          "-nostdlib",
+          "-Wl,-e,_start,-no-pie",
+          "-static",
+          "-Wno-unused-command-line-argument"
+        ]
+      }
+    }
+  },
+  "menu": [
+    {
+      "label": "Band Search & Channels",
+      "subtitle": "Scan 5.8 GHz, pick band/channel & options",
+      "icon": "assets/icon.rgba",
+      "run": "analog_channels",
+      "args": [],
+      "priority": 299
+    },
+    {
+      "label": "QuadFusion",
+      "subtitle": "CP fusion, AP demodulation, E3T decode",
+      "icon": "assets/icon.rgba",
+      "run": "analog_view",
+      "args": [
+        "--freq",
+        "5865"
+      ],
+      "priority": 300
+    },
+    {
+      "label": "Return to O4",
+      "subtitle": "Stop analog and restore stock digital",
+      "icon": "assets/icon.rgba",
+      "run": "analog_view",
+      "args": [
+        "stop"
+      ],
+      "priority": 302
+    },
+    {
+      "label": "Scan Now",
+      "subtitle": "Start a 5.8 GHz scan and show the results",
+      "icon": "assets/icon.rgba",
+      "run": "analog_channels",
+      "args": [
+        "--scan"
+      ],
+      "priority": 298
+    },
+    {
+      "label": "Receiver Status",
+      "subtitle": "Show decoder performance, stream gaps and errors",
+      "icon": "assets/icon.rgba",
+      "run": "analog_channels",
+      "args": [
+        "--status"
+      ],
+      "priority": 303
+    }
+  ],
+  "firmware": [
+    "01.00.1600"
+  ]
+}

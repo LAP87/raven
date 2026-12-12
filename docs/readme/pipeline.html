@@ -1,0 +1,81 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Raven pipeline</title><style>
+/* Source of docs/readme/pipeline.png:
+   chrome --headless --hide-scrollbars --force-device-scale-factor=2 --window-size=1000,1060 --screenshot=pipeline.png pipeline.html */
+*{box-sizing:border-box;margin:0}
+body{width:1000px;background:#0d1014;font-family:"Segoe UI",Inter,Helvetica,Arial,sans-serif;color:#e9ecf1;padding:40px 44px 34px}
+.head{display:flex;align-items:baseline;justify-content:space-between}
+h1{font-size:32px;font-weight:700;letter-spacing:-.4px}
+h1 i{font-style:normal;color:#ed0101}
+.sub{color:#8b93a1;font-size:16px;margin:6px 0 26px}
+.ant{display:flex;gap:12px;margin-bottom:8px}
+.ant div{flex:1;text-align:center;background:#161b22;border:1px solid #ffffff14;border-radius:10px;padding:9px 0;font-size:14px;color:#b9c0cc}
+.ant div b{color:#fff}
+.grp{border-radius:18px;padding:16px 18px 18px;position:relative}
+.tag{font-size:12.5px;font-weight:700;letter-spacing:1.5px;text-transform:uppercase;margin-bottom:12px;display:flex;justify-content:space-between}
+.tag span{font-weight:500;letter-spacing:.3px;text-transform:none;opacity:.8}
+.s2{background:#121c2e;border:1px solid #284270}.s2 .tag{color:#74a9ff}
+.cpu{background:#14221a;border:1px solid #2e5a3b}.cpu .tag{color:#6fdc8c}
+.disp{background:#271e14;border:1px solid #6a4a22}.disp .tag{color:#ffb35c}
+.row{display:flex;gap:12px;align-items:stretch}
+.row .box{flex:1}
+.box{background:#0d1014d9;border:1px solid #ffffff1c;border-radius:12px;padding:11px 14px;text-align:center}
+.box.key{border-color:#ed010199;box-shadow:0 0 0 1px #ed010133 inset}
+.box b{display:block;font-size:18px;font-weight:650}
+.box span{display:block;font-size:13.5px;color:#9ba3b3;margin-top:3px;line-height:1.35}
+.box em{font-style:normal;color:#ff6b6b;font-weight:600}
+.chev{display:flex;align-items:center;color:#5d6577;font-size:20px}
+.arrow{text-align:center;color:#5d6577;font-size:20px;line-height:24px;height:24px}
+.link{text-align:center;color:#8b93a1;font-size:13px;margin:4px 0}
+.link b{color:#e9ecf1;font-weight:600}
+.stat{display:flex;gap:12px;margin-top:22px}
+.stat div{flex:1;background:#151a21;border:1px solid #ffffff14;border-radius:12px;padding:10px 14px}
+.stat b{font-size:21px;display:block}.stat span{font-size:13px;color:#8b93a1}
+.foot{display:flex;justify-content:space-between;color:#646c7c;font-size:13px;margin-top:18px}
+</style></head><body>
+<div class="head"><h1><i>RA</i>VEN · video pipeline</h1></div>
+<div class="sub">5.8 GHz analog FPV on DJI Goggles 3, from four antennas to the OLED</div>
+
+<div class="ant"><div><b>ANT 1</b> · IQ</div><div><b>ANT 2</b> · IQ</div><div><b>ANT 3</b> · IQ</div><div><b>ANT 4</b> · IQ</div></div>
+<div class="arrow">↓</div>
+
+<div class="grp s2"><div class="tag">Radio chip · Sparrow2 <span>2 × Cortex-M7 · 15.36 MS/s</span></div>
+ <div class="box"><b>Quiet DMA ring</b><span>all four receive chains as 8-bit I/Q records (IQ8X4), about 6 ms deep</span></div>
+ <div class="arrow">↓</div>
+ <div class="row">
+  <div class="box key"><b>QuadFusion · CP</b><span>per-antenna weights, the four signals<br><em>added coherently</em> · ~30k cycles / 1024</span></div>
+  <div class="chev">→</div>
+  <div class="box"><b>FM phase · AP</b><span>phase step of the fused sample<br>~22k cycles / 1024</span></div>
+ </div>
+ <div class="arrow">↓</div>
+ <div class="box"><b>FM_S8 over USB</b><span>one signed byte per sample · the CP and AP run as a two-stage pipeline</span></div>
+</div>
+<div class="arrow">↓</div>
+
+<div class="grp cpu"><div class="tag">Goggles CPU · rk_analogd <span>Cortex-A53 · NEON, fixed point</span></div>
+ <div class="row">
+  <div class="box"><b>Sync</b><span>finds lines and fields,<br>NTSC / PAL</span></div>
+  <div class="chev">→</div>
+  <div class="box key"><b>CVBS decode</b><span>levels held per field, detail filter,<br>comb + colour from the burst</span></div>
+  <div class="chev">→</div>
+  <div class="box"><b>NV12 frame</b><span>written in place,<br>no whole-frame copies</span></div>
+ </div>
+</div>
+<div class="arrow">↓</div>
+
+<div class="grp disp"><div class="tag">Display · twotoz_analog mod <span>tinkerglass</span></div>
+ <div class="row">
+  <div class="box"><b>Scale on VIDEO0</b><span>interpolating NEON scaler,<br>Auto · 4:3 · 16:9</span></div>
+  <div class="chev">→</div>
+  <div class="box"><b>Raven UI + DJI OSD</b><span>quick menu, scan, top bar;<br>native DVR keeps working</span></div>
+  <div class="chev">→</div>
+  <div class="box"><b>OLED</b><span>60 fields / s</span></div>
+ </div>
+</div>
+
+<div class="stat">
+ <div><b>4 antennas</b><span>combined, not switched</span></div>
+ <div><b>60 fields / s</b><span>0 overruns in 356k jobs</span></div>
+ <div><b>0</b><span>extra hardware</span></div>
+</div>
+<div class="foot"><span>Measured on Raven hardware, A1 5865 MHz, 2026-12-12 (docs/CP-FUSION.md)</span><span>Raven · Analog G3</span></div>
+</body></html>
