@@ -3,6 +3,7 @@
   "label": "Goggles N3 (e3t_zv300), firmware 01.00.0900 (build 29024)",
   "product": "e3t_zv300",
   "firmware": "01.00.0900",
+  "lanes": 2,
   "status": "unported",
   "status_note": "Skeleton, not a port. Every value here was read from a live N3 0900 unit or its dumps by OpenDJI (sdr/s2_ap_hook.c TARGET_N3_0900, sdr/s2_ap_bringup_new.py) and has NOT been exercised through Raven's build. The AP half is complete enough to build the hook; bringup is still refused because the LK tbb boot bytes and the L1C scan-state stock words are unknown, and the CP half is G3-linked (0x6e500, 0x611ff000). The radio is a 2-antenna za530_lite: only RXDFE2/3 tick, so a 4-lane QuadFusion kernel cannot be used as is. See docs/N3-PORT.md.",
   "fingerprint": {

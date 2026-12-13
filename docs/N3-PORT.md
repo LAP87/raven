@@ -132,8 +132,9 @@ Each step has a stop criterion; do not continue past a failed one.
    overrun, `CMD_RESTORE_DIGITAL` puts stock back.
 3. **Quiet window.** Adopt `0x73340000..0x733bffff`. Stop: 60 s with the cache on and no
    stock overwrite.
-4. **Two-lane fusion on the CP.** Needs the N3 entry point and link map. Stop: CP job
-   under the per-subframe budget with a real VTX, picture on the canvas.
+4. **Two-lane fusion on the CP.** The kernel side exists (`RK_QUAD_LANES=2`, see
+   [CP-LANES](CP-LANES.md)); the N3 entry point and link map do not. Stop: CP job under the
+   per-subframe budget with a real VTX, picture on the canvas.
 5. **Native presentation.** `ANALOG` in the N3 `libew_gls` menu (`0900` auto-object
    `0x640c730`) and the `VIDEO0` plane on `zv300`. Stop: analog under the DJI OSD, stock
    digital restored on exit.
