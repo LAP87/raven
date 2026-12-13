@@ -110,6 +110,9 @@ static inline void v0_wide(const uint8_t *in, uint8_t *out, unsigned uv)
         prev = cur;
         cur = next;
     }
+    /* the first output sits left of pixel 0: clamped to it, as the table does */
+    out[0] = in[0];
+    if (uv) out[1] = in[1];
 }
 #endif
 
