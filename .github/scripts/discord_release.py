@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.request
@@ -23,7 +24,7 @@ RED, AMBER = 0xED0101, 0xF0A020
 def release(tag: str) -> dict:
     out = subprocess.run(["gh", "release", "view", tag, "--json", "name,tagName,body,url,isPrerelease,isDraft",
                           "-R", os.environ.get("GITHUB_REPOSITORY", "raven-analog/raven")],
-                         capture_output=True, text=True, check=True).stdout
+                         capture_output=True, text=True, encoding="utf-8", check=True).stdout
     return json.loads(out)
 
 
@@ -33,6 +34,11 @@ def message(r: dict) -> dict:
         body = body[:DESC_MAX].rsplit("\n", 1)[0] + f"\n\n… [full notes]({r['url']})"
     pre = r.get("isPrerelease")
     title = r.get("name") or r["tagName"]
+    # the notes usually end with their own install part: no second one then
+    has_install = re.search(r"^#+\s*install", body, re.I | re.M) or FLASHER.split("//")[1] in body
+    fields = [] if has_install and not pre else [{
+        "name": "Install", "inline": False,
+        "value": f"[Web flasher]({FLASHER})" + (": switch to the test channel to see it" if pre else "")}]
     return {
         "username": "RAVEN releases",
         "allowed_mentions": {"parse": []},
@@ -41,8 +47,7 @@ def message(r: dict) -> dict:
             "url": r["url"],
             "description": body or "New release.",
             "color": AMBER if pre else RED,
-            "fields": [{"name": "Install", "value": f"[Web flasher]({FLASHER})"
-                        + (": switch to the test channel to see it" if pre else ""), "inline": False}],
+            "fields": fields,
         }],
     }
 
@@ -59,7 +64,7 @@ def main() -> int:
         return 0
     msg = message(r)
     if dry:
-        print(json.dumps(msg, indent=2, ensure_ascii=False))
+        print(json.dumps(msg, indent=2))
         return 0
     hook = os.environ.get("DISCORD_WEBHOOK", "").strip()
     if not hook:
