@@ -953,12 +953,13 @@ int main(void)
                         assert(rk_aircraft_stock_row(&order, row) == row);
                     continue;
                 }
-                assert(rk_aircraft_analog_row(&order) == 0);
-                assert(rk_aircraft_stock_row(&order, 0) == -1);
+                assert(rk_aircraft_analog_row(&order) == 2);
+                assert(rk_aircraft_stock_row(&order, 0) == pro);
                 assert(rk_aircraft_stock_row(&order, 1) == o4);
-                assert(rk_aircraft_stock_row(&order, 2) == pro);
+                assert(rk_aircraft_stock_row(&order, 2) == -1);
                 int previous = -1;
-                for (int row = 1; row <= n; row++) {
+                for (int row = 0; row <= n; row++) {
+                    if (row == 2) continue;
                     int stock = rk_aircraft_stock_row(&order, row);
                     assert(stock >= 0 && stock < n);
                     assert(rk_aircraft_view_row(&order, stock) == row);
