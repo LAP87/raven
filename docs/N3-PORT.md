@@ -13,7 +13,7 @@ firmware dumps with the MIT-licensed [OpenDJI](https://github.com/LAP87/OpenDJI)
 | --- | --- | --- |
 | Firmware / build | `01.00.1600` / `38460` | `01.00.0900` / `29024` |
 | Radio module | `wa521` | `za530_lite` |
-| Live RXDFE chains | all four (`RXDFE0..3`) | **two** (`RXDFE2/3`) |
+| Live RXDFE chains | all four (`RXDFE0..3`) | **two** (`RXDFE2/3`) — the hardware has four, stock firmware clocks two |
 | `cp.img` | `509,312 B` | `411,200 B` |
 | `l1c.img` | `644,736 B` | `547,616 B` |
 | Stock I/Q dump destination | `0x731d8000` | `0x731d8000` |
@@ -68,21 +68,50 @@ words**) are filled from the plaintext `l1c_bllk` image and the live bringup seq
 only remaining `null` is `l1c_runtime.stock`, so `profiles cfg` refuses and bringup stays
 blocked — deliberately, because a hook that cannot be configured must not be pushed.
 
-## Hard problem 1: two antennas, not four
+## Hard problem 1: four antennas, two live chains
 
 QuadFusion is four-lane end to end: IQ8X4 records (four lanes packed per 64-bit beat),
 `ant_mask = 0x0f`, `quad8_weights`/`quad8_iq`/`quad8_lanes`, and a CP budget of 28–36k
 cycles per 1024 samples for the combine.
 
-On the N3 radio only `RXDFE2/3` tick (`ant_mask = 0x0c`); `RXDFE0/1` stay idle. Three
-ways forward, in order of how much they change:
+**The hardware has four antennas.** DJI's FCC antenna datasheet for this product (`ZV300`,
+exhibit 7755384) lists `Ant0`–`Ant3`, all 5.8 GHz and all linear: `Ant0`/`Ant1` are the
+right/left external omni (2.50 dBi), `Ant2`/`Ant3` are internal (4.00 dBi). DJI's own N3 page
+says **2T4R**. So "two antennas" was our runtime observation, not the board.
 
-1. **Two-lane kernel.** New record stride (IQ8X2), two-lane weights, half the MACs. The
-   clean option, and the cheaper one: roughly half the CP budget, which leaves room for
-   the AP phase step. Needs its own IQ8X2 capture check, because the record layout is
-   what the packer produces, not something we choose.
-2. **Run the four-lane kernel with lanes 2/3 zeroed.** Numerically fine, no benefit,
-   same cycles as G3. Useful only as a bringup step to prove the pipeline on N3.
+**The firmware clocks two.** Only `RXDFE2/3` tick (`ant_mask = 0x0c`); `RXDFE0/1` sample
+counters stay at 0. But all four blocks answer with the RFIC id (`0xc4680000`), all four have
+fully programmed descriptor rings (`+0xa4`/`+0xac`: `0x71210e80`, `0x71212280`,
+`0x71213680`, `0x71214a80` — the last two match the known-good rings), and only `+0xb4`
+differs (`0, 0, 1, 1`). No single-bit enable exists in `0x5204xxxx` or the safe
+`0x5200xxxx`/`0x5204xxxx` windows; `+0xb4` reads as a "running" status. The best lead is the
+G3 precedent: the O4 search *computes* a receiver count (2 at `bw=5`) and a four-byte
+call-site patch restores four chains — a code path in L1C, not a register. Confirming it
+statically is blocked: the N3 `l1c.img` is an `IM*H` container whose generation key is not
+public (all five public o-gs keys fail `plain_cksum`).
+
+**The payoff is modest, and that changes the priority.** The measured pair correlation is
+`0.685`, so ideal two-branch MRC over the live pair is only ≈ **+0.75 dB**; the +1.25 dB
+"pair vs weaker single" is AGC, not diversity. Four chains would pay off as robustness with
+decorrelated external omni branches in multipath or off-axis, not as a headline SNR gain.
+Also, the DMA has two word lanes: a four-chain view is always a *sequence* of captures, so
+four-chain coherent fusion needs the engine's four-chain (8-bit) format, not four captures.
+
+**The format follows the chain count.** Measured on one tuning: `ant_mask 0x0c` (two chains)
+gives int16 lanes; `ant_mask 0x0f` (four) gives IQ8X4 with chains 0/1 exactly zero. So the
+day the fourth chain is enabled, `0x0f` is four live chains at 8-bit and Raven's existing
+four-lane kernel applies unchanged — which is why the four-chain work is worth doing before
+any two-lane special case.
+
+Three ways forward for the two-live-chain case, in order of how much they change:
+
+1. **Two-lane kernel.** The two-chain capture is dual IQ16 (`0x0c`), so this is an IQ16x2
+   kernel, not a narrower IQ8X4 one. Half the MACs and 16-bit precision, but it cannot read
+   the `0x0f` format; the existing IQ8X4 kernel already covers two live chains at 8-bit.
+2. **Use the IQ8X4 format with two live chains.** `ant_mask 0x0f` delivers the dead pair as
+   zeros and the two-lane gate accepts it (measured, `why=0`). That is the draft two-lane
+   kernel; it costs 4 bits of precision against the IQ16 capture and is the bringup path,
+   not the best-quality one.
 3. **Switch between the two chains** at subframe boundaries (the existing antenna-switch
    mechanism). Cheap on the CP, but it is diversity by selection, not the coherent
    combine this project is built around.
