@@ -97,24 +97,24 @@ decorrelated external omni branches in multipath or off-axis, not as a headline 
 Also, the DMA has two word lanes: a four-chain view is always a *sequence* of captures, so
 four-chain coherent fusion needs the engine's four-chain (8-bit) format, not four captures.
 
-**The format follows the chain count.** Measured on one tuning: `ant_mask 0x0c` (two chains)
-gives int16 lanes; `ant_mask 0x0f` (four) gives IQ8X4 with chains 0/1 exactly zero. So the
-day the fourth chain is enabled, `0x0f` is four live chains at 8-bit and Raven's existing
-four-lane kernel applies unchanged — which is why the four-chain work is worth doing before
-any two-lane special case.
+**The record format is not settled for Raven's path.** Our own captures are inconsistent:
+`ant_mask 0x0c` is unambiguously two int16 lanes (bytes 1/3/5/7 are the sign extension of
+the byte before them, 100 % of samples), while `0x0f` gave a dead low pair in one capture and
+int16-looking data in another. Those captures came from OpenDJI's one-shot `CMD_IQ_CAPTURE`
+on our hook, not from Raven's ring/CP path, so they do not establish what Raven's pipeline
+would read. What they do show is that a `0x0f` capture can look like IQ8X4 with the unclocked
+pair at zero — exactly the format Raven's four-lane kernel expects. Settling it means running
+Raven's own capture path on the N3, not writing a kernel from a one-shot.
 
-Three ways forward for the two-live-chain case, in order of how much they change:
+The parity order is therefore:
 
-1. **Two-lane kernel.** The two-chain capture is dual IQ16 (`0x0c`), so this is an IQ16x2
-   kernel, not a narrower IQ8X4 one. Half the MACs and 16-bit precision, but it cannot read
-   the `0x0f` format; the existing IQ8X4 kernel already covers two live chains at 8-bit.
-2. **Use the IQ8X4 format with two live chains.** `ant_mask 0x0f` delivers the dead pair as
-   zeros and the two-lane gate accepts it (measured, `why=0`). That is the draft two-lane
-   kernel; it costs 4 bits of precision against the IQ16 capture and is the bringup path,
-   not the best-quality one.
-3. **Switch between the two chains** at subframe boundaries (the existing antenna-switch
-   mechanism). Cheap on the CP, but it is diversity by selection, not the coherent
-   combine this project is built around.
+1. **Enable the fourth chain** (the receiver-count patch above). Raven's four-lane kernel
+   then runs unchanged, with only the N3 addresses from this profile.
+2. **If that fails**, the smallest possible deviation is to let the existing kernel skip the
+   dead pair — a lane mask, not a new kernel. Decide that after the port runs, not before.
+3. **Selection between the two chains** (the existing antenna-switch mechanism) is a third
+   option, but it is diversity by selection, not the coherent combine this project is built
+   around.
 
 The CP budget on N3 is unmeasured. G3 numbers do not transfer: different `cp.img`,
 different link map, and (probably) the same M7 clock.
@@ -244,11 +244,12 @@ Two honest caveats:
   overloads the front end; that is the same effect we measured on B8 in December, and it is
   independent of the capture format. A clean frame needs a lower RF level (distance or an
   attenuator), not a different kernel.
-- **There is no 8-bit mode on the N3 to compare against.** Every capture we took — including
-  `ant_mask 0x0f` — is int16 lanes; `0x0f` only changes which chains land in the two words.
-  So the 16-bit path is not a choice, it is what the engine delivers. The quantization
-  headroom it buys is real (`69 dB` vs `45 dB` at this signal power), but the current
-  limiter is RF level.
+- **The 8-bit question is open.** Our one-shot captures show both shapes (`0x0c` int16,
+  `0x0f` sometimes zeros-plus-8-bit, sometimes int16-looking), and they were taken through
+  OpenDJI's capture path, not Raven's. Until the format is measured through Raven's ring/CP
+  path, "the engine writes int16" is a statement about our stack, not the hardware. The
+  quantization headroom is real either way (`69 dB` vs `45 dB` at this signal power), but
+  the current limiter is RF level.
 
 That is the case for an IQ16x2 kernel: it reads what the hardware actually writes, at full
 precision, and leaves the overload question to the gain/AGC work.
