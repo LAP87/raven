@@ -228,6 +228,31 @@ without `--allow-size-mismatch`; that number is stale for this build. The plaint
 every address here describes `za530_lite`. A second N3 build with a different radio image
 needs its own profile, exactly like the G3's `wm1695` next to `za530_pro`.
 
+## Quality: what the 16-bit path actually gives
+
+Measured on the bench unit (VTX on R5 = 5806 MHz, `-39 dBm` at the goggles):
+
+| Path | Result |
+| --- | --- |
+| One-shot 16 ms capture, `ant_mask 0x0c`, chain B | `hsync 151`, `vsync 1`, 178 partial rows decoded from 16 ms |
+| Continuous stream (`s2_sdr_daemon --analog 5806 --ant ant2`, 60 frames) | `hsync 3597`, `vsync 13`, `cvbs=1`, `-39 dBm`, picture on the canvas |
+| Same capture quantised to an 8-bit lane (`>>4`) | discriminator SNR 20.4 dB vs 20.5 dB — at this level the signal, not the bit depth, is the limit |
+
+Two honest caveats:
+
+- **The picture tears at this level.** `-39 dBm` is strong enough that the stock gain cycle
+  overloads the front end; that is the same effect we measured on B8 in December, and it is
+  independent of the capture format. A clean frame needs a lower RF level (distance or an
+  attenuator), not a different kernel.
+- **There is no 8-bit mode on the N3 to compare against.** Every capture we took — including
+  `ant_mask 0x0f` — is int16 lanes; `0x0f` only changes which chains land in the two words.
+  So the 16-bit path is not a choice, it is what the engine delivers. The quantization
+  headroom it buys is real (`69 dB` vs `45 dB` at this signal power), but the current
+  limiter is RF level.
+
+That is the case for an IQ16x2 kernel: it reads what the hardware actually writes, at full
+precision, and leaves the overload question to the gain/AGC work.
+
 ## What is still open
 
 - The CP half is **specified but not run**: [CP-PORT-N3](CP-PORT-N3.md) shows the entry
