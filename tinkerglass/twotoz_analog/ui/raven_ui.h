@@ -46,6 +46,8 @@ typedef struct {
 typedef struct {
     /* tuned channel and what the receiver reports (analog.status) */
     int band, ch, freq, dbm, locked, std, rec;
+    /* frames per second: fields in from the receiver, frames on the panel (0 = no reading) */
+    int fps_feed, fps_out;
     /* settings (analog.conf) */
     int aspect, topbar, rf_race, scan_all, std_setting; /* std_setting 0 auto */
     /* band tables (analog_conf.h RK_BAND_*) */

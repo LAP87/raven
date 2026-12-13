@@ -424,6 +424,13 @@ void raven_draw_topbar(tg_ui *ui, const raven_model *m)
     if (m->std) xe -= text_r(ui, TG_FONT_STRONG, xe, cy, m->std == RAVEN_STD_PAL ? "PAL" : "NTSC", RV_TEXT) + 44;
     int w = text_r(ui, TG_FONT_SMALL, xe, cy + 2, m->locked ? "VIDEO" : "NO VIDEO", m->locked ? RV_MUTED : RV_WARN);
     dot(ui, xe - w - 20, cy, 9, m->locked ? RV_LOCK : RV_WARN);
+    xe -= w + 20 + 9 + 44;
+    if (m->fps_out > 0 || m->fps_feed > 0) {   /* "50 FPS"; "48/50 FPS" when in and out differ */
+        int fi = m->fps_feed < 100 ? m->fps_feed : 99, fo = m->fps_out < 100 ? m->fps_out : 99;
+        if (fi == fo) snprintf(f, sizeof f, "%d FPS", fo);
+        else snprintf(f, sizeof f, "%d/%d FPS", fi, fo);
+        text_r(ui, TG_FONT_SMALL, xe, cy + 2, f, RV_MUTED);
+    }
 }
 
 void raven_draw_toast(tg_ui *ui, const raven_model *m)

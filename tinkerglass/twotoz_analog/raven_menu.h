@@ -49,7 +49,7 @@ struct view_menu {
     pthread_cond_t cv;
     unsigned req, done;     /* redraw requests (under mu) */
     raven_model snap;       /* what to draw (under mu) */
-    struct vm_scene { int bar, menu, novideo, sel, band, ch, freq, level, dbm, locked, std, screen, cur, scan_seq; } want, snap_scene;
+    struct vm_scene { int bar, menu, novideo, sel, band, ch, freq, level, dbm, locked, std, fps_feed, fps_out, screen, cur, scan_seq; } want, snap_scene;
     int screen;             /* VM_SCR_*: what the open menu shows */
     int scan_sel;           /* scan result row */
     int grid_b, grid_c;     /* channel grid cursor */

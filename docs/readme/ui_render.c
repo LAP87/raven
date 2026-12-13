@@ -56,6 +56,7 @@ int main(int argc, char **argv)
     m.band_freq = RK_BAND_FREQ;
     m.band = 4; m.ch = 4; m.freq = RK_BAND_FREQ[4][4];
     m.dbm = -38; m.locked = 1; m.std = RAVEN_STD_NTSC;
+    m.fps_feed = 60; m.fps_out = 60;
     m.topbar = RAVEN_TOPBAR_AUTO; m.aspect = 0;
     fill_scan(&m);
 
@@ -83,6 +84,8 @@ int main(int argc, char **argv)
         raven_draw_toast(&ui, &m);
     } else if (!strcmp(s, "about")) {
         raven_draw_about(&ui, RAVEN_VERSION);
+    } else if (!strcmp(s, "message")) {
+        raven_draw_message(&ui, "Starting analog", "Loading Sparrow2 & starting receiver... 4 s");
     } else if (!strcmp(s, "novideo")) {
         m.locked = 0; m.dbm = -97;
         raven_draw_novideo(&ui, &m);

@@ -719,6 +719,13 @@ static void make_colour_bars(void)
             file_frame.argb[y * WIDTH + x] = bars[x / (WIDTH / 8)];
 }
 
+/* VIDEO0: the RAVEN bar carries the frame rate (vm_fps); the pixel counter only without it. */
+#ifndef RK_NO_RAVEN_MENU
+#define VIEW_FPS_OVERLAY NULL
+#else
+#define VIEW_FPS_OVERLAY draw_fps
+#endif
+
 static int present_video(tg_ui *ui, const struct fps_counter *fps)
 {
     unsigned height = native_frame ? native_frame->hdr.h : HEIGHT;
@@ -992,6 +999,9 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             clock_gettime(CLOCK_MONOTONIC, &now);
             uint32_t field = canvas_sequence();
             fps_frame(&fps, field, (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+#ifndef RK_NO_RAVEN_MENU
+            vm_fps(&vm, fps.feed_fps, fps.output_fps);   /* shown in the RAVEN bar */
+#endif
             unsigned height = native_frame && field && native_frame->hdr.mode == MODE_ANALOG
                 ? native_frame->hdr.h : 0u;
             if (beam.front && (!height || height != beam_height))
@@ -1012,7 +1022,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             uint64_t present_t0 = v0_now_us();
             int present = v0_present_frame(file_frame.argb,
                                            native_frame ? &native_frame->pixels : NULL,
-                                           native_frame ? native_frame->hdr.h : HEIGHT, aspect.crop, draw_fps, &fps,
+                                           native_frame ? native_frame->hdr.h : HEIGHT, aspect.crop, VIEW_FPS_OVERLAY, &fps,
                                            rx_us && field != last_field, beam_target);
             if (present < 0) {
                 snprintf(failure, sizeof failure, "%s", v0_error);
@@ -1265,7 +1275,7 @@ int main(int argc, char **argv)
                     last_check = now.tv_sec;
                     if (strcmp(message, next) != 0) {
                         shown = (struct stat){0};
-                        raven_draw_message(ui, "Raven", next);
+                        raven_draw_message(ui, "Starting analog", next);
                         rc = tg_ui_present(ui);
                         snprintf(message, sizeof message, "%s", next);
                         write_view_status("starting", next);

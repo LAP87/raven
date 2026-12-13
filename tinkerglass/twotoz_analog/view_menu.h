@@ -210,6 +210,13 @@ static void vm_osd(struct view_menu *vm, const struct rk_osd_state *st)
     }
 }
 
+/* The view's frame rate for the bar: fields in, frames shown, per second (fps_frame). */
+static void vm_fps(struct view_menu *vm, unsigned feed, unsigned out)
+{
+    vm->m.fps_feed = (int)feed;
+    vm->m.fps_out = (int)out;
+}
+
 static struct vm_scene vm_scene_now(const struct view_menu *vm)
 {
     struct vm_scene sc;
@@ -232,6 +239,10 @@ static struct vm_scene vm_scene_now(const struct view_menu *vm)
     if (sc.bar || sc.menu) {   /* the signal is drawn in the bar and the menu header */
         sc.level = raven_signal_level(vm->m.dbm);
         sc.dbm = vm->m.dbm;
+    }
+    if (sc.bar) {              /* the frame rate too (it changes once a second at most) */
+        sc.fps_feed = vm->m.fps_feed;
+        sc.fps_out = vm->m.fps_out;
     }
     return sc;
 }
