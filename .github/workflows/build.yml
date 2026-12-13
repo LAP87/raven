@@ -62,13 +62,18 @@ jobs:
       - name: Contract header is current
         working-directory: host
         run: python -m raven_analog.standalone gen --check
-      - name: Standalone package
+      - name: Verify G3 and N3 receiver builds and G3 standalone package
         working-directory: host
-        run: python -m raven_analog.standalone build --out ../build
+        run: python tests/check_packages.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: receiver-checks
+          path: build/checks/*-check.json
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: raven-standalone
           path: |
-            build/raven-*-standalone.zip
-            build/raven-*.json
+            build/raven-*-g3_1600-standalone.zip
+            build/raven-*-g3_1600.json
           if-no-files-found: error

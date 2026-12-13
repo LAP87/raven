@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "twotoz_analog",
   "name": "Twotoz-Analog",
-  "version": "0.1.06",
+  "version": "0.1.07",
   "summary": "Standalone Native DJI UI, Band Search & VIDEO0 analog receiver for DJI Goggles 3.",
   "description": "QuadFusion on Sparrow2 CP, FM demodulation on Sparrow2 AP and CVBS decode on E3T. Experimental RAM build for Goggles 3 fw 01.00.1600.",
   "authors": [

@@ -37,11 +37,11 @@
 #endif
 #endif
 
-/* The receiver IPC directory. A runtime with a writable run root (Raven standalone:
+/* The receiver IPC directory. An N3 build with a writable run root (Raven standalone:
  * /data/raven/run) uses it; without one the historical /dev/raven-analog is kept. On the N3
  * /dev is a read-only devtmpfs, so the run root is the path that works there. */
 #ifndef RK_ANALOG_IPC
-#if defined(TG_PATH_RUN)
+#if defined(RK_N3) && defined(TG_PATH_RUN)
 #define RK_ANALOG_IPC TG_PATH_RUN "/raven-analog"
 #else
 #define RK_ANALOG_IPC "/dev/raven-analog"

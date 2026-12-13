@@ -1,8 +1,8 @@
 # Attach the standalone package to a GitHub release, so the web flasher lists it.
 #
 # The flasher's server reads the releases of this repository: each release carries
-# raven-<version>-<git>.json (the entry: id, title, notes, date, git, mod_version, firmware,
-# standalone {size, sha256}) and raven-<version>-<git>-standalone.zip. A pre-release shows on the
+# raven-<version>-<git>-g3_1600.json (the entry: id, title, notes, date, git, mod_version, firmware,
+# standalone {size, sha256}) and raven-<version>-<git>-g3_1600-standalone.zip. A pre-release shows on the
 # flasher's test channel, a v* tag on stable.
 #
 # Then announces the release in Discord (DISCORD_WEBHOOK secret, .github/scripts/discord_release.py).

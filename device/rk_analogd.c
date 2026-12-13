@@ -2115,7 +2115,9 @@ static void scan_list(const u16 *list, u32 n, int all)
     scan_keepalive();
     /* pause_video() stops the preview pipeline; on N3 it can fail while the VIDEO0 plane is
      * active, but the scan only needs the hook. Do not abort the scan on it. */
-    (void)pause_video();
+    /* The second little-endian word of rk_cfg is the layout (N3=1, G3=2). */
+    const int n3 = g_cfg_have && g_cfg_blob[4] == 1 && !g_cfg_blob[5] && !g_cfg_blob[6] && !g_cfg_blob[7];
+    if (n3) (void)pause_video();
     if (s2_ensure() != 0 || !g_cfg_sent) { error = 1; goto done; }
     struct odji_rsp rsp; u32 rb = 0;
     if (s2_cmd(CMD_SET_BW, 4u, 0, 0, 0, NULL, 0, &rsp, &rb, 4, 3000) != 0 || rsp.status) {
@@ -2126,9 +2128,11 @@ static void scan_list(const u16 *list, u32 n, int all)
     g_bw_cur = 4u;
     /* Hold a single constant gain (+10 dB) across all 3 L1C search slots during scan so
      * channels aren't randomly measured across stock's [-20, +10, +45] dB sweep. */
-    if (g_gain_ok && gain_write_idle(10) == 0)
-        sti(&g_gain_want, 10);
-    search_hold_set(0);                 /* release hold so each CMD_SCAN_CH capture gets a live RX window */
+    if (n3) {
+        if (g_gain_ok && !g_gain_state && gain_write_idle(10) == 0)
+            sti(&g_gain_want, 10);
+        search_hold_set(0);  /* give each capture a live RX window */
+    }
     for (u32 i = 0; i < n && !g_quit && g_scan_n < MAX_SCAN; i++) {
         u32 nf = mhz_to_nf(list[i]);
         if (!nf) continue;

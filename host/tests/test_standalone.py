@@ -5,6 +5,8 @@ import re
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from raven_analog import standalone as sa  # noqa: E402
 
@@ -153,3 +155,35 @@ def test_build_version_comes_from_git_refs(monkeypatch):
     assert v("0.1.06", {"RAVEN_VERSION": "v9.9.9", "TAG": "v0.1.07"}) == "9.9.9"
     monkeypatch.setattr(sa, "_git", lambda *a: "v0.1.09" if a[0] == "rev-parse" else "")
     assert v("0.1.06", {}) == "0.1.09"
+
+
+def test_release_profiles_are_distinct(tmp_path):
+    g3 = sa.target("g3_1600")
+    n3 = sa.target("n3_0900")
+    assert (g3["model"], g3["firmware"], g3["lanes"]) == ("G3", ["01.00.1600"], 4)
+    assert (n3["model"], n3["firmware"], n3["lanes"]) == ("N3", ["01.00.0900"], 2)
+    with pytest.raises(sa.BuildError, match="no supported standalone"):
+        sa.build(tmp_path, profile="n3_0900")
+    with pytest.raises(sa.BuildError, match="unknown profile"):
+        sa.build(tmp_path, profile="../g3_1600")
+    assert not list(tmp_path.iterdir())
+
+
+def test_wrong_profile_data_is_rejected(monkeypatch):
+    from raven_analog import profiles
+    n3 = profiles.load("n3_0900")
+    monkeypatch.setattr(profiles, "load", lambda _: n3)
+    with pytest.raises(sa.BuildError, match="identity mismatch"):
+        sa.target("g3_1600")
+
+
+def test_viewer_rejects_mixed_assets_and_config():
+    from raven_analog import profiles
+    g3, n3 = "g3_1600", "n3_0900"
+    names = bytes(1).join(name.encode() for name in sa.image_names(g3))
+    viewer = names + profiles.load(g3).cfg_blob()
+    sa.validate_viewer(viewer, g3)
+    for wrong in (names + profiles.load(n3).cfg_blob(), viewer + sa.image_names(n3)[1].encode(),
+                  viewer.replace(b"g3_1600", b"n3_0900", 1)):
+        with pytest.raises(sa.BuildError, match="viewer"):
+            sa.validate_viewer(wrong, g3)

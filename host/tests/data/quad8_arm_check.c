@@ -44,13 +44,16 @@ int main(void){
   static uint32_t rec[N*4]; static uint8_t a[N], b[N];
   int bad=0;
   quad8_bias_q8 = QUAD8_BIAS_Q8;
-  for(int trial=0; trial<120; trial++){
+  for(int trial=0; trial<140; trial++){
     int avg = trial&1;
     for(int k=0;k<N*(avg?2:1);k++){ int8_t by[8]; for(int j=0;j<8;j++){ int m = trial%3==0?127: trial%3==1?128:20; int32_t v=rnd(m); if(v>127)v=127; if(v<-128)v=-128; by[j]=(int8_t)v; } memcpy(&rec[k*2],by,8); }
     uint32_t w[4], lanes[5];
     for(int c=0;c<4;c++){ int32_t wi=rnd(2048), wq=rnd(2048); w[c]=(uint32_t)(uint16_t)wi|((uint32_t)(uint16_t)wq<<16);}
+    /* Extra N3 trials force the two-chain kernel, including nonzero bias.
+     * Keep inactive samples noisy so accidental contributions are visible. */
+    if (trial >= 120) w[0] = w[1] = 0;
     quad8_lanes(w,lanes);
-    if(trial%4==3) lanes[4]=(uint32_t)(uint16_t)rnd(32767)|((uint32_t)(uint16_t)rnd(32767)<<16);
+    if(trial%4==3 || (trial>=120 && trial%4==2)) lanes[4]=(uint32_t)(uint16_t)rnd(32767)|((uint32_t)(uint16_t)rnd(32767)<<16);
     unsigned n=N-(trial%5);
     uint32_t p1=0x11112222u, p2=p1;
     if(avg){ quad8_iq_avg(rec,iqa,n,lanes,&p1); quad8_iq_avg_ref(rec,iqb,n,lanes,&p2);} else { quad8_iq(rec,iqa,n,lanes,&p1); quad8_iq_ref(rec,iqb,n,lanes,&p2);}

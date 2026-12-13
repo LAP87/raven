@@ -52,11 +52,17 @@ python -m raven_analog.standalone gen       # contract/*.json -> runtime/sdk/tg_
 python -m raven_analog.standalone build     # needs the Android NDK and `pip install ziglang`
 ```
 
-Output in `build/`:
+The standalone runtime supports G3 01.00.1600 only. The default profile is
+`g3_1600`. Run `python -m raven_analog.standalone check-profile --profile n3_0900`
+from `host/` for an offline N3 receiver build. Only a diagnostic report with the
+image sizes and hashes goes into `build/checks/`. It cannot be installed.
+The N3 bench UI uses `-DRK_N3` for its run directory and longer menu timeouts.
 
-- `raven-<version>-<git>-standalone.zip`: `index` plus `files/<path>`, an extracted version for
+Standalone output in `build/`:
+
+- `raven-<version>-<git>-g3_1600-standalone.zip`: `index` plus `files/<path>`, an extracted version for
   `tgd commit` (the flasher uploads it as is; the device parses no JSON or zip);
-- `raven-<version>-<git>.json`: the release entry the flasher lists.
+- `raven-<version>-<git>-g3_1600.json`: the release entry the flasher lists.
 
 CI builds both on every push (artifact `raven-standalone`); `.github/workflows/release.yml`
 attaches them to a published GitHub release, which is where the flasher finds them.
