@@ -90,16 +90,21 @@ static struct {
                                         goggles (2026-12-13, chroma_pct). test_colour_pal_* */
 #endif
 #define RK_ACC_COHERENT  0.8f
-#define RK_ACC_VOTES     3
 #define RK_ACC_VOTE_MAX  8
+#define RK_ACC_HOLD      60          /* 2 per bad line, -1 per usable one: the colour goes above */
+#define RK_ACC_ALPHA     0.25f       /* the burst flywheel: phase, of the error per line */
+#define RK_ACC_BETA      0.03125f    /* ... and its turn per line (the subcarrier against our clock) */
 #define RK_ACC_SETUP     0.075f      /* NTSC black above blanking, of the span */
 static int g_acc_on = 1;
 static struct {
     float ema;                       /* burst amplitude, 1/8 a coloured line */
-    int vote;
-    float pc[2], ps[2];              /* the last two lines' bursts, LO frame */
-    uint64_t pstart[2];
-    int pvalid[2];
+    int vote, bad, locked;           /* coherent lines (to lock at RK_ACC_VOTE_MAX); once locked,
+                                      * 2 x bad lines - usable ones (the colour goes at RK_ACC_HOLD) */
+    /* The burst flywheel in the free-running subcarrier frame: per class (NTSC one; PAL two, the
+     * +-45 deg lines) the mean burst and where it was last updated, and the turn per line. */
+    float mc[2], ms[2], turn;
+    uint64_t mstart[2], last;
+    int mvalid[2], cls;
 } g_acc;
 
 void rk_cvbs_set_acc(int on)
@@ -284,50 +289,129 @@ static inline float fast_sinf(float x);
 static inline float fast_cosf(float x);
 
 /* The burst (line frame: amplitude a e^{j(w start + phi)} = acc_c - j acc_s) of the line starting at
- * stream sample `start`: colour or not; *gain is the ACC factor. */
-static int rk_acc_burst(float acc_c, float acc_s, float amp2, uint64_t start, int is_pal, float fs,
+ * stream sample `start`: colour or not; *gain is the ACC factor. On colour, *acc_c / *acc_s become
+ * the burst to demodulate with: the flywheel's (below), not the line's own.
+ *
+ * docs/PICTURE-PLAN.md, "Colour killer": a line's own burst is 2.5 us (38 samples, 7.4 codes): one
+ * noise burst or near-click on it moves it by up to twice its size. Judging every line against the
+ * line before (-2 votes a miss, both lines miss) turned short runs of lines grey and gave single
+ * lines a wrong hue. Now a flywheel predicts each line's burst from the mean of the lines before
+ * (phase and its turn per line, a second-order loop); a burst that agrees with it updates it, one
+ * that does not is ignored, and every line demodulates with the flywheel's burst: no grey or
+ * wrong-hue line on a bad burst, and the hue no longer wobbles with the sampling phase of the
+ * 8.95-cycle window. The colour goes after RK_ACC_HOLD lines without a usable burst. */
+static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, int is_pal, float fs,
                         float fsc, int line_len, float *gain)
 {
     /* e^{-j w start}, w start taken modulo one subcarrier cycle in double (start < 2^40) */
     const double cyc = (double)start * ((double)fsc / (double)fs);
     const float ph = (float)(cyc - (double)(uint64_t)cyc) * 6.28318530717958647692f;
     const float cr = fast_cosf(ph), sr = fast_sinf(ph);
-    const float ar = acc_c * cr - acc_s * sr;        /* (acc_c - j acc_s) e^{-j ph} */
-    const float ai = -acc_s * cr - acc_c * sr;
-    /* the line before (PAL: two before), if it is really that line */
-    const int back = is_pal ? 1 : 0;
-    float coh = 0.0f;
-    int have = 0;
-    if (g_acc.pvalid[back]) {
-        const uint64_t want = (uint64_t)(back + 1) * (uint64_t)line_len;
-        const uint64_t d = start - g_acc.pstart[back];
-        if (start > g_acc.pstart[back] && d + (uint64_t)line_len / 16u > want &&
-            d < want + (uint64_t)line_len / 16u) {
-            const float pr = g_acc.pc[back], pi = g_acc.ps[back];
-            /* a continuous subcarrier has one phase in this frame (the 180 deg NTSC turn is against
-             * H-sync, not against it); PAL's +-45 deg swing repeats two lines apart */
-            const float sr2 = ar + pr, si2 = ai + pi;
-            coh = (sr2 * sr2 + si2 * si2) / (2.0f * (amp2 + pr * pr + pi * pi) + 1e-20f);
-            have = 1;
+    const float ar = *acc_c * cr - *acc_s * sr;      /* (acc_c - j acc_s) e^{-j ph} */
+    const float ai = -*acc_s * cr - *acc_c * sr;
+    if (line_len <= 0) return 0;
+
+    /* the line's class: PAL lines alternate, a gap of more than two lines loses track */
+    const uint64_t d = start > g_acc.last ? start - g_acc.last : 0u;
+    const uint64_t k1 = (d + (uint64_t)line_len / 2u) / (uint64_t)line_len;
+    const int follows = g_acc.last && k1 >= 1u && k1 <= 2u &&
+                        d + (uint64_t)line_len / 16u > k1 * (uint64_t)line_len &&
+                        d < k1 * (uint64_t)line_len + (uint64_t)line_len / 16u;
+    if (!follows) {
+        if (is_pal) g_acc.mvalid[0] = g_acc.mvalid[1] = 0;
+        g_acc.cls = 0;
+    } else if (is_pal) {
+        g_acc.cls ^= (int)(k1 & 1u);
+    }
+    g_acc.last = start;
+    const int c = is_pal ? g_acc.cls : 0;
+
+    /* the flywheel's burst for this line */
+    float pr = 0.0f, pi = 0.0f;
+    int k = 0;
+    if (g_acc.mvalid[c] && start > g_acc.mstart[c]) {
+        k = (int)((start - g_acc.mstart[c] + (uint64_t)line_len / 2u) / (uint64_t)line_len);
+        if (k >= 1 && k <= RK_ACC_HOLD + 4) {
+            const float t = g_acc.turn * (float)k, tc = fast_cosf(t), ts = fast_sinf(t);
+            pr = g_acc.mc[c] * tc - g_acc.ms[c] * ts;
+            pi = g_acc.mc[c] * ts + g_acc.ms[c] * tc;
+        } else {
+            k = 0;
         }
     }
-    g_acc.pc[1] = g_acc.pc[0]; g_acc.ps[1] = g_acc.ps[0];
-    g_acc.pstart[1] = g_acc.pstart[0]; g_acc.pvalid[1] = g_acc.pvalid[0];
-    g_acc.pc[0] = ar; g_acc.ps[0] = ai; g_acc.pstart[0] = start; g_acc.pvalid[0] = 1;
 
     const float nom2 = is_pal ? RK_ACC_NOM2_PAL : RK_ACC_NOM2_NTSC;
     const int plausible = amp2 > RK_ACC_MIN_REL * RK_ACC_MIN_REL * nom2 && amp2 < 6.0f * nom2;
-    if (have) {
-        const int v = g_acc.vote;
-        g_acc.vote = (plausible && coh >= RK_ACC_COHERENT) ? (v < RK_ACC_VOTE_MAX ? v + 1 : v)
-                                                           : (v > 2 ? v - 2 : 0);
+    int usable = plausible;
+    if (plausible && k) {
+        const float sr2 = ar + pr, si2 = ai + pi;
+        const float coh = (sr2 * sr2 + si2 * si2) / (2.0f * (amp2 + pr * pr + pi * pi) + 1e-20f);
+        usable = coh >= RK_ACC_COHERENT;
     }
-    if (!plausible || g_acc.vote < RK_ACC_VOTES) return 0;
-    float amp = amp2;
-    for (int it = 0; it < 5; it++) amp = 0.5f * (amp + amp2 / (amp + 1e-9f));
-    if (amp2 < 1e-12f) return 0;
-    if (g_acc.ema <= 0.0f) g_acc.ema = amp;
-    else g_acc.ema += 0.125f * (amp - g_acc.ema);
+    if (!g_acc.locked) {
+        /* acquiring: as before, each line against the one before, a miss costs two */
+        if (!usable) {
+            g_acc.vote = g_acc.vote > 2 ? g_acc.vote - 2 : 0;
+            g_acc.turn = 0.0f;
+            if (plausible) {                         /* start again from this line */
+                g_acc.mc[c] = ar;
+                g_acc.ms[c] = ai;
+                g_acc.mstart[c] = start;
+                g_acc.mvalid[c] = 1;
+            }
+            return 0;
+        }
+    }
+    if (usable) {
+        if (k) {
+            /* the phase error (sin of it), per line elapsed, turns the loop */
+            const float m2 = (pr * pr + pi * pi) * amp2;
+            float e = m2 > 1e-24f ? (ai * pr - ar * pi) : 0.0f;
+            if (m2 > 1e-24f) {
+                float n = m2;
+                for (int it = 0; it < 5; it++) n = 0.5f * (n + m2 / (n + 1e-30f));
+                e /= n;
+            }
+            g_acc.turn += RK_ACC_BETA * e / (float)k;
+            g_acc.mc[c] = pr + RK_ACC_ALPHA * (ar - pr);
+            g_acc.ms[c] = pi + RK_ACC_ALPHA * (ai - pi);
+        } else {
+            g_acc.mc[c] = ar;
+            g_acc.ms[c] = ai;
+        }
+        g_acc.mstart[c] = start;
+        g_acc.mvalid[c] = 1;
+        if (g_acc.bad > 0) g_acc.bad--;
+        if (g_acc.vote < RK_ACC_VOTE_MAX) g_acc.vote++;
+        if (g_acc.vote >= RK_ACC_VOTE_MAX) g_acc.locked = 1;
+    } else if ((g_acc.bad += 2) > RK_ACC_HOLD) {
+        /* a bad line costs two, a usable one gives one back: noise matches the flywheel about a
+         * quarter of the time and unlocks within ~50 lines, a real burst hit now and then stays
+         * near 0 */
+        g_acc.vote = g_acc.bad = g_acc.locked = 0;
+        g_acc.mvalid[0] = g_acc.mvalid[1] = 0;
+        g_acc.turn = 0.0f;
+        return 0;
+    }
+    if (!g_acc.locked || !g_acc.mvalid[c]) return 0;
+
+    /* demodulate with the flywheel's burst: updated on a usable line, predicted on a bad one */
+    float fr = g_acc.mc[c], fi = g_acc.ms[c];
+    if (!usable) {
+        if (!k) return 0;
+        fr = pr;
+        fi = pi;
+    }
+    *acc_c = fr * cr - fi * sr;                      /* back to the line frame */
+    *acc_s = -(fr * sr + fi * cr);
+
+    if (usable) {
+        float amp = amp2;
+        for (int it = 0; it < 5; it++) amp = 0.5f * (amp + amp2 / (amp + 1e-9f));
+        if (g_acc.ema <= 0.0f) g_acc.ema = amp;
+        else g_acc.ema += 0.125f * (amp - g_acc.ema);
+    }
+    if (g_acc.ema <= 0.0f) return 0;
     float nom = nom2;
     for (int it = 0; it < 5; it++) nom = 0.5f * (nom + nom2 / nom);
     float g = nom / (g_acc.ema + 1e-9f);
@@ -1355,8 +1439,9 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
             float acc_c = (float)sc * k, acc_s = (float)ss * k;
             float amp2 = acc_c * acc_c + acc_s * acc_s;
             d->last_burst_amp = amp2;
-            if (g_acc_on ? rk_acc_burst(acc_c, acc_s, amp2, r->start, is_pal, fs, fsc, n, &acc_gain)
+            if (g_acc_on ? rk_acc_burst(&acc_c, &acc_s, amp2, r->start, is_pal, fs, fsc, n, &acc_gain)
                          : (amp2 > 0.014f && amp2 < 0.16f)) {
+                amp2 = acc_c * acc_c + acc_s * acc_s;
                 float rr = amp2;
                 for (int it = 0; it < 5; it++) rr = 0.5f * (rr + amp2 / (rr + 1e-9f));
                 float inv_amp = 1.0f / (rr + 1e-6f);

@@ -366,3 +366,43 @@ def test_colour_bars_keep_their_hue_and_level_in_picture_auto(tmp_path):
         share, hue = _bar_colour(exe, tmp_path, pal, 1.0, pq=1)
         assert lo <= share <= hi, (pal, share)
         assert hue < 10.0, (pal, hue)
+
+
+def _burst_hits(exe, tmp_path, pal):
+    """Colour bars with a 1 us noise burst (sigma 40 codes) on the burst of 10 % of the lines, as a
+    fade or a near-click does: (share of grey lines, share with a hue > 20 deg off) in the bars."""
+    rng = np.random.default_rng(3)
+    bb = nr.composite(pal, 30, color=True, box=False)
+    fm = nr.to_fm_s8(bb).astype(np.int16)
+    us = nr.FS * 1e-6
+    for s in nr.line_starts(pal, 30):
+        if rng.random() < 0.10:
+            p = s + int(5.3 * us) + rng.integers(0, int(1.5 * us))
+            fm[p:p + int(us)] += rng.normal(0, 40, int(us)).astype(np.int16)
+    src, dump = tmp_path / "hits.fm8", tmp_path / "hits.bin"
+    np.clip(fm, -127, 127).astype(np.int8).view(np.uint8).tofile(src)
+    subprocess.run([str(exe), f"in={src}", "std=" + ("pal" if pal else "ntsc"), f"dump={dump}"],
+                   check=True, capture_output=True)
+    raw = np.fromfile(dump, dtype=np.uint32).reshape(-1, 642)
+    rows = [rec[2:] for rec in raw if rec[0] >= 6 and 30 <= rec[1] < 200]
+    cb = np.array([(p >> 8 & 255).astype(float) for p in rows]) - 128
+    cr = np.array([(p >> 16 & 255).astype(float) for p in rows]) - 128
+    a0, a1 = (10.5, 62.5) if pal else (9.4, 62.0)
+    cols = np.array([int(((a0 + (i + 0.5) * (a1 - a0) / 8) - 9.75) / 52.4 * 640) + d
+                     for i in range(8) for d in (-8, 0, 8)])
+    ref = np.median(cb[:, cols], 0) + 1j * np.median(cr[:, cols], 0)
+    cols, ref = cols[np.abs(ref) > 20], ref[np.abs(ref) > 20]
+    z = cb[:, cols] + 1j * cr[:, cols]
+    grey = np.abs(z).mean(1) < 0.25 * np.abs(ref).mean()
+    off = np.median(np.abs(np.degrees(np.angle(z * np.conj(ref)))), 1) > 20
+    return grey.mean(), (off & ~grey).mean()
+
+
+@pytest.mark.parametrize("pal", [False, True])
+def test_a_bad_burst_neither_greys_a_line_nor_turns_its_hue(tmp_path, pal):
+    """docs/PICTURE-PLAN.md, colour killer: v0.1.05 turned 1.8 % (NTSC) / 1.5 % (PAL) of these
+    lines grey and gave 4.5 % / 4.1 % a wrong hue; the burst flywheel neither."""
+    exe = nr.build_host(tmp_path)
+    grey, off = _burst_hits(exe, tmp_path, pal)
+    assert grey == 0.0, grey
+    assert off < 0.01, off

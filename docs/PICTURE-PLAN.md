@@ -179,6 +179,27 @@ every sharp edge and favoured the notch. Same photo, aligned (luma / colour PSNR
 End to end through the scaler (1440 wide, Auto), contrast at 140 cycles per picture width
 (2.7 MHz): 0.16 -> 0.77.
 
+## Colour killer: a burst flywheel (v0.1.06)
+
+Reported: now and then a few random lines lose their colour. The killer judged every line on its
+own 2.5 us burst (38 samples, 7.4 codes at 20 IRE) against the line before: coherent within 53 deg
+(coh >= 0.8) or -2 votes, colour from 3 of at most 8. A near-click or a short fade on the burst
+(a full click alone adds 2 x 254 / 38 = 13.4 codes, 1.8 x the burst) failed that line and the
+next, -4; two in a few lines turned a run of lines grey, a single one gave its line a wrong hue.
+Measured with the real decoder, 1 us noise bursts (sigma 40) on 10 % of the bursts: 1.8 % (NTSC) /
+1.5 % (PAL) grey lines and 4.5 % / 4.1 % with a hue more than 20 deg off; with the FM noise model
+alone, grey lines from 12 dB CNR (0.2 %; 1.7 % at 10 dB, 10 % at 8 dB). The 8.95-cycle window also
+made the hue wobble 5..9 deg from line to line with the sampling phase.
+
+`rk_acc_burst` now keeps a flywheel in the free-running subcarrier frame: per class (NTSC one, PAL
+the two +-45 deg line kinds) the mean burst, and its turn per line (the camera's subcarrier against
+our clock), a second-order loop (0.25 / 1/32). A burst that agrees with the prediction updates it,
+one that does not is ignored; every line demodulates with the flywheel's burst. Locking still asks
+for coherent lines in a row (8, a miss costs 2, so noise stays grey); once locked a bad line costs
+2 and a usable one gives 1 back, the colour goes above 60 (noise unlocks in ~50 lines). Same bars:
+0 % grey lines, 0.02 % / 0.6 % wrong hue, no hue wobble; FM noise at 12 dB: no grey lines, wrong
+hue 25 % -> 9 % (NTSC). Goldens re-recorded (the first field locks 4 lines later; hue steadier).
+
 ## On the goggles (to do)
 
 1. `analog.status` while flying out: `pq_snr_cdb` should fall smoothly, `pq_level` follow,
