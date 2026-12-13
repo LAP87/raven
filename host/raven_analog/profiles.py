@@ -151,13 +151,21 @@ class Profile:
         sh_addr = _h(sh.get("branch_addr")) or 0
         sh_stock = _h(sh.get("stock_word")) or 0
         sh_hold = _h(sh.get("hold_word")) or 0
+        sh_addr2 = _h(sh.get("branch2_addr")) or 0
+        sh_stock2 = _h(sh.get("stock2_word")) or 0
+        sh_hold2 = _h(sh.get("hold2_word")) or 0
         sh_chain = int(sh.get("rxdfe_tick_chain", 0))
         if sh_addr and (sh_addr & 3):
             raise ValueError(f"search_hold.branch_addr=0x{sh_addr:x} is not 4-byte aligned")
+        if sh_addr2 and (sh_addr2 & 3):
+            raise ValueError(f"search_hold.branch2_addr=0x{sh_addr2:x} is not 4-byte aligned")
         lines.extend([
             f"#define RK_SEARCH_BR         0x{sh_addr:08x}u",
             f"#define RK_SEARCH_STOCK      0x{sh_stock:08x}u",
             f"#define RK_SEARCH_HOLD       0x{sh_hold:08x}u",
+            f"#define RK_SEARCH_BR2        0x{sh_addr2:08x}u",
+            f"#define RK_SEARCH_STOCK2     0x{sh_stock2:08x}u",
+            f"#define RK_SEARCH_HOLD2      0x{sh_hold2:08x}u",
             f"#define RK_SEARCH_TICK_CHAIN {sh_chain}u",
         ])
         # Fast gain: the RF bus, the L1 core's per-chain gain words, the band table pointer
@@ -209,8 +217,8 @@ class Profile:
 
         Both builds include it, so the hook and the CP agree on the window. G3 keeps the
         values rk_m7_cache.h used to hardcode; the N3 quiet window is
-        0x73340000..0x733bffff, which is three whole 1 ms subframes (0x5a000) plus the
-        64 KiB USB output window.
+        0x73340000..0x733bffff, which fits four whole 1 ms subframes (0x78000) plus the
+        32 KiB USB output block buffer (0x8000).
         """
         r = self.data.get("ap_ring") or {}
         base = int(str(r.get("base", "0x732f0000")), 0)

@@ -69,16 +69,30 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
  * agent reflashes stock firmware. Give up the CPU for one tick every RK_STREAM_YIELD_MS
  * ticks; 0 disables it. */
 #ifndef RK_STREAM_YIELD_MS
+#if RK_RING_LEN < 0xb4000u
+/* On short-ring profiles (N3: 4 ms vs G3: 6 ms), yield 1 tick every 20 ms (50 Hz) so
+ * low-priority stock tasks (wq, logtask, dev_info_db) never starve while raven_sdr runs
+ * above noisy background loggers/reporters (ui_rpt @ 0x14, local_cmd @ 0x0e, logtask @ 0x06). */
+#define RK_STREAM_YIELD_MS 20
+#else
 #define RK_STREAM_YIELD_MS 50
+#endif
 #endif
 /* Priority of the hook's tasks. At 0x1a the stream sat above nearly every stock task, so the
  * die ran at 99-100 % CPU and a low-priority stock task holding a read lock on the device
  * database (dev_info_db) could not run to release it. dev_mgr_t's write lock waits 100 s
  * (rw_lock.c line 143), then asserts and the die resets (2026-12-11, three of three stalls).
  * kal_task_create hands this value to FreeRTOS as is (higher = more urgent, idle = 0). At 1
- * every stock task preempts the stream when it has work; the stream still gets the rest. */
+ * every stock task preempts the stream when it has work; the stream still gets the rest.
+ * On N3's 4 ms ring, stock tasks at 0x06..0x14 preempt raven_sdr for 7-18 ms (~39 % CPU),
+ * overflowing the ring; 0x15 sits just above ui_rpt (0x14) and below ipc_sendbuf (0x18) /
+ * ipc_recuperet (0x1a) / KAL manager (0x1f), paired with RK_STREAM_YIELD_MS=20. */
 #ifndef RK_TASK_PRIO
+#if RK_RING_LEN < 0xb4000u
+#define RK_TASK_PRIO 0x15u
+#else
 #define RK_TASK_PRIO 1u
+#endif
 #endif
 #define DSB() __asm__ volatile("dsb sy\n\t" ::: "memory")
 #define DSB_ISB() __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory")
@@ -326,6 +340,11 @@ RK_COLD static uint32_t set_bw_code(uint32_t bw)
 #define RK_SEARCH_HOLD       0u
 #define RK_SEARCH_TICK_CHAIN 0u
 #endif
+#ifndef RK_SEARCH_BR2
+#define RK_SEARCH_BR2        0u
+#define RK_SEARCH_STOCK2     0u
+#define RK_SEARCH_HOLD2      0u
+#endif
 #define G3_DC_BASE           0x7120ebd4u
 #define G3_DC_STEP           0x1cu
 #define G3_DC_WORDS          8u
@@ -345,9 +364,15 @@ RK_COLD static uint32_t set_bw_code(uint32_t bw)
 static void wait_active_rx_phase(uint32_t max_ms)
 {
     if (g_cfg.layout != LAYOUT_N3) return;
+    /* Require RXDFE2's sample tick counter to advance alongside power >= N3_RX_PWR_MIN:
+     * power holds its last value across a closed RX window, so checking ticks prevents
+     * search_hold from freezing a closed window (which caused 0xE000E112 on first arm). */
+    uint32_t prev_t = REG32(RXDFE_TICKS(RK_SEARCH_TICK_CHAIN));
     for (uint32_t ms = 0; ms < max_ms; ms++) {
-        if (REG32(N3_RX_PWR_REG) >= N3_RX_PWR_MIN) return;
         VTASK_DELAY(1);
+        uint32_t cur_t = REG32(RXDFE_TICKS(RK_SEARCH_TICK_CHAIN));
+        if (cur_t != prev_t && REG32(N3_RX_PWR_REG) >= N3_RX_PWR_MIN) return;
+        prev_t = cur_t;
     }
 }
 
@@ -385,6 +410,7 @@ static void search_release(void)
 {
     if (g_search_held && RK_SEARCH_BR != 0u) {
         REG32(RK_SEARCH_BR) = RK_SEARCH_STOCK;
+        if (RK_SEARCH_BR2 != 0u) REG32(RK_SEARCH_BR2) = RK_SEARCH_STOCK2;
         DSB_ISB();
     }
     g_search_held = 0u;
@@ -398,6 +424,10 @@ RK_COLD static uint32_t search_hold(uint32_t settle)
     if (g_cfg.layout != LAYOUT_G3 && g_cfg.layout != LAYOUT_N3) return ST_BAD_CFG;
     uint32_t cur = REG32(RK_SEARCH_BR);
     if (cur != RK_SEARCH_STOCK && cur != RK_SEARCH_HOLD) return ST_BAD_CFG;
+    if (RK_SEARCH_BR2 != 0u) {
+        uint32_t cur2 = REG32(RK_SEARCH_BR2);
+        if (cur2 != RK_SEARCH_STOCK2 && cur2 != RK_SEARCH_HOLD2) return ST_BAD_CFG;
+    }
     uint32_t ms = 0u;
     for (; ms < 400u; ms++) {
         if (read_cur_nf() == read_slot_nf()) break;
@@ -424,6 +454,10 @@ RK_COLD static uint32_t search_hold(uint32_t settle)
     /* On N3, wait until the receiver is in its STRONG phase before holding, otherwise we would
      * freeze it in a muted (DEAD/WEAK) AGC phase. */
     if (g_cfg.layout == LAYOUT_N3 && cur == RK_SEARCH_STOCK) wait_active_rx_phase(800u);
+    if (RK_SEARCH_BR2 != 0u) {
+        REG32(RK_SEARCH_BR2) = RK_SEARCH_HOLD2;
+        DSB_ISB();
+    }
     REG32(RK_SEARCH_BR) = RK_SEARCH_HOLD;
     DSB_ISB();
     g_search_held = 1u;
@@ -803,7 +837,7 @@ RK_COLD static uint32_t run_iq_capture(uint32_t cfg, uint32_t len, uint32_t ant_
  * The ring is read in 32-byte bursts (four 8-byte samples, LDM) instead of one uncached word per
  * sample, which is what limited CMD_IQ_STREAM_I8 to ~10 MB/s. */
 #define RK_BLK_MAGIC  0x31424b52u   /* "RKB1" */
-_Static_assert(2u * RK_FM_BLOCK_MAX == RK_OUT_BYTES, "USB ping-pong fits in the output window");
+_Static_assert(RK_FM_BLOCK_MAX <= RK_OUT_BYTES, "block buffer fits in the output window");
 #define RK_FMT_FM_S8  5u         /* one signed phase-difference byte per IQ sample */
 struct __attribute__((packed)) rk_blk_hdr {
     uint32_t magic, seq;
@@ -946,9 +980,10 @@ static uint64_t rk_dma_observe(struct rk_dma_cursor *cursor, uint32_t sample, ui
 static void rk_dma_wait(uint32_t *start)
 {
     uint32_t now = rk_dwt_cycles();
-    /* Poll briefly for the current DMA burst/span to complete. Yield when it truly stalls
-     * (1/3 tick ~0.33 ms avoids giving up a whole 1-2 ms tick on normal DMA burst cadence). */
-    if (!g_prof.cpt || now - *start >= g_prof.cpt / 3u) {
+    /* Poll through normal DMA burst cadence; yield only on a genuine >= 1 ms stall so
+     * catching up to DMA does not hand the CPU to long stock AP tasks mid-block.
+     * Cooperative yielding for low-priority stock tasks is handled by RK_STREAM_YIELD_MS. */
+    if (!g_prof.cpt || now - *start >= g_prof.cpt) {
         VTASK_DELAY(1);
         *start = rk_dwt_cycles();
         g_prof_v2.wait_cycles += *start - now;
@@ -971,9 +1006,32 @@ static void rk_dma_wait(uint32_t *start)
  * facts: G3 layout only. */
 #define RK_L1C_CAL_MODE(a)   (0x7120eb50u + 2u * 0x70u + (a) * 0x1cu)
 #define RK_L1C_CAL_RESULT(a) (0x73194b30u + (a) * 0x24u)
+#define N3_L1C_CAL_RESULT(a) (0x73195c40u + (a) * 0x24u)
 static void rk_cal_align(void)
 {
-    /* G3 fw-1600 addresses: do not touch them on N3 (different L1C DTCM map). */
+    if (g_cfg.layout == LAYOUT_N3) {
+        /* N3 0900 (za530_lite): L1C (0x7103a180) reads 5.8 GHz (band 3) cal results directly
+         * from SHARERAM 0x73195c40 + a*0x24 (+0x00 mode, +0x04..+0x10 taps c0..c3, +0x20 valid).
+         * Live-verified 2026-12-13: RXDFE2 was mode 3 while RXDFE3 was mode 2; shifting mode 3 -> 2
+         * with taps (0, c0, c1, c2+c3) flipped RXDFE2 descriptor 0x712136b0 from 0xb503 -> 0xb502. */
+        for (uint32_t i = 0; i < 4u; i++) {
+            const uint32_t r = N3_L1C_CAL_RESULT(i);
+            if ((REG32(r) & 0xffu) != 3u || REG32(r + 0x20u) != 1u) continue;
+            const int32_t c0 = (int32_t)REG32(r + 0x04u);
+            const int32_t c1 = (int32_t)REG32(r + 0x08u);
+            const int32_t c2 = (int32_t)REG32(r + 0x0cu);
+            const int32_t c3 = (int32_t)REG32(r + 0x10u);
+            const int32_t t3 = c2 + c3;
+            if (c0 < -512 || c0 > 511 || c1 < -512 || c1 > 511 || t3 < -512 || t3 > 511) continue;
+            REG32(r)         = (REG32(r) & ~0xffu) | 2u;
+            REG32(r + 0x04u) = 0u;
+            REG32(r + 0x08u) = (uint32_t)c0;
+            REG32(r + 0x0cu) = (uint32_t)c1;
+            REG32(r + 0x10u) = (uint32_t)t3;
+        }
+        DSB();
+        return;
+    }
     if (g_cfg.layout != LAYOUT_G3) return;
     for (uint32_t i = 0; i < 4u; i++) {
         const uint32_t e = REG32(RK_L1C_CAL_MODE(i));
