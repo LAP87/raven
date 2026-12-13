@@ -700,6 +700,11 @@ def test_s2_dma_halves_and_async_usb_framing(tmp_path):
 
 int main(void)
 {
+    assert(!rk_fm_block_mode(0x7fffu, 1));
+    assert(!rk_fm_block_mode(RK_FM_CAP_SHORT_BLOCK, 0));
+    assert(rk_fm_block_bytes(RK_FM_ASYNC_USB_FLAG) - 32u == 32736u);
+    uint32_t mode = rk_fm_block_mode(RK_FM_CAP_SHORT_BLOCK, 1);
+    assert(rk_fm_block_bytes(mode | RK_FM_IQ8X4_FLAG | RK_FM_DMA_HALVES_FLAG) - 32u == 16352u);
     uint32_t seq = rk_bench_meter_seq(131070u, 3u, 1u, 190u, 1, 0);
     assert((seq & RK_BENCH_SEQ_MASK) == 131070u);
     assert((seq & RK_BENCH_METER_TAG) && ((seq >> 17) & 255u) == 190u);

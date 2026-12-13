@@ -95,9 +95,15 @@ The collector reports intermediate full-field copy traffic, USB payload copy tra
 
 ### E3T worker wakeup and overload
 
-For a separate A/B run, set `/dev/raven-analog/low_latency_jobs` to `1`
-before starting the daemon. The reader then wakes the demod thread with a futex
-when it publishes a block, instead of the demod thread polling every 250 us.
+In v0.1.05 the reader wakes the demod thread with a futex on publication.
+Set `/dev/raven-analog/low_latency_jobs` to `0` before starting the daemon
+to compare with the 250 us polling loop. Independently, set
+`/dev/raven-analog/short_blocks` to `0` to compare with legacy 32 KiB transfers.
+Verify `usb_block_bytes` is 16384 with a matching hook and 32768 on legacy.
+At 15.36 MS/s the payload takes 1.065 ms vs 2.131 ms to collect. Measure CPU,
+gaps and CP overruns because the shorter transfers double the block rate.
+Check `busy_skipped` in view.stats while testing VIDEO0 contention. A busy
+field gets one retry only if a buffer returns within 2 ms.
 (Since C4 there is no job queue: the name is kept, and `jobs_evicted` and
 `gap_jobs` are gone. Under load the demod thread skips to the newest blocks as a
 known gap, counted in `st_skipped`, and sheds whole fields, counted in `st_shed`.)
@@ -196,7 +202,19 @@ session.
 
 ### Experimental camera-synchronized beam racing and panel timing
 
-Set `/dev/raven-analog/beam_racing` to `1` before starting the analog viewer.
+Enable **Receiver → Low latency (beta)** for the current session, or set
+`/dev/raven-analog/beam_racing` to `1` before starting the analog viewer.
+The default is off. Active indicates recent complete stripe output. Cropped
+means zoom needs whole fields. Fallback means whole fields are in use.
+Toggle off and on to retry. Check fallback after 3 s without acquisition or
+200 ms without a completed field on the armed buffer. Check moving detail
+across the top 80 panel rows with the menu and top bar hidden.
+
+For the 10 ms optical target compare 03, 04, 05 off and 05 active with the
+same camera, standard, screen row and brightness. Record at least 100
+randomly timed LED transitions at 1000 fps or faster, both source and display
+in frame. Report median, p95 and p99 separately at top, center and bottom
+with missed fields. USB and scanout timestamps exclude camera and panel delay.
 The option selects native-height direct NV12. On Goggles 3 build 38460, the
 viewer opens a separate display helper process for
 `duss_hal_display_wait_sync_signal` and panel timing / VSync phase alignment
@@ -221,9 +239,8 @@ viewer opens a separate display helper process for
   (`beam_late_stripes`) and resumes beam racing on `row == 0` of the very next
   field. One or two OS-delayed fields in a 30-field window are filtered out by
   the 3rd-worst (`least[2]`) window statistic; re-synchronization triggers only
-  after 3 consecutive out-of-window 30-field periods, and whole-field fallback
-  occurs only after exhausting all 3 re-syncs (recovering automatically on signal
-  or standard reset). Retired front buffers return to `V0_QUEUED` so the HAL
+  after 3 consecutive out-of-window 30-field periods. Sustained stalls can
+  force earlier fallback. Retired front buffers return to `V0_QUEUED` so the HAL
   callback reclaims them on the next whole-field VSync flip without leaking ION
   slots.
 - **Guaranteed `MODE_PANEL` restoration:** Custom panel timings set DJI's display

@@ -83,6 +83,8 @@ def test_evicted_decoder_samples_are_counted_separately_from_rf_gaps():
 def test_bench_distinguishes_usb_boundary_and_video0_buffer_return():
     a = status(1000, frames=5, gap=0, latency={}, meter=[0] * 5)
     b = status(2000, frames=50, gap=0, latency={}, meter=[0] * 5)
+    a.update(usb_block_bytes=16384)
+    b.update(usb_block_bytes=16384)
     a.update(usb_window_blocks=128, usb_windows=7, usb_boundary_intervals=4,
              usb_boundary_sum_us=20_000, video0_return_intervals=2, video0_return_sum_us=33_000)
     b.update(usb_window_blocks=128, usb_windows=11, usb_boundary_intervals=8,
@@ -91,6 +93,7 @@ def test_bench_distinguishes_usb_boundary_and_video0_buffer_return():
              video0_return_max_since_start_us=20_000)
     report = bench.summarize([a, b])
     assert report["usb_window_blocks"] == [128]
+    assert report["usb_block_bytes"] == [16384]
     assert report["usb_windows_per_s"] == 4
     assert report["pipeline_timings"] == {
         "usb_boundary": {"samples": 4, "mean_us": 5500, "max_since_start_us": 6500},

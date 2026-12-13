@@ -124,9 +124,9 @@ def test_rescue_is_grey_and_sharp_is_the_old_decoder(bench):
 
 def test_auto_does_not_depend_on_how_the_stream_is_cut(bench):
     out = []
-    for args in ([], ["split=5"], ["blk=4000"]):
+    for args in ([], ["split=5"], ["blk=4000"], ["blk=16352"]):
         r = subprocess.run([str(bench["exe"]), f"in={bench['inputs'][16]}", "std=ntsc", "pq=1", *args],
                            capture_output=True, text=True, timeout=600)
         assert r.returncode == 0, r.stderr
         out.append([line.split(" nv12")[0] for line in r.stdout.splitlines() if line.startswith("field ")])
-    assert out[0] == out[1] == out[2]
+    assert out[0] and all(fields == out[0] for fields in out[1:])

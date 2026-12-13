@@ -465,6 +465,10 @@ static void vm_rx_change(struct view_menu *vm, int dir)
 {
     char cmd[64];
     switch (vm->rx_sel) {
+    case RAVEN_RX_LATENCY:
+        vm->m.beam = !vm->m.beam;
+        vm->dirty = 1;
+        return;
     case RAVEN_RX_ASPECT:
         vm->m.aspect = vm->conf.aspect = (vm->conf.aspect + 3 + dir) % 3;
         break;

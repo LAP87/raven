@@ -299,7 +299,7 @@ static float k_log10f(float x)
 #define CMD_RESTORE_DIGITAL 14u
 #define CMD_SET_CFG         15u
 #define CMD_INFO            16u
-#define CMD_IQ_STREAM_BLK   18u  /* Raven hook: 32 KB blocks with headers, a0 ant, a1 fmt, a2 bytes, a3 decim */
+#define CMD_IQ_STREAM_BLK   18u  /* Raven hook: a0 ant, a1 fmt, a2 bytes, a3 modes */
 #define CMD_SET_AGC         19u  /* Raven hook: a0 DTCM address of the AGC gain state, a1 shift, a2 mask */
 #define CMD_GATEB           20u  /* Raven hook: gate B. a0 = 1 arm / 0 disarm (re-park analog tune) */
 #define CMD_SEARCH_HOLD     22u  /* Raven hook: G3 search-hold (a0 = 1 hold, 0 release) */
@@ -544,13 +544,13 @@ static int g_beam_enabled;
 static int g_canvas_viewer;   /* the shared canvas came from analog_view (--canvas-fd) */
 static u32 g_gateb_cfg;        /* <ipc>/gateb: 1 = arm gate B after a tune (stop the RX steal) */
 
-/* 32 x 32 KiB URBs (was 64 x 4 KiB, 2026-12-12): every hook transfer ends with a ZLP, so a URB
- * completes at the end of each transfer whatever its size (docs/USB-TX-POOL.md). At QuadFusion's
- * ~85-120 MB/s the 4 KiB URBs meant ~25,000 submit/reap/poll rounds a second: the reader thread
- * spent 72 % of a core in the kernel. Same 1 MiB in flight. */
-#define CAP_CHUNK  32768u
+/* Reserve space for legacy firmware. Each URB requests one negotiated FM block. */
+#define CAP_CHUNK  RK_FM_BLOCK_MAX
 #define CAP_URBS   32u
-#define SB_BYTES   32768u
+#define SB_BYTES   RK_FM_BLOCK_MAX
+static u32 g_stream_modes;
+static inline u32 ld_acq(const u32 *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static int g_short_blocks = 1;
 #define SB_HDR     32u
 #define SB_MAGIC   0x31424b52u   /* RKB1 */
 static struct usbdevfs_urb g_urb[CAP_URBS];
@@ -580,7 +580,7 @@ static int cap_submit(u32 i)
     u->type = USBDEVFS_URB_TYPE_BULK;
     u->endpoint = (u8)EP_IN;
     u->buffer = g_bounce[i];
-    u->buffer_length = (s32)CAP_CHUNK;
+    u->buffer_length = (s32)rk_fm_block_bytes(ld_acq(&g_stream_modes));
     s64 r = sys_ioctl(g_usb, USBDEVFS_SUBMITURB, u);
     if (r < 0) { cap_log("submit errno", r); return -1; }
     g_cap_inflight++;
@@ -621,17 +621,17 @@ static void cap_cancel_all(void)
     g_cap_out_busy = 0;
 }
 
-#define SB_N          48u                    /* ~100 ms of signal */
-#define SB_DEFAULT_BLOCKS 64u                 /* ~137 ms, with one request queued ahead */
+#define SB_N          48u                    /* ~51 ms at 16 KiB, ~102 ms at 32 KiB */
+#define SB_DEFAULT_BLOCKS 64u                 /* ~68 ms at 16 KiB, one request queued ahead */
 static u32 g_usb_window_blocks = SB_DEFAULT_BLOCKS;
 static u64 g_usb_last_block_us;
 static struct {
     u64 intervals, sum_us, max_us;
 } g_usb_spacing[2]; /* same response, next response */
 #define RENDER_MIN_US 4000u                  /* never drop 50 / 60 Hz fields on wakeup jitter */
-#define SB_SKIP       24u                    /* demod this far behind (~51 ms FM-S8): skip to newest */
-#define SB_KEEP       8u                     /* ... keeping ~1 field (~17 ms) for clean sync */
-#define SB_SHED       16u                    /* shed whole fields only past ~34 ms (~2 fields) backlog */
+#define SB_SKIP       24u                    /* ~26 ms at 16 KiB: jump past stale work */
+#define SB_KEEP       8u                     /* keep ~8.5 ms to reacquire sync */
+#define SB_SHED       16u                    /* ~17 ms backlog before shedding a field */
 
 static u8  g_sring[SB_N][SB_BYTES] __attribute__((aligned(8)));
 static u32 g_sreq[SB_N];
@@ -652,7 +652,7 @@ static u32 g_quad_dbg[32];        /* the hook's DMA probe detail + the refused w
 static u32 g_quad_retries;        /* refused CP Fusion starts, retried once a second */
 static u64 g_quad_retry_at;       /* the next start, after a refusal (main thread) */
 static int g_quad_dbg_have;
-static u32 g_s2_bench_modes, g_stream_modes;
+static u32 g_s2_bench_modes;
 
 /* dc_slow on by default: the radio's fast DC estimate takes an FM signal's short-term mean for
  * an offset and removes 14 % of it on average, up to 55 % (upstream tinkerglass, fw 1600;
@@ -702,9 +702,8 @@ static u64 st_demod_us;
 static int g_stream_synced;
 /* <ipc>/low_latency_jobs = 1: the reader wakes the demod thread with a futex instead of the demod
  * thread polling every 250 us (the name is from the job queue that C4 removed) */
-static int g_low_latency_jobs;
+static int g_low_latency_jobs = 1;
 
-static inline u32 ld_acq(const u32 *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static inline void st_rel(u32 *p, u32 v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 static inline int ldi(const int *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static inline void sti(int *p, int v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
@@ -1163,8 +1162,10 @@ static int gain_initial(void)
 
 static int cap_send_stream_request(void)
 {
-    struct odji_req req = { ODJI_MAGIC, CMD_IQ_STREAM_BLK, 3u, RK_FMT_FM_S8, g_usb_window_blocks * SB_BYTES,
-                            1u | RK_FM_AUTO_LAYOUT_FLAG | RK_FM_IQ8X4_FLAG | g_stream_modes };
+    u32 modes = ld_acq(&g_stream_modes);
+    struct odji_req req = { ODJI_MAGIC, CMD_IQ_STREAM_BLK, 3u, RK_FMT_FM_S8,
+                            g_usb_window_blocks * rk_fm_block_bytes(modes),
+                            1u | RK_FM_AUTO_LAYOUT_FLAG | RK_FM_IQ8X4_FLAG | modes };
     if (g_fast_gain_cfg && ldi(&g_fast_gain_cap) && g_gain_ok && g_gain_mode == 1 && ldi(&g_search_held))
         req.a3 |= RK_FM_FAST_GAIN_FLAG;
     g_cap_request = req;
@@ -1229,7 +1230,8 @@ static int stream_request(struct cap_reader *reader, u32 req_no, int *next)
         cap_log("stream: bad header cmd", hdr.cmd);
         return -1;
     }
-    if (hdr.status || hdr.len != g_usb_window_blocks * SB_BYTES) {
+    const u32 bytes = rk_fm_block_bytes(ld_acq(&g_stream_modes));
+    if (hdr.status || hdr.len != g_usb_window_blocks * bytes) {
         if (hdr.status && hdr.len == sizeof(g_quad_dbg)) {
             /* an IQ8X4 refusal with the hook's DMA probe detail (debug, 2026-12-12) */
             if (cap_read_exact(reader, g_quad_dbg, sizeof(g_quad_dbg), deadline) < 0) return -1;
@@ -1243,10 +1245,10 @@ static int stream_request(struct cap_reader *reader, u32 req_no, int *next)
     if (ld_acq(&g_stream_reject)) st_rel(&g_stream_reject, 0);   /* streaming: no refusal to show */
 
     int wrong_format = 0;
-    for (u32 at = 0; at < hdr.len; at += SB_BYTES) {
+    for (u32 at = 0; at < hdr.len; at += bytes) {
         /* Keep the same prefetch lead as the baseline even in a longer window.
          * Stop requests arriving before that point only drain the current response. */
-        if (hdr.len - at <= SB_DEFAULT_BLOCKS * SB_BYTES && ldi(&g_gain_want) == ldi(&g_gain_now) &&
+        if (hdr.len - at <= SB_DEFAULT_BLOCKS * bytes && ldi(&g_gain_want) == ldi(&g_gain_now) &&
             !ldi(&g_s2prof_want) && !*next && !g_cap_out_busy && !wrong_format && !g_quit && ldi(&g_stream_want)) {
             if (cap_send_stream_request() < 0) return -1;
             *next = 1;
@@ -1255,20 +1257,20 @@ static int stream_request(struct cap_reader *reader, u32 req_no, int *next)
         u32 w = g_sw;
         int save = !wrong_format && w - ld_acq(&g_sr) < SB_N;
         u8 *slot = save ? g_sring[w % SB_N] : g_sscratch;
-        if (cap_read_exact(reader, slot, SB_BYTES, deadline) < 0) {
+        if (cap_read_exact(reader, slot, bytes, deadline) < 0) {
             cap_log("stream: incomplete payload at", at);
             return -1;
         }
-        if (g_bench) bench_count_copy(&g_usb_copy_bytes, SB_BYTES);
+        if (g_bench) bench_count_copy(&g_usb_copy_bytes, bytes);
         const u32 *h = (const u32 *)(const void *)slot;
         int valid_magic = h[0] == SB_MAGIC;
         u32 ns = h[6], info = h[7];
-        if (!valid_magic) return -1;
+        if (!valid_magic || ns > bytes - SB_HDR) return -1;
         count_work(&g_rx_blocks, 1u);
         if (!ns) count_work(&g_rx_empty, 1u);
         if ((info & 0xffu) != RK_FMT_FM_S8) wrong_format = 1;
         if (wrong_format) continue;
-        if (g_bench && ns && ns <= SB_BYTES - SB_HDR && ((info >> 8) & 0xffu) == 1u) {
+        if (g_bench && ns && ((info >> 8) & 0xffu) == 1u) {
             u64 samples = __atomic_load_n(&g_bench_usb_samples, __ATOMIC_RELAXED);
             __atomic_store_n(&g_bench_usb_samples, samples + ns, __ATOMIC_RELAXED);
             bench_count_meter(h[1], info);
@@ -2291,6 +2293,7 @@ static void write_bench_status(void)
     p = p_str(p, "\nshed="); p = p_u64(p, ld_acq(&st_shed));
     p = p_str(p, "\nusb_blocks="); p = p_u64(p, ld_acq(&g_rx_blocks));
     p = p_str(p, "\nusb_window_blocks="); p = p_u64(p, g_usb_window_blocks);
+    p = p_str(p, "\nusb_block_bytes="); p = p_u64(p, rk_fm_block_bytes(ld_acq(&g_stream_modes)));
     p = p_str(p, "\nusb_windows="); p = p_u64(p, ld_acq(&g_usb_windows));
     const char *spacing_prefix[] = {"usb_within", "usb_boundary"};
     for (unsigned i = 0; i < 2; i++) {
@@ -2801,6 +2804,9 @@ static void load_config_files(void)
     scpy(path, g_ipc_dir); scat(path, "/low_latency_jobs");
     n = read_file(path, t, sizeof(t) - 1);
     if (n > 0) { t[n] = 0; g_low_latency_jobs = parse_u32(t, NULL) != 0; }
+    scpy(path, g_ipc_dir); scat(path, "/short_blocks");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; g_short_blocks = parse_u32(t, NULL) != 0; }
     scpy(path, g_ipc_dir); scat(path, "/usb_window_blocks");
     n = read_file(path, t, sizeof(t) - 1);
     if (n > 0) {
@@ -2822,12 +2828,8 @@ static void load_config_files(void)
             g_usb_pool.have = 1;
         }
     }
-    scpy(path, g_ipc_dir); scat(path, "/beam_racing");
-    n = read_file(path, t, sizeof(t) - 1);
-    if (n > 0) {
-        t[n] = 0;
-        g_beam_enabled = parse_u32(t, NULL) == 1u && g_canvas_viewer;
-    }
+    /* The viewer arms beam.enabled only after matching the panel clock. */
+    g_beam_enabled = g_canvas_viewer;
     scpy(path, g_ipc_dir); scat(path, "/decode_thread");
     n = read_file(path, t, sizeof(t) - 1);
     if (n > 0) { t[n] = 0; g_decode_thread = parse_u32(t, NULL) != 0; }
@@ -2966,7 +2968,7 @@ int c_main(int argc, char **argv)
                     continue;
                 }
                 /* all four chains as IQ8X4 records; the hook checks rate and layout first */
-                st_rel(&g_stream_modes, g_s2_bench_modes);
+                st_rel(&g_stream_modes, g_s2_bench_modes | rk_fm_block_mode(caps, g_short_blocks));
                 if (g_agc_src.have && !g_agc_src.sent) {
                     struct odji_rsp rsp;
                     u32 e = 0;
