@@ -1,7 +1,8 @@
 # AGENTS.md — Raven Engineering Invariants
 
-Raven is an analog receiver for the DJI Goggles 3, firmware `01.00.1600`
-(build `38460`), run through tinkerglass. One receiver path: **QuadFusion on the CP**.
+Raven is an analog receiver for the DJI Goggles 3 (firmware `01.00.1600`, build `38460`) and the
+DJI Goggles N3 (firmware `01.00.0900`, build `29024`), run through tinkerglass. The G3 is `ported`;
+the N3 is `bring-up` (`s2/profiles/n3_0900.json`). One receiver path: **QuadFusion on the CP**.
 Upstream tinkerglass' hardware measurements and negative results are engineering inputs, not a
 replacement architecture.
 
@@ -28,8 +29,10 @@ replacement architecture.
 - Never claim hardware operation from compilation or host/ARM emulation alone.
 - Every claim states its evidence level: `source-code verified`, `host-tested`, `ARM-emulated`,
   `reported by another implementation`, or `verified on actual Raven hardware`.
-- One profile: `s2/profiles/g3_1600.json`. Firmware addresses (`G3_SEARCH_BR`, `G3_DC_BASE`,
-  `libew_gls.so` build `38460`) stay scoped to it.
+- Two profiles: `s2/profiles/g3_1600.json` and `s2/profiles/n3_0900.json`. Firmware addresses
+  (G3: `G3_SEARCH_BR`, `G3_DC_BASE`, `libew_gls.so` build `38460`; N3: its own search-hold/gain
+  addresses) stay scoped to their profile — never share a G3 address with the N3 build or vice
+  versa.
 - Respect file-level license provenance (`AGPL-3.0-or-later` for Raven/Tinkerglass-derived
   files, `MIT` for OpenDJI-derived files).
 
