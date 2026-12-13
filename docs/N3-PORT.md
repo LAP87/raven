@@ -54,7 +54,7 @@ So the missing half is exactly Raven's contribution: **combine before demodulati
 | `L1C_DUMP_BASE_PTR` | `0x71202780` | `0x71201ddc` | live |
 | `L1C_RXDFE_DUMP_CTL` | `0x71203634` | `0x71202e64` | live |
 | `L1C_RF_CUR_NF` | `0x71248f7c` | `0x71238dac` | live |
-| scan-state slots | `0x71286ab0..c8` (5 words) | `0x7125331c` / `24` / `28` (3 words) | live |
+| scan-state slots | `0x71286ab0..c8` (5 words) | `0x7125331c` / `24` / `28` (3 words): `0x00050402`, `0x0a000200`, `0x00010856` | live |
 | LK tbb bypass | `0x6110bcc9 = 0x57`, seven boot bytes → `0x06` | same | live (both) |
 | CP entry | `0x0006e500` | **unknown** | — |
 | L1C band-4 patch sites | `0x71047078..90`, `0x710493f4..940c` | `0x71047E30..48`, `0x7104B054..68` | image |
@@ -174,12 +174,35 @@ the G3's `0x70004118`. The branch encoding, the free ITCM area for the image (th
 `0x6e500`) and the mailbox page still have to be worked out, but the one address the
 loader must patch is known.
 
+## The live read
+
+`l1c_runtime.stock` was the last missing field: the scan-state words live in L1C **DTCM**
+at `+0x5331c`, above the 64 KiB DTCM dump we have, so they had to come from a unit. With
+the hook loaded, `s2_usb3_ctl r32 0x7125331c 8` reads them through `CMD_R32`:
+
+| Address | Value | Meaning |
+| --- | --- | --- |
+| `0x7125331c` | `0x00050402` | `bw_cfg`, 20 MHz (`bw` 5) |
+| `0x71253324` | `0x0a000200` | scan slot 0 |
+| `0x71253328` | `0x00010856` | scan slot 1 |
+
+Stable across repeated reads and identical after `CMD_RESTORE_DIGITAL`, which is why the
+hook's restore constants and these agree. `profiles cfg n3_0900` now emits the 60-byte
+`RKCF` blob with layout `n3` and these three words.
+
+## One thing that will bite the next person
+
+This unit runs the **`za530_lite`** radio variant: `ap.img` is `330,848 B`, `l1c.img`
+`620,640 B`. The bringup tool's table expects `298,688 B` for `e3t_zv300` and refuses
+without `--allow-size-mismatch`; that number is stale for this build. The plaintext dumps
+(`ap_bllk` 330,212 B, `l1c_bllk` 322,636 B, `cp_bllk` 431,892 B) are from this unit, so
+every address here describes `za530_lite`. A second N3 build with a different radio image
+needs its own profile, exactly like the G3's `wm1695` next to `za530_pro`.
+
 ## What is still open
 
-- `l1c_runtime.stock`: the scan-state words at `0x7125331c/24/28`. They are L1C **DTCM**,
-  and the DTCM dump we have stops at 64 KiB while these sit at `+0x5331c`. One `dw
-  0x7125331c 12` on a live unit fills them.
-- The CP link map and the entry area (see above).
+- The CP link map and the entry area (see above). Everything else in the profile is filled,
+  and `can_bringup()` still refuses it because `status` is `unported`.
 
 ## What is not verified
 

@@ -5,7 +5,7 @@
   "firmware": "01.00.0900",
   "lanes": 2,
   "status": "unported",
-  "status_note": "Skeleton, not a port. Every value here was read from a live N3 0900 unit, its dumps, or the plaintext Sparrow2 images with OpenDJI's tools (sdr/s2_ap_hook.c TARGET_N3_0900, sdr/s2_ap_bringup_new.py, artifacts/sparrow2-plaintext/l1c_bllk.bin) and has NOT been exercised through Raven's build. The AP half builds; the LK boot bytes and the band-4 expansion are filled from those sources. Still missing: the L1C scan-state stock words (l1c_runtime.stock), which live in L1C DTCM above the 64 KiB window we dumped, and the CP half, which is G3-linked (entry 0x6e500, mailbox 0x611ff000; the N3 idle loop is at 0x70003BC6). The radio is a 2-antenna za530_lite: only RXDFE2/3 tick, so the four-lane QuadFusion kernel cannot be used as is. See docs/N3-PORT.md.",
+  "status_note": "Skeleton, not a port: every address is verified on an N3 0900 (build 29024, radio variant za530_lite) or read from its plaintext images, but nothing here has been run through Raven, and the CP half is still G3-linked (entry 0x6e500, mailbox 0x611ff000; the N3 CP parks at 0x70003BC6). The radio has two live chains (RXDFE2/3), so the profile asks for a two-lane build. All four parts are filled: AP symbols, LK boot bytes, band-4 expansion with its stock words, and the L1C scan-state words read live. Keep status unported until someone runs it.",
   "fingerprint": {
     "ro_build_incremental": "29024",
     "omc_check_addr": "0x88C",
@@ -119,7 +119,11 @@
       "0x71253324",
       "0x71253328"
     ],
-    "stock": null
+    "stock": [
+      "0x00050402",
+      "0x0a000200",
+      "0x00010856"
+    ]
   },
   "iq8x4": {
     "dump_cfg": "0x00103100",
