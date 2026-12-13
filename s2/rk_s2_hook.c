@@ -340,7 +340,7 @@ RK_COLD static uint32_t set_bw_code(uint32_t bw)
  * (RXDFE0 is idle on N3); wait for a STRONG window before arming/probing the picture stream.
  * The daemon fences the later DEAD phases from the per-block level; only the start is gated. */
 #define N3_RX_PWR_REG   0x52043018u
-#define N3_RX_PWR_MIN   0x00000040u
+#define N3_RX_PWR_MIN   0x00000400u
 
 static void wait_active_rx_phase(uint32_t max_ms)
 {

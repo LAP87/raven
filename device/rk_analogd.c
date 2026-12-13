@@ -1907,6 +1907,12 @@ static int tune_to(u32 mhz)
     if (s2_cmd(CMD_SET_BW, bw, 0, 0, 0, NULL, 0, &rsp, &rb, 4, 3000) != 0 || rsp.status) return -3;
     if (bw != g_bw_cur) sti(&g_search_held, 0);   /* the hook let a held window go */
     g_bw_cur = bw;
+    /* N3 (g_gain_state == 0): hold before the tune. The hook releases and re-holds inside
+     * CMD_TUNE_5G, so the stock search cannot overwrite the slots between the tune write and
+     * the lock. G3 keeps its post-tune order (the gain write there opens the held window). */
+    if (!g_gain_ok) g_gain_ok = gain_check();
+    sti(&g_search_hold_cap, (hook_caps() & RK_FM_CAP_SEARCH_HOLD) != 0u);
+    if (g_gain_ok && !g_gain_state) search_hold_set(1);
     if (s2_cmd(CMD_TUNE_5G, nf, 0, 0, 0, NULL, 0, &rsp, res, sizeof(res), 3000) != 0) return -4;
     if (rsp.status != 0) return -5;
     S.freq_mhz = mhz;
@@ -2107,7 +2113,10 @@ static void scan_list(const u16 *list, u32 n, int all)
     for (u32 i = 0; i < MAX_SCAN; i++) g_scan[i].probed = 0;
     write_scan_file(all, 100u, 0, "scan-progress.txt", 0, n);
     scan_keepalive();
-    if (pause_video() != 0 || s2_ensure() != 0 || !g_cfg_sent) { error = 1; goto done; }
+    /* pause_video() stops the preview pipeline; on N3 it can fail while the VIDEO0 plane is
+     * active, but the scan only needs the hook. Do not abort the scan on it. */
+    (void)pause_video();
+    if (s2_ensure() != 0 || !g_cfg_sent) { error = 1; goto done; }
     struct odji_rsp rsp; u32 rb = 0;
     if (s2_cmd(CMD_SET_BW, 4u, 0, 0, 0, NULL, 0, &rsp, &rb, 4, 3000) != 0 || rsp.status) {
         error = 2;
