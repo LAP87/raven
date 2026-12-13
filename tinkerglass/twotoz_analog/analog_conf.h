@@ -31,6 +31,16 @@
 #define RK_ANALOG_IPC "/dev/raven-analog"
 #endif
 
+/* Fallbacks when no TG_DATA_DIR / TG_RUN_DIR is set: the runtime's own tree (tinkerglass or
+ * Raven's standalone runtime) when its contract header is on the include path. */
+#if !defined(RK_DEFAULT_DATA_DIR) && defined(__has_include)
+#if __has_include("tg_contract.h")
+#include "tg_contract.h"
+#define RK_DEFAULT_DATA_DIR TG_PATH_DATA "/twotoz_analog"
+#define RK_DEFAULT_RUN_DIR TG_PATH_RUN "/twotoz_analog"
+#endif
+#endif
+
 #ifndef RK_DEFAULT_DATA_DIR
 #define RK_DEFAULT_DATA_DIR "/data/tinkerglass/data/twotoz_analog"
 #endif

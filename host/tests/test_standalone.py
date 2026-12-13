@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Raven's standalone runtime: contract, generated header, index and launch table (no NDK)."""
+import json
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from raven_analog import standalone as sa  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def test_header_is_generated_from_the_contract():
+    assert sa.gen(check=True), "run: python -m raven_analog.standalone gen"
+
+
+def test_contract_is_ravens_own_tree():
+    d = sa.device()
+    assert d["name"] == "raven"
+    for k, v in d["paths"].items():
+        assert "tinkerglass" not in v, k
+        if k in ("vendor_root", "current", "boot_rc"):
+            assert v.startswith("/vendor/raven"), k
+        if k in ("data_root", "config", "data", "state", "log", "run", "stage"):
+            assert v.startswith("/data/raven"), k
+    assert d["init"]["boot_trigger_property"] == "dji.raven.boot"
+    assert "usb" not in d
+    assert sa.firmware()["firmware"].keys() == {"01.00.1600"}
+
+
+def test_boot_rc_matches_the_contract():
+    d = sa.device()
+    rc = (sa.RT / "boot" / "boot.rc").read_text(encoding="utf-8")
+    assert f"on property:{d['init']['boot_trigger_property']}=1" in rc
+    assert f"service {d['init']['service_boot']} {d['paths']['current']}/{d['files']['tgd']} boot" in rc
+    assert f"service {d['init']['service']} {d['paths']['current']}/{d['files']['tgd']} start" in rc
+    assert "usb" not in rc and "tinkerglass_" not in rc
+
+
+def test_menu_adds_nothing_to_djis_menus():
+    src = (sa.RT / "core" / "menu" / "menu.c").read_text(encoding="utf-8")
+    code = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    assert "MxBindableAbstractMenu" not in code and "AddItemFromData" not in code
+    assert "launch_req" in code.lower()
+
+
+def test_runtime_has_no_hub_link_or_usb_mode():
+    for p in (sa.RT / "tgd").glob("*.[ch]"):
+        code = re.sub(r"/\*.*?\*/", "", p.read_text(encoding="utf-8"), flags=re.S)
+        for gone in ("cores_", "usb_mode", "TG_FILE_USBD", "TG_FILE_HUB", "TG_FILE_LINK", "LEGACY"):
+            assert gone not in code, f"{p.name}: {gone}"
+    assert not (sa.RT / "tgd" / "usb.c").exists() and not (sa.RT / "tgd" / "cores.c").exists()
+
+
+def test_launch_table_keeps_the_ids_the_mod_launches():
+    manifest = json.loads((sa.MOD_SHELL / "mod.json").read_text(encoding="utf-8"))
+    rows = [l.split("\t") for l in sa.menu_text([manifest]).splitlines()]
+    assert all(len(r) == 7 for r in rows)
+    by_id = {r[0]: r for r in rows}
+    # native_ui/entry.c starts "<mod>.0" (Band Search & Channels) through run/menu/launch.req
+    assert by_id["twotoz_analog.0"][5] == "mods/twotoz_analog/bin/analog_channels"
+    entry = (sa.MOD_SHELL / "native_ui" / "entry.c").read_text(encoding="utf-8")
+    assert '"%s.0%s%s", H->mod_id' in entry
+
+
+def test_index_format_and_order():
+    files = [sa.FileEntry("bin/tgd", b"t", "0755", "exec"), sa.FileEntry("lib/loader.so", b"l", "0644", "lib"),
+             sa.FileEntry("core/display.so", b"d", "0644", "lib"), sa.FileEntry("core/menu.so", b"m", "0644", "lib"),
+             sa.FileEntry("mods/twotoz_analog/twotoz_analog.so", b"r", "0644", "lib"),
+             sa.FileEntry("boot.rc", b"rc", "0644", "file")]
+    manifests = sa.runtime_manifests() + [{"id": "twotoz_analog", "version": "0.1.00", "build": {"preload": {}}}]
+    manifests[-1]["build"]["preload"] = {"src": ["x.c"]}
+    index, vid = sa.index_text("raven", "0.1.00", 1, 1, "lib/loader.so", "boot.rc", files, manifests)
+    lines = index.splitlines()
+    assert lines[:4] == ["raven-index 1", "version 0.1.00", f"id {vid}", "sdk 1"]
+    assert re.fullmatch(r"[0-9a-f]{8}", vid)
+    pre = [l.split()[1] for l in lines if l.startswith("preload ")]
+    assert pre == ["lib/loader.so", "core/display.so", "core/menu.so", "mods/twotoz_analog/twotoz_analog.so"]
+    for l in lines:
+        if l.startswith("file "):
+            _, path, mode, label, sha, size = l.split()
+            assert re.fullmatch(r"[0-9a-f]{64}", sha) and int(size) >= 0 and label in ("exec", "lib", "file")
+    assert lines[-1] == "boot_rc boot.rc"
+    # tgd's idx_load checks the header against TG_NAME
+    assert 'TG_NAME "-index"' in (sa.RT / "tgd" / "index.c").read_text(encoding="utf-8")
+
+
+def test_notices_credit_tinkerglass():
+    n = (sa.SA / "NOTICE").read_text(encoding="utf-8")
+    assert "8c953eb6a14f29b9207f0d7c7c7efb659fb37fd5" in n
+    assert "toolya — https://toolya.dev" in n
+    assert "Zuim" in n

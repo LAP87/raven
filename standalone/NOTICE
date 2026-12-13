@@ -1,0 +1,45 @@
+Raven standalone runtime (standalone/runtime) — a cut-down copy of tinkerglass
+
+standalone/runtime is derived from tinkerglass (https://github.com/tinkerglass-org/tinkerglass,
+commit 8c953eb6a14f29b9207f0d7c7c7efb659fb37fd5), AGPL-3.0-or-later, Copyright (c) 2026 Zuim
+and contributors, with Raven's tinkerglass/core.patch applied: device/runtime (tgd, loader,
+common, boot.rc), device/core/display, device/core/menu, device/lib/ui and device/sdk.
+Modified for Raven, 2026-12-13: own paths (/vendor/raven, /data/raven) and init names; no hub,
+control link, USB mode, settings app or other mods; core.menu reduced to the app launcher
+(nothing added to DJI's menus). standalone/contract is derived from tinkerglass' contract/.
+Not endorsed by the tinkerglass project.
+
+tinkerglass' notice, kept as its section 7(b) terms require:
+
+-------------------------------------------------------------------------------
+tinkerglass — mod platform for DJI Goggles 3
+Copyright (c) 2026 Zuim
+
+tinkerglass is based on two AGPL-3.0 projects by grom-labs and keeps their notices:
+
+-------------------------------------------------------------------------------
+toolya — https://toolya.dev
+Copyright (c) 2026 grom-labs
+
+Additional terms under section 7(b) of the GNU Affero General Public License v3
+(they apply to toolya and to every work based on it):
+
+  You must preserve the attribution "toolya — https://toolya.dev" and this NOTICE file
+  in all copies and modified versions you distribute or make available over a network,
+  and in the Appropriate Legal Notices of the program (the `--version` output of the CLI
+  and the "about"/footer area of the web interface), if it displays them.
+-------------------------------------------------------------------------------
+natartos
+Copyright (c) 2026 grom-labs
+
+Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
+-------------------------------------------------------------------------------
+
+Licensed under the GNU Affero General Public License v3.0 or later. See LICENSE.
+
+Not affiliated with, authorized, or endorsed by DJI. DJI, Goggles 3, and related
+product names are trademarks of SZ DJI Technology Co., Ltd.
+-------------------------------------------------------------------------------
+
+The UI fonts (runtime/lib/ui/font) are Atkinson Hyperlegible, SIL Open Font License 1.1
+(runtime/lib/ui/font/OFL.txt).

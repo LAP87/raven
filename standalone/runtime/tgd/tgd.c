@@ -1,0 +1,383 @@
+/*
+ * tgd — Raven's standalone launcher, supervisor and installer (one small binary). Derived from
+ * tinkerglass' tgd (commit 8c953eb, AGPL-3.0-or-later, Copyright Zuim and contributors), cut down
+ * to what Raven needs: no hub, control link, USB mode, settings or power commands.
+ *
+ *   tgd boot                  init service at power-on: no-op unless armed
+ *   tgd start [--detach]      start a session now (init service or ADB shell)
+ *   tgd stop                  stop the session, stock UI back
+ *   tgd status                JSON
+ *   tgd log [-n N]            the ring log
+ *   tgd commit <stage> [--ram]  install the staged version (atomic swap); --ram:
+ *                             into a tmpfs over /vendor/tinkerglass (until reboot)
+ *   tgd finalize              delete the previous version (after a healthy start)
+ *   tgd rollback              swap back to the previous version
+ *   tgd uninstall [--purge]   remove everything we installed
+ *   tgd leave-ram             end a RAM try now (as a restart would)
+ *   tgd arm | disarm          boot start on/off (plants/removes the /cache trigger)
+ *   tgd safe on|off           kill switch: no sessions at all while on
+ *   tgd journal <text>        add a line to the log (host actions)
+ *
+ * Every command prints one JSON object on stdout. SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#ifndef TG_HOST
+#include <dlfcn.h>
+#include <sys/system_properties.h>
+#endif
+
+#include "tgd.h"
+#include "boot.h"
+
+int tgd_fail(const char *fmt, ...) {
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    tgc_log('E', "tgd", "%s", msg);
+    fputs("{\"ok\":false,\"error\":", stdout);
+    tgc_json_str(stdout, msg);
+    fputs("}\n", stdout);
+    return 1;
+}
+
+void tgd_current_dir(char *out, int n) {
+    char cur[TGC_PATH_MAX], target[TGC_PATH_MAX];
+    out[0] = 0;
+    P(cur, TG_PATH_CURRENT);
+    ssize_t r = readlink(cur, target, sizeof target - 1);
+    if (r <= 0) return;
+    target[r] = 0;
+    const char *base = strrchr(target, '/');
+    snprintf(out, (size_t)n, "%s", base ? base + 1 : target);
+}
+
+int tgd_load_current(idx_t *x, char *err, int errlen) {
+    char p[TGC_PATH_MAX];
+    PJ(p, TG_PATH_CURRENT, TG_FILE_INDEX);
+    return idx_load(x, p, err, errlen);
+}
+
+void tgd_build_id(char *out, int n) {
+    static const char *props[] = TG_INIT_BUILD_PROPERTIES;
+    int off = 0;
+    out[0] = 0;
+    for (int i = 0; i < TG_INIT_BUILD_PROPERTIES_COUNT && off < n; i++) {
+        char v[128];
+        plat_prop_get(props[i], v, sizeof v);
+        off += snprintf(out + off, (size_t)(n - off), "%s%s", i ? "|" : "", v);
+    }
+}
+
+int tgd_session_stop(int timeout_ms) {
+    if (!tgc_session_running()) return 0;
+    char p[TGC_PATH_MAX];
+    PJ(p, TG_PATH_RUN, TG_FILE_STOP_REQ);
+    tgc_write_str(p, "stop\n");
+    for (int t = 0; t < timeout_ms; t += 100) {
+        if (!tgc_session_running()) return 0;
+        tgc_sleep_ms(100);
+    }
+    return -1;
+}
+
+/* ---- status --------------------------------------------------------------- */
+
+static void kv_str(const char *k, const char *v, int *first) {
+    printf("%s\"%s\":", *first ? "" : ",", k);
+    tgc_json_str(stdout, v);
+    *first = 0;
+}
+
+static void read_trim(const char *dir, const char *name, char *out, size_t n) {
+    char p[TGC_PATH_MAX];
+    PJ(p, dir, name);
+    if (tgc_read(p, out, n) < 0) { out[0] = 0; return; }
+    size_t l = strlen(out);
+    while (l && (out[l - 1] == '\n' || out[l - 1] == ' ')) out[--l] = 0;
+}
+
+static int cmd_status(void) {
+    char p[TGC_PATH_MAX], buf[512], cur[128];
+    int first = 1;
+    printf("{\"ok\":true");
+    first = 0;
+    kv_str("tgd", TG_BUILD_VERSION, &first);
+
+    idx_t x;
+    char err[200];
+    int installed = tgd_load_current(&x, err, sizeof err) == 0;
+    tgd_current_dir(cur, sizeof cur);
+    printf(",\"installed\":%s", installed ? "true" : "false");
+    char terr[300] = "";
+    if (installed && tgd_tree_check(&x, terr, sizeof terr) == 0) terr[0] = 0;
+    if (installed) {
+        kv_str("version", x.version, &first);
+        kv_str("dir", cur, &first);
+        printf(",\"mods\":[");
+        for (int i = 0; i < x.nmods; i++) {
+            printf("%s{\"id\":", i ? "," : "");
+            tgc_json_str(stdout, x.mods[i].id);
+            printf(",\"version\":");
+            tgc_json_str(stdout, x.mods[i].version);
+            printf(",\"kind\":");
+            tgc_json_str(stdout, x.mods[i].kind);
+            printf("}");
+        }
+        printf("]");
+        idx_free(&x);
+    } else if (cur[0]) {
+        kv_str("index_error", err, &first);
+    }
+    kv_str("tree", terr[0] ? terr : NULL, &first);
+    printf(",\"ram\":%s", tgd_is_ram() ? "true" : "false");
+
+    /* other version dirs (a previous one waits for finalize/rollback) */
+    printf(",\"other_versions\":[");
+    P(p, TG_PATH_VENDOR_ROOT);
+    DIR *d = opendir(p);
+    int n = 0;
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)))
+            if (e->d_name[0] == 'v' && strcmp(e->d_name, cur)) {
+                printf("%s", n++ ? "," : "");
+                tgc_json_str(stdout, e->d_name);
+            }
+        closedir(d);
+    }
+    printf("]");
+
+    P(p, TG_PATH_BOOT_RC);
+    printf(",\"boot_start_installed\":%s", tgc_exists(p) ? "true" : "false");
+    /* null: not readable from this domain (the ADB shell under enforcing) */
+    printf(",\"boot_trigger\":%s", !boot_trigger_readable() ? "null" : boot_trigger_present() ? "true" : "false");
+    PJ(p, TG_PATH_STATE, TG_FILE_ARMED);
+    printf(",\"armed\":%s", tgc_exists(p) ? "true" : "false");
+    PJ(p, TG_PATH_STATE, TG_FILE_DISABLED);
+    printf(",\"disabled\":%s", tgc_exists(p) ? "true" : "false");
+    PJ(p, TG_PATH_STATE, TG_FILE_ATTEMPTS);
+    printf(",\"attempts\":%ld,\"attempts_max\":%d", tgc_read_long(p, 0), TG_LIMIT_BOOT_ATTEMPTS_MAX);
+
+    char b_now[300], b_inst[300];
+    tgd_build_id(b_now, sizeof b_now);
+    read_trim(TG_PATH_STATE, TG_FILE_BUILD, b_inst, sizeof b_inst);
+    printf(",\"build\":{\"current\":");
+    tgc_json_str(stdout, b_now);
+    printf(",\"installed\":");
+    tgc_json_str(stdout, b_inst[0] ? b_inst : NULL);
+    printf("}");
+
+    read_trim(TG_PATH_STATE, TG_FILE_LAST_BOOT, buf, sizeof buf);
+    kv_str("last_boot", buf[0] ? buf : NULL, &first);
+    read_trim(TG_PATH_STATE, TG_FILE_LAST_CRASH, buf, sizeof buf);
+    kv_str("last_crash", buf[0] ? buf : NULL, &first);
+
+    int running = tgc_session_running();
+    printf(",\"session\":{\"running\":%s", running ? "true" : "false");
+    read_trim(TG_PATH_RUN, TG_FILE_SESSION, buf, sizeof buf);
+    printf(",\"info\":");
+    tgc_json_str(stdout, running && buf[0] ? buf : NULL);
+    read_trim(TG_PATH_RUN, TG_FILE_HEALTH, buf, sizeof buf);
+    printf(",\"health\":");
+    tgc_json_str(stdout, running && buf[0] ? buf : NULL);
+    printf("}");
+
+    char svc[32];
+    plat_service_state(TG_INIT_UI_SERVICE, svc, sizeof svc);
+    kv_str("stock_ui", svc, &first);
+    int ro = plat_is_ro(TG_PATH_VENDOR_MOUNT);
+    printf(",\"vendor_ro\":%s", ro == 1 ? "true" : ro == 0 ? "false" : "null");
+    printf("}\n");
+    return 0;
+}
+
+/* ---- log ------------------------------------------------------------------ */
+
+static int cmd_log(int lines) {
+    char p[TGC_PATH_MAX], p1[TGC_PATH_MAX];
+    PJ(p, TG_PATH_LOG, TG_FILE_LOG);
+    snprintf(p1, sizeof p1, "%s.1", p);
+    /* concatenate old + current, print the last `lines` lines */
+    size_t cap = 2 * TG_LIMIT_LOG_BYTES + 4096, len = 0;
+    char *buf = malloc(cap + 1);
+    if (!buf) return tgd_fail("out of memory");
+    const char *files[2] = { p1, p };
+    for (int i = 0; i < 2; i++) {
+        long r = tgc_read(files[i], buf + len, cap - len + 1);
+        if (r > 0) len += (size_t)r;
+    }
+    /* a power cut during a write leaves NUL bytes in the file (ext4 fills the gap with
+     * zeros); drop them so the rest of the log still prints */
+    size_t k = 0;
+    for (size_t i = 0; i < len; i++) if (buf[i]) buf[k++] = buf[i];
+    len = k;
+    buf[len] = 0;
+    size_t start = len;
+    int seen = 0;
+    while (start > 0) {
+        if (buf[start - 1] == '\n' && start != len && ++seen >= lines) break;
+        start--;
+    }
+    fputs("{\"ok\":true,\"log\":", stdout);
+    tgc_json_str(stdout, buf + start);
+    fputs("}\n", stdout);
+    free(buf);
+    return 0;
+}
+
+/* ---- small state commands ------------------------------------------------- */
+
+static int ok(void) { fputs("{\"ok\":true}\n", stdout); return 0; }
+
+static int cmd_arm(int on) {
+    char p[TGC_PATH_MAX];
+    PJ(p, TG_PATH_STATE, TG_FILE_ARMED);
+    if (!on) {
+        unlink(p);
+        if (boot_trigger_remove() < 0) return tgd_fail("boot start disarmed, but /cache could not be cleaned");
+        tgc_log('I', "tgd", "boot start disarmed");
+        return ok();
+    }
+    if (tgd_is_ram()) return tgd_fail("boot start needs a real install, not a RAM one");
+    char rc[TGC_PATH_MAX];
+    P(rc, TG_PATH_BOOT_RC);
+    if (!tgc_exists(rc)) return tgd_fail("boot start is not installed (%s is missing): reinstall", TG_PATH_BOOT_RC);
+    char d[TGC_PATH_MAX];
+    PJ(d, TG_PATH_STATE, TG_FILE_DISABLED);
+    if (tgc_exists(d)) return tgd_fail("the kill switch is on (tgd safe off first)");
+    char a[TGC_PATH_MAX];
+    PJ(a, TG_PATH_STATE, TG_FILE_ATTEMPTS);
+    if (tgc_write_long(a, 0) < 0 || tgc_write_str(p, "armed\n") < 0)
+        return tgd_fail("cannot write state: %s", strerror(errno));
+    int planted = boot_trigger_plant();
+    if (planted < 0) {
+        unlink(p);
+        if (planted == BOOT_TRIGGER_FOREIGN)
+            return tgd_fail("DJI has a saved command pending in %s for the next boot; not armed "
+                            "(power-cycle once, then arm again), or another mod platform such as "
+                            "tinkerglass is armed: turn its boot start off first", TG_PATH_CACHE_DIR);
+        return tgd_fail("armed, but the boot trigger could not be planted (see the log); not armed");
+    }
+    tgc_log('I', "tgd", "boot start armed");
+    return ok();
+}
+
+static int cmd_safe(int on) {
+    char p[TGC_PATH_MAX];
+    PJ(p, TG_PATH_STATE, TG_FILE_DISABLED);
+    if (on) {
+        if (tgc_write_str(p, "disabled\n") < 0) return tgd_fail("cannot write state: %s", strerror(errno));
+        /* an armed trigger stays: the next boot proves the handoff and removes
+         * it itself, without ever touching the UI */
+        tgc_log('I', "tgd", "kill switch on");
+    } else {
+        unlink(p);
+        tgc_log('I', "tgd", "kill switch off");
+        PJ(p, TG_PATH_STATE, TG_FILE_ARMED);
+        if (tgc_exists(p) && !boot_trigger_present() && boot_trigger_plant() < 0)
+            return tgd_fail("kill switch off, but the boot trigger could not be planted (see the log)");
+    }
+    return ok();
+}
+
+static int cmd_stop(void) {
+    if (tgd_session_stop(TGD_STOP_WAIT_MS) < 0) return tgd_fail("session did not stop");
+    char st[32];
+    plat_service_state(TG_INIT_UI_SERVICE, st, sizeof st);
+    if (strcmp(st, "running")) plat_service(TG_INIT_UI_SERVICE, 1);
+    return ok();
+}
+
+/* ---- power: the session reboots or powers off (run/power.req), a shell may not ---------------- */
+
+/* Both only ask, 0 when taken; init's shutdown does the rest. init refuses sys.powerctl to the ADB
+ * shell's domain, not to the session's. */
+int tgd_power_reboot(void) {
+    tgc_log('I', "tgd", "rebooting the goggles");
+#ifdef TG_HOST
+    return 0;
+#else
+    int rc = __system_property_set("sys.powerctl", "reboot");
+    if (rc) tgc_log('E', "tgd", "reboot: sys.powerctl refused: %d", rc);
+    return rc;
+#endif
+}
+
+/* The power button's path: SysMode level 6 tells the power MCU to keep the unit off, then reboots.
+ * Never a kernel power-off: the MCU is not told and ignores the button until a 30 s press
+ * (measured 2026-12-01). */
+int tgd_power_off(void) {
+    tgc_log('I', "tgd", "powering the goggles off");
+#ifdef TG_HOST
+    return 0;
+#else
+    void *lib = dlopen("libsysmode_util.so", RTLD_NOW);
+    if (!lib) { tgc_log('E', "tgd", "power off: %s", dlerror()); return -1; }
+    int (*create)(void **, unsigned) = (int (*)(void **, unsigned))dlsym(lib, "sysmode_create_lpc_client_handle");
+    int (*set_level)(void *, unsigned, int) = (int (*)(void *, unsigned, int))dlsym(lib, "sysmode_set_system_power_level");
+    void *h = NULL;
+    int rc = create && set_level ? create(&h, 0xff) : -1;   /* 0xff: the id DJI's sysmode_client uses */
+    if (!rc) rc = set_level(h, 6, 30000);
+    if (rc) tgc_log('E', "tgd", "power off: SysMode refused: %d", rc);
+    return rc;
+#endif
+}
+
+static void usage(void) {
+    fputs("usage: tgd boot|start [--detach]|stop|status|log [-n N]|commit <stage> [--ram]|\n"
+          "           finalize|rollback|uninstall [--purge]|leave-ram|arm|disarm|safe on|off|\n"
+          "           journal <text>|version\n",
+          stderr);
+}
+
+int main(int argc, char **argv) {
+    /* Same modes whoever starts us: the ADB shell has umask 000, init 077. */
+    umask(022);
+    if (argc < 2) { usage(); return 2; }
+    const char *c = argv[1];
+    int has = 0;
+    for (int i = 2; i < argc; i++) has |= !strcmp(argv[i], "--detach") ? 1 : !strcmp(argv[i], "--purge") ? 4 : !strcmp(argv[i], "--ram") ? 8 : 0;
+
+    if (!strcmp(c, "boot")) return cmd_session(1, 0);
+    if (!strcmp(c, "start")) return cmd_session(0, has & 1);
+    if (!strcmp(c, "stop")) return cmd_stop();
+    if (!strcmp(c, "status")) return cmd_status();
+    if (!strcmp(c, "log")) {
+        int n = 200;
+        if (argc >= 4 && !strcmp(argv[2], "-n")) n = atoi(argv[3]);
+        return cmd_log(n > 0 ? n : 200);
+    }
+    if (!strcmp(c, "commit")) {
+        if (argc < 3) { usage(); return 2; }
+        return cmd_commit(argv[2], has & 8);
+    }
+    if (!strcmp(c, "finalize")) return cmd_finalize();
+    if (!strcmp(c, "rollback")) return cmd_rollback();
+    if (!strcmp(c, "uninstall")) return cmd_uninstall(has & 4);
+    if (!strcmp(c, "leave-ram")) return cmd_leave_ram();
+    if (!strcmp(c, "arm")) return cmd_arm(1);
+    if (!strcmp(c, "disarm")) return cmd_arm(0);
+    if (!strcmp(c, "safe") && argc >= 3) return cmd_safe(!strcmp(argv[2], "on"));
+    if (!strcmp(c, "journal") && argc >= 3) {
+        char msg[400] = "";
+        for (int i = 2; i < argc; i++) {
+            strncat(msg, argv[i], sizeof msg - strlen(msg) - 2);
+            if (i + 1 < argc) strncat(msg, " ", sizeof msg - strlen(msg) - 1);
+        }
+        tgc_log('I', "journal", "%s", msg);
+        return ok();
+    }
+    if (!strcmp(c, "version")) { printf("{\"ok\":true,\"tgd\":\"%s\",\"sdk\":%d}\n", TG_BUILD_VERSION, TG_SDK); return 0; }
+    usage();
+    return 2;
+}
