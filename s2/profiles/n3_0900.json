@@ -158,9 +158,9 @@
   },
   "ap_ring": {
     "base": "0x73340000",
-    "length": "0x5a000",
-    "out_base": "0x7339a000",
-    "out_length": "0x10000"
+    "length": "0x78000",
+    "out_base": "0x733b8000",
+    "out_length": "0x8000"
   },
   "search_hold": {
     "branch_addr": "0x73029d70",
