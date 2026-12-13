@@ -77,7 +77,7 @@ int main(int argc, char **argv)
     } else if (!strcmp(s, "grid")) {
         raven_draw_grid(&ui, &m, 4, 4);
     } else if (!strcmp(s, "diag")) {
-        raven_diag d = { 1, m.freq, -38, 1, 60, 60, 15000, 42, 1, 71, 38, 0, 0, 0, 754, RAVEN_STD_NTSC, 1, "QuadFusion" };
+        raven_diag d = { 1, m.freq, -38, 1, 60, 60, 15000, 42, 1, 71, 38, 0, 0, 0, 754, RAVEN_STD_NTSC, 1, "QuadFusion", 2, { 52, 47 } };
         raven_draw_diag(&ui, &m, &d);
     } else if (!strcmp(s, "toast")) {
         raven_draw_topbar(&ui, &m);

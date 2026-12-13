@@ -443,6 +443,16 @@ static void vm_load_diag(struct view_menu *vm)
     d->gain_auto = gm && !strncmp(gm, "auto", 4);
     d->demod_pct = rk_kv_int(buf, "st_demod_pct", 0);
     d->decode_pct = rk_kv_int(buf, "st_dec_pct", 0);
+    d->workers = 0;
+    const char *wp = strstr(buf, "\nst_dec_worker_pct=");
+    if (wp && rk_kv_int(buf, "st_dec_workers", 0) > 0) {
+        wp += sizeof "\nst_dec_worker_pct=" - 1;
+        while (d->workers < 4 && *wp >= '0' && *wp <= '9') {
+            d->worker_pct[d->workers++] = (int)strtol(wp, (char **)&wp, 10);
+            if (*wp != ',') break;
+            wp++;
+        }
+    }
     d->req_err = rk_kv_int(buf, "st_req_err", 0);
     d->drops = rk_kv_int(buf, "st_drops", 0);
     d->shed = rk_kv_int(buf, "st_shed", 0);

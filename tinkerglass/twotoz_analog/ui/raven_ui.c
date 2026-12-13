@@ -333,7 +333,7 @@ void raven_draw_diag(tg_ui *ui, const raven_model *m, const raven_diag *d)
     text_r(ui, TG_FONT_STRONG, MENU_X + MENU_W - 44, MENU_Y + 66, "Diagnostics", RV_MUTED);
     int y = MENU_Y + 132;
     tg_ui_rect(ui, MENU_X + 32, y - 2, MENU_W - 64, 2, 0, RV_LINE);
-    char v[48], name[4];
+    char v[64], name[4];
     if (!d->valid) {
         diag_row(ui, y, "Receiver", "no status", RV_WARN);
     } else {
@@ -353,8 +353,20 @@ void raven_draw_diag(tg_ui *ui, const raven_model *m, const raven_diag *d)
         diag_row(ui, y, "Gain", v, RV_TEXT); y += 64;
         snprintf(v, sizeof v, "%s", d->demod);
         diag_row(ui, y, "Decoder", v, RV_TEXT); y += 64;
-        snprintf(v, sizeof v, "sync %d %% · picture %d %%", d->demod_pct, d->decode_pct);
-        diag_row(ui, y, "CPU", v, RV_TEXT); y += 64;
+        /* the picture per worker: st_dec_pct adds them up, so 2 workers read up to 200 % */
+        if (d->workers > 0) {
+            int n = snprintf(v, sizeof v, "sync %d · picture ", d->demod_pct), full = d->demod_pct >= 95;
+            for (int i = 0; i < d->workers && n < (int)sizeof v; i++) {
+                n += snprintf(v + n, sizeof v - (size_t)n, "%s%d", i ? "/" : "", d->worker_pct[i]);
+                if (d->worker_pct[i] >= 95) full = 1;
+            }
+            if (n < (int)sizeof v) snprintf(v + n, sizeof v - (size_t)n, " %%");
+            diag_row(ui, y, "CPU", v, full ? RV_WARN : RV_TEXT);
+        } else {
+            snprintf(v, sizeof v, "sync %d %% · picture %d %%", d->demod_pct, d->decode_pct);
+            diag_row(ui, y, "CPU", v, RV_TEXT);
+        }
+        y += 64;
         snprintf(v, sizeof v, "%d errors · %d dropped", d->req_err, d->drops + d->shed);
         diag_row(ui, y, "Stream", v, d->req_err || d->drops ? RV_WARN : RV_TEXT); y += 64;
         snprintf(v, sizeof v, "%d:%02d", d->uptime_s / 60, d->uptime_s % 60);
