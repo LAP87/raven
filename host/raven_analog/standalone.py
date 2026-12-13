@@ -43,7 +43,7 @@ FIRMWARE = ["01.00.1600"]
 
 API = 28
 ALLOWED_NEEDED = {"libc.so", "libdl.so", "libm.so", "liblog.so"}
-CORE_ORDER = ["core.display", "core.menu", "core.background"]
+CORE_ORDER = ["core.display", "core.menu", "core.background", "core.sounds"]
 # what a RAM try may hold (tgd refuses more than a third of the contract's ram_bytes)
 RAM_LIMIT_DIV = 3
 
@@ -355,6 +355,7 @@ def runtime_manifests() -> list[dict]:
         {"id": "core.display", "version": "1.0.0", "build": {"preload": {"src": ["display.c"], "cflags": ["-U_FORTIFY_SOURCE"]}}},
         {"id": "core.menu", "version": "1.0.0-launch", "build": {"preload": {"src": ["menu.c"]}}},
         {"id": "core.background", "version": "1.0.0", "build": {"preload": {"src": ["background.c"], "cflags": ["-U_FORTIFY_SOURCE"]}}},
+        {"id": "core.sounds", "version": "1.0.0-bubble", "build": {"preload": {"src": ["sounds.c"], "libs": ["m"]}}},
     ]
 
 
