@@ -149,6 +149,11 @@ static struct {
     int seen;
     int level, colour, snr_cdb;      /* published (relaxed atomics: the status reads them) */
     unsigned last_clicks;
+    /* the level after each finished field (src): field F is decoded at the newest one from F - 1
+     * or before; the first line of F finishes F - 1 itself once every line before it is decoded
+     * (rk_lq_decode), so it is final before any line of F is, however many workers run */
+    struct { uint32_t src; int level; } hist[8];
+    unsigned nhist;
 } g_pq;
 
 void rk_cvbs_set_picture(int mode)
@@ -201,6 +206,10 @@ static void rk_pq_field(uint32_t field)
         __atomic_store_n(&g_pq.level, rk_pq_step(g_pq.level, snr, RK_PQ_SNR_HI, RK_PQ_SNR_LO), __ATOMIC_RELAXED);
         __atomic_store_n(&g_pq.colour, rk_pq_step(g_pq.colour, snr, RK_PQ_COL_HI, RK_PQ_COL_LO), __ATOMIC_RELAXED);
         __atomic_store_n(&g_pq.last_clicks, g_pq.clicks, __ATOMIC_RELAXED);
+        const unsigned h = g_pq.nhist;
+        __atomic_store_n(&g_pq.hist[h % 8u].level, g_pq.level, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_pq.hist[h % 8u].src, g_pq.field, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_pq.nhist, h + 1u, __ATOMIC_RELEASE);
     }
     g_pq.acc = 0.0f;
     g_pq.lines = g_pq.clicks = 0;
@@ -208,12 +217,19 @@ static void rk_pq_field(uint32_t field)
     g_pq.seen = 1;
 }
 
-/* The level this line is decoded with. */
-static inline int rk_pq_line_level(void)
+/* The level a line of this field is decoded with (Auto: from the fields before it). */
+static int rk_pq_level_for(uint32_t field)
 {
     if (g_pq_mode == 0) return 0;
     if (g_pq_mode == 2) return RK_PQ_ONE;
-    return g_pq_force >= 0 ? g_pq_force : g_pq.level;
+    if (g_pq_force >= 0) return g_pq_force;
+    const unsigned n = __atomic_load_n(&g_pq.nhist, __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < n && i < 8u; i++) {
+        const unsigned h = (n - 1u - i) % 8u;
+        if ((int32_t)(field - __atomic_load_n(&g_pq.hist[h].src, __ATOMIC_RELAXED)) >= 1)
+            return __atomic_load_n(&g_pq.hist[h].level, __ATOMIC_RELAXED);
+    }
+    return 0;
 }
 
 /* Horizontal luma low-pass, per level step: symmetric 7 taps (Q14, sum 16384) on the 640 pixels
@@ -472,9 +488,8 @@ static uint64_t g_prof[RK_CVBS_PROF_COUNT];
 
 static void rk_prof_add(enum rk_cvbs_prof_stage stage, uint64_t ticks)
 {
-    /* Each stage has one writer. Status readers only sample the totals. */
-    uint64_t total = __atomic_load_n(&g_prof[stage], __ATOMIC_RELAXED);
-    __atomic_store_n(&g_prof[stage], total + ticks, __ATOMIC_RELAXED);
+    /* the decode workers share a stage; status readers only sample the totals */
+    __atomic_fetch_add(&g_prof[stage], ticks, __ATOMIC_RELAXED);
 }
 
 static inline uint64_t rk_tick(void)
@@ -569,7 +584,7 @@ void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color)
  * the per-line sync-tip and back-porch levels, which also steer the sync threshold the sync loop
  * uses next (d->sync_thr_locked), so they must stay in line order with the sync loop. It records
  * everything the rest needs (where its samples are, the levels, the sink's view of the demod).
- * rk_line_decode_fx (chroma, pixels, the sink) needs only that record and may run later on another
+ * rk_line_front / rk_line_back (chroma, pixels, the sink) needs only that record and may run later on another
  * thread (rk_cvbs_decode_async). Inline and queued decoding give the same rows bit for bit. */
 static void (*g_line_sink)(const struct rk_cvbs_line *l);
 static int (*g_nv12_target)(const struct rk_cvbs_line *l, uint8_t **y, uint8_t **uv);
@@ -645,8 +660,12 @@ struct rk_line_rec {
 static struct {
     struct rk_line_rec rec[RK_LQ_N];
     uint32_t w, r;                 /* lines queued / decoded (free-running) */
-    int mode;                      /* 0 at once, 1 queued (caller drains), 2 queued + worker thread */
-    int waiting_r, waiting_w;      /* a thread sleeps on r (drain, full) / w (idle worker) */
+    uint32_t claim;                /* lines a worker has taken (mode 2) */
+    uint32_t bfield;               /* the field of the last line decoded (bseen: there was one) */
+    int bseen;
+    int workers;                   /* decode workers started (each has its g_front) */
+    int mode;                      /* 0 at once, 1 queued (caller drains), 2 queued + worker threads */
+    int waiting_r, waiting_w;      /* threads asleep on r (drain, full, a line's turn) / w (idle) */
     void (*wait)(uint32_t *word, uint32_t seen);
     void (*wake)(uint32_t *word);
     fm_cvbs_demod_t *d;
@@ -657,7 +676,7 @@ static struct rk_line_rec g_line_now;   /* the at-once record */
  *
  * The sync stage does not copy a line's samples: a line record is only a descriptor (start,
  * length, levels) and the FM_S8 bytes stay in the caller's blocks (rk_cvbs_feed).
- * rk_line_decode_fx reads the bytes back, declicks and
+ * rk_line_front reads the bytes back, declicks and
  * low-passes them in fixed point (radians in Q12, the same 1-pole video filter, started
  * RK_FX_WARM samples early: its memory is 0.31^n, so 16 samples reproduce the running filter),
  * measures the burst and decodes the 640 pixels with the float path's sample positions and
@@ -709,6 +728,17 @@ static void rk_fx_pixel(float fpos, float sc_half_f, float w_sc, int x, int16_t 
 }
 
 static void rk_fx_gather_tables(void);
+void rk_cvbs_decode_drain(void);
+static void rk_fx_tables(const fm_cvbs_demod_t *d, uint32_t fs_hz, int is_pal);
+/* Sync thread: the tables for these lines. The decode workers read them, so a change waits for
+ * every queued line (decoded with the tables it was queued for). */
+static void rk_fx_tables_sync(const fm_cvbs_demod_t *d, uint32_t fs_hz, int is_pal)
+{
+    if (TX.cr == g_st.click_rad && TX.alpha && TX.fs == fs_hz && TX.pal == is_pal) return;
+    if (g_lq.mode) rk_cvbs_decode_drain();
+    rk_fx_tables(d, fs_hz, is_pal);
+}
+
 static void rk_fx_tables(const fm_cvbs_demod_t *d, uint32_t fs_hz, int is_pal)
 {
     const float cr = g_st.click_rad;
@@ -834,17 +864,16 @@ static void rk_fx_gather_tables(void)
     }
 }
 
-/* y = (2 raw + prev + next + 2) >> 2 - blank (saturated), c = raw - (y + blank), where raw,
+/* y = (2 raw + prev + next + 2) >> 2 (blank comes off in rk_fx_unblank), c = raw - y, where raw,
  * prev and next are the line at the pixel's three positions, each (lo + ((hi - lo) f + 2^14)
  * >> 15). table: the positions are TX's (the NEON gathers apply). */
 static void rk_fx_comb(const int16_t *lb, const int16_t *i0, const int16_t *f0, const int16_t *ip,
-                       const int16_t *fp, const int16_t *in, const int16_t *fn, int32_t blank,
+                       const int16_t *fp, const int16_t *in, const int16_t *fn,
                        int table, int16_t *ycol, int16_t *ccol)
 {
     int x = 0;
 #if RK_NEON
     if (table && TN.ok) {
-        const int16x8_t vb = vdupq_n_s16((int16_t)blank);
         for (int g = 0; g < CVBS_OUT_W / 8; g++, x += 8) {
             const uint8_t *w = (const uint8_t *)(lb + TN.base[g]);
             uint8x16x3_t t = { { vld1q_u8(w), vld1q_u8(w + 16), vld1q_u8(w + 32) } };
@@ -856,7 +885,7 @@ static void rk_fx_comb(const int16_t *lb, const int16_t *i0, const int16_t *f0, 
             int32x4_t sl = vaddq_s32(vaddl_s16(vget_low_s16(rp), vget_low_s16(rn)), vshll_n_s16(vget_low_s16(raw), 1));
             int32x4_t sh = vaddq_s32(vaddl_high_s16(rp, rn), vshll_high_n_s16(raw, 1));
             int16x8_t ya = vcombine_s16(vmovn_s32(vrshrq_n_s32(sl, 2)), vmovn_s32(vrshrq_n_s32(sh, 2)));
-            vst1q_s16(ycol + x, vqsubq_s16(ya, vb));
+            vst1q_s16(ycol + x, ya);
             vst1q_s16(ccol + x, vsubq_s16(raw, ya));
         }
     }
@@ -868,40 +897,8 @@ static void rk_fx_comb(const int16_t *lb, const int16_t *i0, const int16_t *f0, 
         int32_t rp = rk_fx_lerp(lb, ip[x], fp[x]);
         int32_t rn = rk_fx_lerp(lb, in[x], fn[x]);
         int32_t ya = (2 * raw + rp + rn + 2) >> 2;
-        int32_t yv = ya - blank;
-        ycol[x] = (int16_t)(yv > 32767 ? 32767 : yv < -32768 ? -32768 : yv);
+        ycol[x] = (int16_t)ya;
         ccol[x] = (int16_t)(raw - ya);
-    }
-}
-
-/* u, v before the chroma LPF: c x the burst-rotated subcarrier (Q12), within +-65535. */
-static void rk_fx_chroma(const int16_t *cc, const int16_t *cs, const int16_t *ccol, int16_t bc2,
-                         int16_t bs2, int32_t *ucol, int32_t *vcol)
-{
-    int x = 0;
-#if RK_NEON
-    const int32x4_t hi = vdupq_n_s32(65535), lo = vdupq_n_s32(-65535);
-    for (; x + 8 <= CVBS_OUT_W; x += 8) {
-        int16x8_t c = vld1q_s16(cc + x), s = vld1q_s16(cs + x), k = vld1q_s16(ccol + x);
-        int32x4_t rul = vrshrq_n_s32(vmlal_n_s16(vmull_n_s16(vget_low_s16(c), bc2), vget_low_s16(s), bs2), 14);
-        int32x4_t ruh = vrshrq_n_s32(vmlal_high_n_s16(vmull_high_n_s16(c, bc2), s, bs2), 14);
-        int32x4_t rvl = vrshrq_n_s32(vmlsl_n_s16(vmull_n_s16(vget_low_s16(c), bs2), vget_low_s16(s), bc2), 14);
-        int32x4_t rvh = vrshrq_n_s32(vmlsl_high_n_s16(vmull_high_n_s16(c, bs2), s, bc2), 14);
-        int16x8_t ru = vcombine_s16(vmovn_s32(rul), vmovn_s32(ruh));
-        int16x8_t rv = vcombine_s16(vmovn_s32(rvl), vmovn_s32(rvh));
-        vst1q_s32(ucol + x, vminq_s32(hi, vmaxq_s32(lo, vrshrq_n_s32(vmull_s16(vget_low_s16(k), vget_low_s16(ru)), 12))));
-        vst1q_s32(ucol + x + 4, vminq_s32(hi, vmaxq_s32(lo, vrshrq_n_s32(vmull_high_s16(k, ru), 12))));
-        vst1q_s32(vcol + x, vminq_s32(hi, vmaxq_s32(lo, vrshrq_n_s32(vmull_s16(vget_low_s16(k), vget_low_s16(rv)), 12))));
-        vst1q_s32(vcol + x + 4, vminq_s32(hi, vmaxq_s32(lo, vrshrq_n_s32(vmull_high_s16(k, rv), 12))));
-    }
-#endif
-    for (; x < CVBS_OUT_W; x++) {
-        int32_t ru = (cc[x] * bc2 + cs[x] * bs2 + 8192) >> 14;
-        int32_t rv = (cc[x] * bs2 - cs[x] * bc2 + 8192) >> 14;
-        int32_t u = (ccol[x] * (int16_t)ru + 2048) >> 12, v = (ccol[x] * (int16_t)rv + 2048) >> 12;
-        /* +-16 rad: far beyond any chroma; keeps the filter and the matrix in 32 bits */
-        ucol[x] = u > 65535 ? 65535 : u < -65535 ? -65535 : u;
-        vcol[x] = v > 65535 ? 65535 : v < -65535 ? -65535 : v;
     }
 }
 
@@ -1266,27 +1263,114 @@ static void rk_pq_luma_detail(int16_t *ycol, const int16_t *ccol, const int16_t 
     }
 }
 
-static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, int nv12, uint8_t *ny, uint8_t *nuv)
+/* docs/NEON-AUDIT.md, "Two decode workers": a line is decoded in two halves.
+ *
+ * rk_line_front: everything that needs only the line itself (its samples, the tables, the level
+ * of its field): the samples, declick and FIR, the sync-tip and porch levels, the burst sums, the
+ * pixel positions, the comb and the chroma, which is demodulated on the free-running subcarrier
+ * (p = c cos, q = c sin) and low-passed along the line there. This is ~3/4 of the work, and the
+ * decode workers run it for different lines at once.
+ *
+ * rk_line_back: what carries state from line to line, in line order: the field's picture level,
+ * the colour killer and PAL switch, the black level, the burst rotation of the filtered p, q
+ * into u, v (the filters are linear, so rotating after them is the same up to rounding), the
+ * vertical filters, the matrix and the row. */
+struct rk_front {
+    int16_t lbuf[RK_FX_WARM + 2048 + 2], xbuf[RK_FX_WARM + 2048 + 2];
+    uint8_t bbuf[RK_FX_WARM + 2048];
+    int16_t ya[CVBS_OUT_W], ccol[CVBS_OUT_W];       /* comb luma (blank not yet taken off), chroma */
+    int32_t cp[CVBS_OUT_W], cq[CVBS_OUT_W];         /* chroma x cos / x sin, low-passed */
+    int16_t ti0[CVBS_OUT_W], tip[CVBS_OUT_W], tin[CVBS_OUT_W];
+    int16_t tf0[CVBS_OUT_W], tfp[CVBS_OUT_W], tfn[CVBS_OUT_W], tc[CVBS_OUT_W], ts[CVBS_OUT_W];
+    const int16_t *cc, *cs;                         /* the subcarrier at each pixel (TX or tc/ts) */
+    float blank_f, inv;                             /* the line's own levels (C2) */
+    float noise;                                    /* the sync tip's noise / span^2, or < 0 */
+    unsigned clicks;
+    int64_t sc, ss;                                 /* the burst sums */
+    int cn;
+    int level;                                      /* the picture level the line is decoded at */
+    int chroma;                                     /* cp / cq hold the chroma */
+};
+
+#define RK_DECODE_WORKERS_MAX 4
+static struct rk_front g_front[RK_DECODE_WORKERS_MAX];
+
+/* p, q = c x cos, c x sin of the subcarrier at each pixel (Q12 x Q14 >> 14) */
+static void rk_fx_chroma_pq(const int16_t *cc, const int16_t *cs, const int16_t *ccol, int32_t *cp, int32_t *cq)
 {
-    static int16_t lbuf[RK_FX_WARM + 2048 + 2], xbuf[RK_FX_WARM + 2048 + 2];
-    static uint8_t bbuf[RK_FX_WARM + 2048];
-    static int16_t ycol[CVBS_OUT_W], ccol[CVBS_OUT_W];
-    static uint8_t y8[CVBS_OUT_W], cb8[CVBS_OUT_W], cr8[CVBS_OUT_W];
-    static int32_t ucol[CVBS_OUT_W], vcol[CVBS_OUT_W];
-    static int16_t ti0[CVBS_OUT_W], tip[CVBS_OUT_W], tin[CVBS_OUT_W];
-    static int16_t tf0[CVBS_OUT_W], tfp[CVBS_OUT_W], tfn[CVBS_OUT_W], tc[CVBS_OUT_W], ts[CVBS_OUT_W];
+    int x = 0;
+#if RK_NEON
+    for (; x + 8 <= CVBS_OUT_W; x += 8) {
+        int16x8_t c = vld1q_s16(cc + x), s = vld1q_s16(cs + x), k = vld1q_s16(ccol + x);
+        vst1q_s32(cp + x, vrshrq_n_s32(vmull_s16(vget_low_s16(k), vget_low_s16(c)), 14));
+        vst1q_s32(cp + x + 4, vrshrq_n_s32(vmull_high_s16(k, c), 14));
+        vst1q_s32(cq + x, vrshrq_n_s32(vmull_s16(vget_low_s16(k), vget_low_s16(s)), 14));
+        vst1q_s32(cq + x + 4, vrshrq_n_s32(vmull_high_s16(k, s), 14));
+    }
+#endif
+    for (; x < CVBS_OUT_W; x++) {
+        cp[x] = (ccol[x] * cc[x] + 8192) >> 14;
+        cq[x] = (ccol[x] * cs[x] + 8192) >> 14;
+    }
+}
+
+/* u, v from the low-passed p, q: the burst rotation (bc2, bs2: Q12 x the gain), within +-65535
+ * (|p|, |q| < 2^15 and |bc2|, |bs2| < 2^14, so each sum stays in 32 bits); vneg: V negated */
+static void rk_fx_rotate(const int32_t *cp, const int32_t *cq, int32_t bc2, int32_t bs2, int vneg,
+                         int32_t *ucol, int32_t *vcol)
+{
+    int x = 0;
+    const int32_t vs = vneg ? -1 : 1;
+#if RK_NEON
+    const int32x4_t hi = vdupq_n_s32(65535), lo = vdupq_n_s32(-65535);
+    for (; x + 4 <= CVBS_OUT_W; x += 4) {
+        int32x4_t p = vld1q_s32(cp + x), q = vld1q_s32(cq + x);
+        int32x4_t u = vrshrq_n_s32(vmlaq_n_s32(vmulq_n_s32(p, bc2), q, bs2), 12);
+        int32x4_t v = vrshrq_n_s32(vmlsq_n_s32(vmulq_n_s32(p, bs2), q, bc2), 12);
+        if (vneg) v = vnegq_s32(v);
+        vst1q_s32(ucol + x, vminq_s32(hi, vmaxq_s32(lo, u)));
+        vst1q_s32(vcol + x, vminq_s32(hi, vmaxq_s32(lo, v)));
+    }
+#endif
+    for (; x < CVBS_OUT_W; x++) {
+        int32_t u = (cp[x] * bc2 + cq[x] * bs2 + 2048) >> 12;
+        int32_t v = vs * ((cp[x] * bs2 - cq[x] * bc2 + 2048) >> 12);
+        ucol[x] = u > 65535 ? 65535 : u < -65535 ? -65535 : u;
+        vcol[x] = v > 65535 ? 65535 : v < -65535 ? -65535 : v;
+    }
+}
+
+/* ycol = ya - blank, saturated (the comb's luma, as rk_fx_comb gave it before the split) */
+static void rk_fx_unblank(const int16_t *ya, int32_t blank, int16_t *ycol)
+{
+    int x = 0;
+#if RK_NEON
+    const int16x8_t vb = vdupq_n_s16((int16_t)blank);
+    for (; x + 8 <= CVBS_OUT_W; x += 8) vst1q_s16(ycol + x, vqsubq_s16(vld1q_s16(ya + x), vb));
+#endif
+    for (; x < CVBS_OUT_W; x++) {
+        int32_t yv = ya[x] - blank;
+        ycol[x] = (int16_t)(yv > 32767 ? 32767 : yv < -32768 ? -32768 : yv);
+    }
+}
+
+static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, int level)
+{
+    int16_t *lbuf = f->lbuf, *xbuf = f->xbuf;
+    uint8_t *bbuf = f->bbuf;
     const int is_pal = r->is_pal;
     const int n = r->line_len;
     const float fs = (float)r->sample_rate_hz;
     const float us_to_s = fs * 1e-6f;
-    uint32_t *row = nv12 ? 0 : &d->fb[r->v.row * CVBS_OUT_W];
-    struct rk_nv12_out o;
-    rk_fx_tables(d, r->sample_rate_hz, is_pal);
     const float fsc = is_pal ? 4433618.75f : 3579545.45f;
     const float sc_half_f = 0.5f * fs / fsc;
-    rk_pq_field(r->v.frames_completed);
-    const int pq_on = g_pq_mode != 0, pq_level = rk_pq_line_level();
+    const int pq_on = g_pq_mode != 0;
     unsigned pq_clicks = 0;
+    f->level = level;
+    f->chroma = 0;
+    f->cn = 0;
+    f->noise = -1.0f;
+    f->clicks = 0;
 
     /* 1. the line's samples: FM_S8 -> Q12 radians, declick, the video LPF. Only the stretch the
      * burst and the pixels read: [lo, hi). The eight-tap FIR has no feedback
@@ -1408,20 +1492,20 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
                 q += (int64_t)dlt * dlt;
             }
             const float per = (float)q / (2.0f * 16777216.0f * (float)(m - 1));
-            g_pq.acc += per * inv * inv;
-            g_pq.lines++;
-            g_pq.clicks += pq_clicks;
+            f->noise = per * inv * inv;
+            f->clicks = pq_clicks;
         }
     }
+    f->blank_f = blank_f;
+    f->inv = inv;
     int32_t blank = rk_fx_round(blank_f * 4096.0f);
     if (blank > 32767) blank = 32767;
     if (blank < -32768) blank = -32768;
 
-    /* 2. the colour burst, as rk_line_decode (amplitudes from the integer sums) */
+    /* 2. the colour burst sums (the killer, in rk_line_back, judges them) */
     const int bp_s0 = r->bp_s0, bp_s1 = r->bp_s1;
-    int use_chroma = 0, pal_vneg = 0;
-    float burst_cos = 1.0f, burst_sin = 0.0f, acc_gain = 1.0f;
-    if (r->enable_color && fs >= 10000000.0f && bp_s1 > bp_s0 + 12) {
+    const int colour = r->enable_color && fs >= 10000000.0f && bp_s1 > bp_s0 + 12;
+    if (colour) {
         int cb0 = (int)(5.3f * us_to_s);
         int cb1 = (int)(7.8f * us_to_s);
         if (cb1 > n - 1) cb1 = n - 1;
@@ -1434,35 +1518,10 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
             ss += (int64_t)v * TX.bs[i];
             cn++;
         }
-        if (cn > 8) {
-            const float k = 2.0f * inv / (4096.0f * 16384.0f * (float)cn);
-            float acc_c = (float)sc * k, acc_s = (float)ss * k;
-            float amp2 = acc_c * acc_c + acc_s * acc_s;
-            d->last_burst_amp = amp2;
-            if (g_acc_on ? rk_acc_burst(&acc_c, &acc_s, amp2, r->start, is_pal, fs, fsc, n, &acc_gain)
-                         : (amp2 > 0.014f && amp2 < 0.16f)) {
-                amp2 = acc_c * acc_c + acc_s * acc_s;
-                float rr = amp2;
-                for (int it = 0; it < 5; it++) rr = 0.5f * (rr + amp2 / (rr + 1e-9f));
-                float inv_amp = 1.0f / (rr + 1e-6f);
-                burst_cos = -acc_c * inv_amp;
-                burst_sin = -acc_s * inv_amp;
-                if (is_pal) {
-                    /* back onto the mean burst axis (-U), and V the right way up */
-                    pal_vneg = rk_pal_switch(acc_c, acc_s, r->start, fs, fsc, n);
-                    const float h = 0.70710678f, sn = pal_vneg ? h : -h;
-                    const float rc = burst_cos * h - burst_sin * sn;
-                    burst_sin = burst_sin * h + burst_cos * sn;
-                    burst_cos = rc;
-                }
-                use_chroma = 1;
-                d->color_locked = 1;
-            } else {
-                d->color_locked = 0;
-            }
-        }
+        f->sc = sc;
+        f->ss = ss;
+        f->cn = cn;
     }
-    if (nv12 && !rk_nv12_begin(&o, &r->v, ny, nuv)) return;   /* no slot: burst only */
 
     /* 3. pixel positions: the table, or clamped to this short line (as the float path) */
     const int16_t *i0 = TX.i0, *ip = TX.ip, *in = TX.in, *f0 = TX.f0, *fp = TX.fp, *fn = TX.fn;
@@ -1472,32 +1531,109 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
         const float w_sc = TWO_PI_F * fsc / fs;
         const float act_start = (is_pal ? 10.6f : 9.75f) * us_to_s;
         const float step = ((is_pal ? 52.0f : 52.4f) * us_to_s) / (float)CVBS_OUT_W;
+        int16_t *ti0 = f->ti0, *tip = f->tip, *tin = f->tin, *tf0 = f->tf0, *tfp = f->tfp, *tfn = f->tfn;
         for (int x = 0; x < CVBS_OUT_W; x++) {
             float fpos = act_start + (float)x * step;
             if (fpos < (float)sc_margin) fpos = (float)sc_margin;
             if (fpos > (float)(n - sc_margin - 2)) fpos = (float)(n - sc_margin - 2);
             if (fpos < 0.0f) fpos = 0.0f;
-            rk_fx_pixel(fpos, sc_half_f, w_sc, x, ti0, tf0, tip, tfp, tin, tfn, tc, ts);
+            rk_fx_pixel(fpos, sc_half_f, w_sc, x, ti0, tf0, tip, tfp, tin, tfn, f->tc, f->ts);
             if (tip[x] < 0) { tip[x] = 0; tfp[x] = 0; }
             if (tin[x] > n) { tin[x] = (int16_t)n; tfn[x] = 0; }
         }
-        i0 = ti0; ip = tip; in = tin; f0 = tf0; fp = tfp; fn = tfn; cc = tc; cs = ts;
+        i0 = ti0; ip = tip; in = tin; f0 = tf0; fp = tfp; fn = tfn; cc = f->tc; cs = f->ts;
     }
+    f->cc = cc;
+    f->cs = cs;
+
+    /* 4. luma comb and chroma at each pixel; the chroma on the subcarrier, low-passed */
+    rk_fx_comb(lb, i0, f0, ip, fp, in, fn, cc == TX.c, f->ya, f->ccol);
+    if (colour && f->cn > 8 && g_pq_mode != 2) {
+        int32_t *cp = f->cp, *cq = f->cq;
+        rk_fx_chroma_pq(cc, cs, f->ccol, cp, cq);
+        if (pq_on) {
+            rk_pq_chroma(cp, cq, level);
+        } else {
+            /* the float path's 1-pole chroma LPF (0.70 / 0.30) */
+            int32_t pf = 0, qf = 0;
+            for (int x = 0; x < CVBS_OUT_W; x++) {
+                pf += ((cp[x] - pf) * 9830 + 16384) >> 15;
+                qf += ((cq[x] - qf) * 9830 + 16384) >> 15;
+                cp[x] = pf;
+                cq[x] = qf;
+            }
+        }
+        f->chroma = 1;
+    }
+}
+
+static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct rk_front *f, int nv12,
+                         uint8_t *ny, uint8_t *nuv)
+{
+    static int16_t ycol[CVBS_OUT_W];
+    static uint8_t y8[CVBS_OUT_W], cb8[CVBS_OUT_W], cr8[CVBS_OUT_W];
+    static int32_t ucol[CVBS_OUT_W], vcol[CVBS_OUT_W];
+    const int is_pal = r->is_pal;
+    const int n = r->line_len;
+    const float fs = (float)r->sample_rate_hz;
+    uint32_t *row = nv12 ? 0 : &d->fb[r->v.row * CVBS_OUT_W];
+    struct rk_nv12_out o;
+    const float fsc = is_pal ? 4433618.75f : 3579545.45f;
+    rk_pq_field(r->v.frames_completed);
+    const int pq_on = g_pq_mode != 0, pq_level = f->level;
+    if (f->noise >= 0.0f) {
+        g_pq.acc += f->noise;
+        g_pq.lines++;
+        g_pq.clicks += f->clicks;
+    }
+    float blank_f = f->blank_f, inv = f->inv;
+
+    /* 2. the colour burst, as rk_line_decode (amplitudes from the integer sums) */
+    int use_chroma = 0, pal_vneg = 0;
+    float burst_cos = 1.0f, burst_sin = 0.0f, acc_gain = 1.0f;
+    if (f->cn > 8) {
+        const float k = 2.0f * inv / (4096.0f * 16384.0f * (float)f->cn);
+        float acc_c = (float)f->sc * k, acc_s = (float)f->ss * k;
+        float amp2 = acc_c * acc_c + acc_s * acc_s;
+        d->last_burst_amp = amp2;
+        if (g_acc_on ? rk_acc_burst(&acc_c, &acc_s, amp2, r->start, is_pal, fs, fsc, n, &acc_gain)
+                     : (amp2 > 0.014f && amp2 < 0.16f)) {
+            amp2 = acc_c * acc_c + acc_s * acc_s;
+            float rr = amp2;
+            for (int it = 0; it < 5; it++) rr = 0.5f * (rr + amp2 / (rr + 1e-9f));
+            float inv_amp = 1.0f / (rr + 1e-6f);
+            burst_cos = -acc_c * inv_amp;
+            burst_sin = -acc_s * inv_amp;
+            if (is_pal) {
+                /* back onto the mean burst axis (-U), and V the right way up */
+                pal_vneg = rk_pal_switch(acc_c, acc_s, r->start, fs, fsc, n);
+                const float h = 0.70710678f, sn = pal_vneg ? h : -h;
+                const float rc = burst_cos * h - burst_sin * sn;
+                burst_sin = burst_sin * h + burst_cos * sn;
+                burst_cos = rc;
+            }
+            use_chroma = f->chroma;
+            d->color_locked = 1;
+        } else {
+            d->color_locked = 0;
+        }
+    }
+    if (nv12 && !rk_nv12_begin(&o, &r->v, ny, nuv)) return;   /* no slot: burst only */
 
     /* Keep burst detection on the instantaneous reference. */
     rk_track_levels(r, &blank_f, &inv);
-    blank = rk_fx_round(blank_f * 4096.0f);
+    int32_t blank = rk_fx_round(blank_f * 4096.0f);
     if (blank > 32767) blank = 32767;
     if (blank < -32768) blank = -32768;
 
-    /* 4. luma comb and chroma at each pixel, the matrix, the row */
+    /* 4. the comb's luma off black, the colour, the matrix, the row */
     if (g_acc_on && !is_pal) {
         /* NTSC setup: black is 7.5 % of the span above blanking (the burst read blanking itself) */
         int32_t b2 = blank + rk_fx_round(RK_ACC_SETUP / inv * 4096.0f);
         blank = b2 > 32767 ? 32767 : b2;
         inv *= 1.0f / (1.0f - RK_ACC_SETUP);
     }
-    rk_fx_comb(lb, i0, f0, ip, fp, in, fn, blank, cc == TX.c, ycol, ccol);
+    rk_fx_unblank(f->ya, blank, ycol);
     /* picture: the colour the level leaves (grey: no chroma at all); its luma low-pass below,
      * after the luma detail is back */
     const int pq_sat = rk_pq_sat();
@@ -1507,8 +1643,7 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
     rk_fx_matrix(inv, (g_acc_on && use_chroma ? acc_gain * g_chroma * (is_pal ? RK_ACC_CAL_PAL : RK_ACC_CAL) : 1.0f) *
                       (pq_sat < 256 ? (float)pq_sat * (1.0f / 256.0f) : 1.0f), &m);
     if (use_chroma) {
-        /* 2.45 x the burst reference in Q12 (x the ACC gain), the float path's 1-pole chroma LPF
-         * (0.70 / 0.30) */
+        /* 2.45 x the burst reference in Q12 (x the ACC gain) */
         const float cg = 2.45f * (g_acc_on && !is_pal ? 1.0f - RK_ACC_SETUP : 1.0f);
         /* Match the burst axes to the active FIR. Its response relative
          * to TX.taps has phase -0.49826 (NTSC), -0.48802 (PAL) radians.
@@ -1522,23 +1657,11 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
         }
         const int32_t bc2 = rk_fx_round(cg * burst_cos * 4096.0f);
         const int32_t bs2 = rk_fx_round(cg * burst_sin * 4096.0f);
-        rk_fx_chroma(cc, cs, ccol, (int16_t)bc2, (int16_t)bs2, ucol, vcol);
+        /* PAL: V the right way up (the vertical filters mix rows) */
+        rk_fx_rotate(f->cp, f->cq, bc2, bs2, pal_vneg, ucol, vcol);
         if (pq_on) {
-            /* PAL: V the right way up before the filters (they mix neighbouring pixels and rows) */
-            if (pal_vneg)
-                for (int x = 0; x < CVBS_OUT_W; x++) vcol[x] = -vcol[x];
-            rk_pq_chroma(ucol, vcol, pq_level);
             rk_pq_chroma_vertical(ucol, vcol, r, pq_level, inv);
-            rk_pq_luma_detail(ycol, ccol, cc, cs, (int16_t)bc2, (int16_t)bs2, ucol, vcol, pal_vneg, pq_level);
-        } else {
-            int32_t uf = 0, vf = 0;
-            const int32_t vs = pal_vneg ? -1 : 1;
-            for (int x = 0; x < CVBS_OUT_W; x++) {
-                uf += ((ucol[x] - uf) * 9830 + 16384) >> 15;
-                vf += ((vs * vcol[x] - vf) * 9830 + 16384) >> 15;
-                ucol[x] = uf;
-                vcol[x] = vf;
-            }
+            rk_pq_luma_detail(ycol, f->ccol, f->cc, f->cs, (int16_t)bc2, (int16_t)bs2, ucol, vcol, pal_vneg, pq_level);
         }
     }
     if (pq_level) rk_pq_luma(ycol, pq_level);
@@ -1555,13 +1678,13 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
 /* The sink after the pixels: one stage each for the profile, wherever the line runs. */
 static uint64_t g_decode_ticks, g_scale_ticks;   /* decoded on the sync thread itself */
 static uint64_t g_wait_ticks;                    /* the sync thread waited for the decode thread */
-static void rk_line_finish(fm_cvbs_demod_t *d, struct rk_line_rec *r, int on_sync_thread)
+static void rk_line_finish(fm_cvbs_demod_t *d, struct rk_line_rec *r, int on_sync_thread,
+                           struct rk_front *f, uint64_t t)
 {
-    uint64_t t = rk_tick();
     uint8_t *ny = 0, *nuv = 0;
     int nv12 = g_nv12_target != 0;
     if (nv12 && !g_nv12_target(&r->v, &ny, &nuv)) ny = nuv = 0;
-    rk_line_decode_fx(d, r, nv12, ny, nuv);
+    rk_line_back(d, r, f, nv12, ny, nuv);
     r->v.color_locked = d->color_locked;
     uint64_t decoded = rk_tick();
     uint64_t scale = 0;
@@ -1577,20 +1700,64 @@ static void rk_line_finish(fm_cvbs_demod_t *d, struct rk_line_rec *r, int on_syn
     }
 }
 
-static void rk_lq_run_one(void)
+/* Sleep until *word moves on from seen (count: how many sleep; the waker checks it after its store). */
+static void rk_lq_sleep(uint32_t *word, uint32_t seen, int *count)
 {
-    uint32_t r = __atomic_load_n(&g_lq.r, __ATOMIC_RELAXED);
-    rk_line_finish(g_lq.d, &g_lq.rec[r % RK_LQ_N], g_lq.mode == 1);
-    __atomic_store_n(&g_lq.r, r + 1u, __ATOMIC_SEQ_CST);
-    if (g_lq.mode == 2 && __atomic_load_n(&g_lq.waiting_r, __ATOMIC_SEQ_CST)) g_lq.wake(&g_lq.r);
+    __atomic_fetch_add(count, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(word, __ATOMIC_SEQ_CST) == seen) g_lq.wait(word, seen);
+    __atomic_fetch_sub(count, 1, __ATOMIC_SEQ_CST);
 }
 
-/* Sleep until *word moves on from seen (flag: who sleeps; the waker checks it after its store). */
-static void rk_lq_sleep(uint32_t *word, uint32_t seen, int *flag)
+/* Line n is decoded: the next one's turn (every sleeper on r looks again). */
+static void rk_lq_done(uint32_t n, uint32_t field)
 {
-    __atomic_store_n(flag, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(word, __ATOMIC_SEQ_CST) == seen) g_lq.wait(word, seen);
-    __atomic_store_n(flag, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_lq.bfield, field, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_lq.bseen, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_lq.r, n + 1u, __ATOMIC_SEQ_CST);
+    if (g_lq.mode == 2)
+        for (int k = __atomic_load_n(&g_lq.waiting_r, __ATOMIC_SEQ_CST); k > 0; k--) g_lq.wake(&g_lq.r);
+}
+
+/* Queued line n, decoded on this thread with front f: its front as soon as its field's level is
+ * known (Auto: once a line of its own field is decoded; else, with every line before it done,
+ * it finishes the field before itself), then its back in line order. Same levels as at once. */
+static void rk_lq_decode(uint32_t n, struct rk_front *f, int on_sync_thread)
+{
+    struct rk_line_rec *rec = &g_lq.rec[n % RK_LQ_N];
+    const uint32_t field = rec->v.frames_completed;
+    if (g_lq.mode != 2) {
+        rk_pq_field(field);
+    } else if (g_pq_mode == 1 && g_pq_force < 0) {
+        for (;;) {
+            const uint32_t r = __atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST);
+            if (r == n) {                    /* the next back is this line's: no other runs */
+                rk_pq_field(field);
+                break;
+            }
+            if (__atomic_load_n(&g_lq.bseen, __ATOMIC_RELAXED) &&
+                (int32_t)(__atomic_load_n(&g_lq.bfield, __ATOMIC_RELAXED) - field) >= 0) break;
+            rk_lq_sleep(&g_lq.r, r, &g_lq.waiting_r);
+        }
+    }
+    uint64_t t = rk_tick();
+    rk_line_front(rec, f, rk_pq_level_for(field));
+    uint64_t front = rk_tick() - t;
+    if (g_lq.mode == 2) {
+        for (;;) {
+            const uint32_t r = __atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST);
+            if (r == n) break;
+            rk_lq_sleep(&g_lq.r, r, &g_lq.waiting_r);
+        }
+    }
+    rk_line_finish(g_lq.d, rec, on_sync_thread, f, rk_tick() - front);
+    rk_lq_done(n, field);
+}
+
+static void rk_lq_run_one(void)
+{
+    const uint32_t r = __atomic_load_n(&g_lq.r, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_lq.claim, r + 1u, __ATOMIC_SEQ_CST);
+    rk_lq_decode(r, &g_front[0], g_lq.mode == 1);
 }
 
 /* The sync thread sleeps on r (queue full, or a drain): the time is the WAIT stage. */
@@ -1698,6 +1865,7 @@ static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
     g_st.rendered_lines++;
     if (d->frames_completed != g_st.par_field) rk_field_parity(d, y);
 
+    rk_fx_tables_sync(d, d->sample_rate_hz, is_pal);
     struct rk_line_rec *r = rk_lq_slot();
     r->v.fb = d->fb;
     r->v.row = (unsigned)y;
@@ -1725,12 +1893,15 @@ static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
     r->start = g_st.line_start;
     r->valid = g_st.hist_valid;
     if (!g_lq.mode) {
-        rk_line_finish(d, r, 1);
+        uint64_t t = rk_tick();
+        rk_pq_field(r->v.frames_completed);
+        rk_line_front(r, &g_front[0], rk_pq_level_for(r->v.frames_completed));
+        rk_line_finish(d, r, 1, &g_front[0], t);
         return;
     }
     g_lq.d = d;
     __atomic_store_n(&g_lq.w, g_lq.w + 1u, __ATOMIC_SEQ_CST);
-    if (g_lq.mode == 2 && __atomic_load_n(&g_lq.waiting_w, __ATOMIC_SEQ_CST)) g_lq.wake(&g_lq.w);
+    if (g_lq.mode == 2 && __atomic_load_n(&g_lq.waiting_w, __ATOMIC_SEQ_CST) > 0) g_lq.wake(&g_lq.w);
 }
 
 
@@ -1750,6 +1921,7 @@ int rk_cvbs_decode_async(int mode, void (*wait)(uint32_t *word, uint32_t seen), 
     if (mode == 2 && (!wait || !wake)) return -1;
     g_lq.wait = wait;
     g_lq.wake = wake;
+    __atomic_store_n(&g_lq.claim, __atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_lq.mode, mode == 2 ? 2 : mode ? 1 : 0, __ATOMIC_SEQ_CST);
     return 0;
 }
@@ -1761,13 +1933,19 @@ unsigned rk_cvbs_decode_pending(void)
 
 void rk_cvbs_decode_worker(volatile int *quit)
 {
+    /* each worker its own front buffers; more workers than that share none (they would only wait) */
+    const int me = __atomic_fetch_add(&g_lq.workers, 1, __ATOMIC_SEQ_CST);
+    if (me >= RK_DECODE_WORKERS_MAX) return;
     while (!*quit) {
         uint32_t w = __atomic_load_n(&g_lq.w, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&g_lq.r, __ATOMIC_RELAXED) == w) {
+        uint32_t c = __atomic_load_n(&g_lq.claim, __ATOMIC_SEQ_CST);
+        if (c == w) {
             rk_lq_sleep(&g_lq.w, w, &g_lq.waiting_w);
             continue;
         }
-        rk_lq_run_one();
+        if (!__atomic_compare_exchange_n(&g_lq.claim, &c, c + 1u, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            continue;
+        rk_lq_decode(c, &g_front[me], 0);
     }
 }
 
@@ -2194,7 +2372,7 @@ static void rk_fs_groups(fm_cvbs_demod_t *d, const int16_t *q, uint32_t ng)
 static void rk_fs_run(fm_cvbs_demod_t *d, const uint8_t *p, uint32_t n)
 {
     uint64_t t0 = rk_tick();
-    rk_fx_tables(d, d->sample_rate_hz, d->detected_std == CVBS_STD_PAL);
+    rk_fx_tables_sync(d, d->sample_rate_hz, d->detected_std == CVBS_STD_PAL);
     if (!g_fs.a4) {
         const float pole = 1.0f - d->sync_lpf_alpha;
         g_fs.a4 = rk_fx_round((1.0f - pole * pole * pole * pole) * 32768.0f);

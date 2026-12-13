@@ -968,10 +968,13 @@ static s64 thread_spawn(void (*fn)(void), void *stack_top)
 }
 static u8 g_reader_stack[256 * 1024] __attribute__((aligned(16)));
 static u8 g_demod_stack[512 * 1024] __attribute__((aligned(16)));
-static u8 g_decode_stack[256 * 1024] __attribute__((aligned(16)));
-/* #6/#11: scanline decode + scaling on their own thread (rk_cvbs_decode_async). <ipc>/decode_thread
- * = 0 keeps them in the demod thread (the old path, for A/B). */
-static int g_decode_thread = 1;
+#define DECODE_WORKERS_MAX 4                 /* RK_DECODE_WORKERS_MAX in rk_cvbs_demod.c */
+static u8 g_decode_stack[DECODE_WORKERS_MAX][256 * 1024] __attribute__((aligned(16)));
+/* #6/#11: scanline decode + scaling on their own threads (rk_cvbs_decode_async). <ipc>/decode_thread
+ * = the number of decode workers: 2 by default (docs/NEON-AUDIT.md, "Two decode workers": the
+ * fronts of two lines at once, the backs in line order), 1 the single decode thread before, 0 the
+ * decode in the demod thread (the old path, for A/B). */
+static int g_decode_thread = 2;
 
 static void nap_us(u32 us)
 {
@@ -1647,10 +1650,12 @@ static void stream_threads_start(void)
     if (g_threads_up) return;
     g_threads_up = 1;
     thread_spawn(reader_main, g_reader_stack + sizeof(g_reader_stack));
-    if (g_decode_thread && rk_cvbs_decode_async(2, lq_wait, lq_wake) == 0)
-        thread_spawn(decode_main, g_decode_stack + sizeof(g_decode_stack));
-    else
+    if (g_decode_thread && rk_cvbs_decode_async(2, lq_wait, lq_wake) == 0) {
+        for (int k = 0; k < g_decode_thread; k++)
+            thread_spawn(decode_main, g_decode_stack[k] + sizeof(g_decode_stack[k]));
+    } else {
         g_decode_thread = 0;
+    }
     thread_spawn(demod_main, g_demod_stack + sizeof(g_demod_stack));
 }
 
@@ -2837,7 +2842,11 @@ static void load_config_files(void)
     g_beam_enabled = g_canvas_viewer;
     scpy(path, g_ipc_dir); scat(path, "/decode_thread");
     n = read_file(path, t, sizeof(t) - 1);
-    if (n > 0) { t[n] = 0; g_decode_thread = parse_u32(t, NULL) != 0; }
+    if (n > 0) {
+        t[n] = 0;
+        u32 k = parse_u32(t, NULL);
+        g_decode_thread = (int)(k > DECODE_WORKERS_MAX ? DECODE_WORKERS_MAX : k);
+    }
     /* colour: 1 (default) ACC + phase colour killer + NTSC setup, 0 the old colour path */
     scpy(path, g_ipc_dir); scat(path, "/cvbs_acc");
     n = read_file(path, t, sizeof(t) - 1);

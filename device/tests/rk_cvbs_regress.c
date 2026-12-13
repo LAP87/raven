@@ -15,7 +15,7 @@
  * runs and compares it.
  *
  *   rk_cvbs_regress in=FILE [color=0|1] [std=auto|ntsc|pal] [blk=N] [ring=K] [split=SEED]
- *                   [gaps=OFF:LEN,...] [repeat=N] [async=0|1|2] [out=packed|nv12] [edges=FILE]
+ *                   [gaps=OFF:LEN,...] [repeat=N] [async=0|1|2] [workers=N] [out=packed|nv12] [edges=FILE]
  *                   [dump=FILE] [lead=N] [gapsfile=FILE]
  *
  * blk=N: samples per block (default 32736, one hook block); split=S: block sizes 1..blk drawn
@@ -150,7 +150,7 @@ static void line_sink(const struct rk_cvbs_line *l)
     g_field_color += l->color_locked != 0;
 }
 
-/* async=2: a real decode thread (Linux/Android only: pthread + futex) */
+/* async=2: real decode threads (workers=N of them; pthread + futex, elsewhere a short sleep) */
 #if defined(__linux__)
 #include <pthread.h>
 #include <linux/futex.h>
@@ -162,11 +162,23 @@ static void lq_wait(uint32_t *word, uint32_t seen)
     syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, seen, &to, 0, 0);
 }
 static void lq_wake(uint32_t *word) { syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0); }
-static volatile int g_worker_quit;
-static void *lq_worker(void *arg) { (void)arg; rk_cvbs_decode_worker(&g_worker_quit); return 0; }
+#define HAVE_DECODE_THREAD 1
+#elif defined(_WIN32)
+#include <pthread.h>
+#include <windows.h>
+static void lq_wait(uint32_t *word, uint32_t seen)
+{
+    if (__atomic_load_n(word, __ATOMIC_SEQ_CST) == seen) Sleep(0);
+}
+static void lq_wake(uint32_t *word) { (void)word; }
 #define HAVE_DECODE_THREAD 1
 #else
 #define HAVE_DECODE_THREAD 0
+#endif
+#if HAVE_DECODE_THREAD
+static volatile int g_worker_quit;
+static void *lq_worker(void *arg) { (void)arg; rk_cvbs_decode_worker(&g_worker_quit); return 0; }
+#define MAX_WORKERS 4
 #endif
 
 static uint64_t now_ns(void)
@@ -199,10 +211,10 @@ static uint64_t g_run_ns[MAX_JOBS];
 int main(int argc, char **argv)
 {
     const char *in = NULL, *std = "auto";
-    int color = 1, repeat = 1, async = 0;
+    int color = 1, repeat = 1, async = 0, workers = 1;
     uint32_t blk = 32736u, ring = 48u, split = 0;
 #if HAVE_DECODE_THREAD
-    pthread_t worker;
+    pthread_t worker[MAX_WORKERS];
     int worker_up = 0;
 #endif
     static uint64_t gap_off[MAX_GAPS], gap_len[MAX_GAPS];
@@ -218,6 +230,7 @@ int main(int argc, char **argv)
         else if (!strncmp(a, "split=", 6)) split = (uint32_t)strtoul(a + 6, NULL, 10);
         else if (!strncmp(a, "repeat=", 7)) repeat = atoi(a + 7);
         else if (!strncmp(a, "async=", 6)) async = atoi(a + 6);  /* decode: 0 inline, 1 queued, 2 thread */
+        else if (!strncmp(a, "workers=", 8)) workers = atoi(a + 8);   /* async=2: decode threads */
         else if (!strncmp(a, "out=", 4)) g_out_nv12 = !strcmp(a + 4, "nv12");
         else if (!strncmp(a, "blk=", 4)) blk = (uint32_t)strtoul(a + 4, NULL, 10);
         else if (!strncmp(a, "ring=", 5)) ring = (uint32_t)strtoul(a + 5, NULL, 10);
@@ -290,12 +303,14 @@ int main(int argc, char **argv)
         if (async == 2) {
 #if HAVE_DECODE_THREAD
             if (!worker_up) {
+                if (workers < 1) workers = 1;
+                if (workers > MAX_WORKERS) workers = MAX_WORKERS;
                 rk_cvbs_decode_async(2, lq_wait, lq_wake);
-                pthread_create(&worker, 0, lq_worker, 0);
-                worker_up = 1;
+                for (int k = 0; k < workers; k++) pthread_create(&worker[k], 0, lq_worker, 0);
+                worker_up = workers;
             }
 #else
-            fprintf(stderr, "async=2 needs Linux\n");
+            fprintf(stderr, "async=2 needs threads\n");
             return 2;
 #endif
         } else {
@@ -369,8 +384,8 @@ int main(int argc, char **argv)
 #if HAVE_DECODE_THREAD
     if (worker_up) {
         g_worker_quit = 1;
-        lq_wake((uint32_t *)&g_worker_quit);   /* not the word it sleeps on: it times out */
-        pthread_join(worker, 0);
+        lq_wake((uint32_t *)&g_worker_quit);   /* not the word they sleep on: they time out */
+        for (int k = 0; k < worker_up; k++) pthread_join(worker[k], 0);
     }
 #endif
     for (uint32_t i = 0; i < ring; i++) free(slots[i]);

@@ -166,6 +166,26 @@ def test_output_does_not_depend_on_block_size_ring_or_decode_thread(tmp_path):
                 assert got["fields"] == ref, (case.name, plan, extra)
 
 
+@pytest.mark.parametrize("pq", [0, 1, 2])
+def test_two_or_more_decode_workers_give_the_same_rows(tmp_path, pq):
+    """docs/NEON-AUDIT.md, "Two decode workers": the workers decode the fronts of different lines at
+    once and the backs in line order; every row, in every picture mode (Auto's level comes from the
+    fields before, finished by the first line of each field), equals the decode on one thread,
+    across uneven blocks and gaps, on clean, noisy and colourless inputs."""
+    exe = nr.build_host(tmp_path)
+    for case in nr.make_cases():
+        path = _case_file(tmp_path, case)
+        for extra in ({}, {"gaps": nr.gaps_for(case)}):
+            base = {"split": 0, "pq": pq, "out": "nv12", **extra}
+            ref = nr.run_local(exe, case, base, path)
+            assert ref["fields"]
+            for plan in ({"async": 2, "workers": 1}, {"async": 2, "workers": 2, "blk": 4000, "split": 5},
+                         {"async": 2, "workers": 3, "blk": 701, "ring": 160}, {"async": 1, "blk": 700}):
+                got = nr.run_local(exe, case, {**base, **plan}, path)
+                assert got["fields"] == ref["fields"], (case.name, pq, plan, extra)
+                assert got["nv12"] == ref["nv12"], (case.name, pq, plan, extra)
+
+
 def test_decoder_writes_the_same_nv12_rows_as_the_packed_path(tmp_path):
     """Phase B: with an NV12 target the decoder writes luma and chroma rows straight into the
     field (no packed fb, no copy in the sink). Per field the rows equal what the daemon's sink
