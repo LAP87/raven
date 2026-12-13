@@ -456,3 +456,67 @@ def test_shedding_on_backlog_time(tmp_path):
     assert by_time * 2 <= by_lines, (by_time, by_lines)
     shed, p99 = _shed_run(exe, src, "slow=90", "shed_us=12000")
     assert shed > 20 and p99 < 25.0, (shed, p99)
+
+
+def test_worker_cannot_claim_unpublished_record(tmp_path):
+    """Advance the producer and a peer between the worker's two queue loads."""
+    src = tmp_path / "claim.c"
+    src.write_text(r'''
+#include <assert.h>
+static void after_load(const void *p);
+#define __atomic_load_n(p, order) ({ __auto_type snapshot = __atomic_load_n(p, order); after_load(p); snapshot; })
+#include "rk_cvbs_demod.c"
+#undef __atomic_load_n
+
+static volatile int quit;
+static void after_load(const void *p)
+{
+    if (!g_lq.w && (p == &g_lq.w || p == &g_lq.claim))
+        g_lq.w = g_lq.claim = g_lq.r = 1;
+}
+static void idle(uint32_t *p, uint32_t seen)
+{
+    assert(p == &g_lq.w && seen == 1);
+    quit = 1;
+}
+static void stale_marker(const struct rk_cvbs_field_end *f)
+{
+    quit = 1;
+}
+int main(void)
+{
+    g_lq.mode = 2;
+    g_lq.wait = idle;
+    rk_cvbs_set_field_end(stale_marker);
+    g_lq.rec[1].marker = 1; /* stale slot, never published */
+    rk_cvbs_decode_worker(&quit);
+    return g_lq.claim != 1 || g_lq.r != 1;
+}
+''', encoding="utf-8")
+    exe = tmp_path / ("claim.exe" if os.name == "nt" else "claim")
+    subprocess.run([sys.executable, "-m", "ziglang", "cc", "-O2", "-UNDEBUG",
+                    f"-I{nr.OPENDJI}", f"-I{nr.DEVICE}", src, "-o", exe], check=True)
+    subprocess.run([exe], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("pal,setup", [(True, 0), (False, 0), (False, 7.5)])
+def test_auto_shadow_steps(tmp_path, monkeypatch, pal, setup):
+    """Keep the same shadow steps when the brightest patch changes."""
+    exe = nr.build_host(tmp_path)
+    src, dump = tmp_path / "grey.fm8", tmp_path / "grey.bin"
+    levels = []
+    for peak in (30, 95):
+        bars = [(setup + y, 0, 0) for y in (0, 3, 6, 9, 12, 16)] + [(peak, 0, 0)]
+        monkeypatch.setattr(nr, "BARS", bars)
+        bb = nr.composite(pal, 7, box=False)
+        nr.through_channel(bb, 24, seed=7).tofile(src)
+        subprocess.run([exe, f"in={src}", f"dump={dump}", "pq=1", "color=1",
+                        "std=pal" if pal else "std=ntsc"], check=True, capture_output=True)
+        a = np.fromfile(dump, dtype="<u4").reshape(-1, 642)
+        y = a[(a[:, 0] >= 4) & (a[:, 1] > 15) & (a[:, 1] < 220), 2:] & 255
+        assert len(y) >= 600
+        steps = np.array([y[:, x-20:x+20].mean() for x in range(45, 540, 91)])
+        assert 16 <= steps[0] < 20
+        assert np.min(np.diff(steps)) > 3
+        levels.append(steps)
+    assert np.max(abs(levels[0] - levels[1])) < 8, levels

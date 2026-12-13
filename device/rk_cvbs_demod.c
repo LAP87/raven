@@ -1017,6 +1017,7 @@ static struct {
     uint32_t rate, field;
     int pal, invert, ready;
     unsigned count;
+    unsigned low_rows, low_fields;
 } g_levels;
 
 static void rk_insert_level(float *values, unsigned n, float x)
@@ -1053,7 +1054,13 @@ static void rk_track_levels(const struct rk_line_rec *r, float *blank, float *in
         r->start <= g_levels.last || r->start - g_levels.last > r->sample_rate_hz / 50u) {
         g_levels.ready = 0;
         g_levels.count = 0;
+        g_levels.low_rows = g_levels.low_fields = 0;
     } else if (r->v.frames_completed != g_levels.field) {
+        /* Two fields with sustained active video near blanking indicate
+         * zero-setup NTSC. Keep that decision through bright scenes. */
+        if (g_levels.low_fields < 2)
+            g_levels.low_fields = g_levels.low_rows >= 60 ? g_levels.low_fields + 1 : 0;
+        g_levels.low_rows = 0;
         unsigned groups = g_levels.count / 5;
         if (groups >= 5) {
             float limit = g_levels.span.held * 0.08f;
@@ -1076,6 +1083,27 @@ static void rk_track_levels(const struct rk_line_rec *r, float *blank, float *in
     g_levels.rate = r->sample_rate_hz;
     g_levels.pal = r->is_pal;
     g_levels.invert = r->invert;
+}
+
+static int rk_ntsc_setup(const int16_t *y, int32_t blank, unsigned row)
+{
+    if (g_pq_mode != 1) return 1;
+    if (g_levels.low_fields == 2) return 0;
+    /* Ignore blanking at the edges. Average short patches so a single
+     * noise spike or chroma trough cannot count as a black region. */
+    if (g_levels.ready && row >= 16 && row < 224) {
+        const int limit = rk_fx_round(g_levels.span.held * (4096.0f * 8 * 0.035f));
+        int hits = 0;
+        for (int x = 32; x < CVBS_OUT_W - 32; x += 32) {
+            int sum = -8 * blank;
+            for (int i = 0; i < 8; i++) sum += y[x+i];
+            if (sum >= -limit && sum <= limit && ++hits == 2) {
+                g_levels.low_rows++;
+                break;
+            }
+        }
+    }
+    return 1;
 }
 
 /* Picture: FM clicks filled by a straight line from the good sample before to the good one after
@@ -1504,6 +1532,13 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
         float video_span = glob_span * 0.7143f;
         if (line_sync_h > glob_span * 0.14f && line_sync_h < glob_span * 0.45f)
             video_span = 0.65f * (line_sync_h * 2.5f) + 0.35f * video_span;
+        /* Auto: a dark scene may have no white at all. When sync exceeds
+         * 45% of the envelope the blend drops out. Allow up to 1.25x
+         * nominal gain at that boundary, tapering back toward 40 IRE
+         * sync as the envelope shrinks to just the sync pulse. */
+        else if (g_pq_mode == 1 && line_sync_h >= glob_span * 0.45f && line_sync_h <= glob_span) {
+            video_span = 2.0f * line_sync_h + (line_sync_h - glob_span * 0.45f);
+        }
         if (video_span < 0.04f) video_span = 0.04f;
         inv = 1.0f / video_span;
         /* picture: the noise on the sync tip (raw samples, xs[j] = sample lo + j), as a share of
@@ -1651,7 +1686,8 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
     if (blank < -32768) blank = -32768;
 
     /* 4. the comb's luma off black, the colour, the matrix, the row */
-    if (g_acc_on && !is_pal) {
+    const int setup = g_acc_on && !is_pal && rk_ntsc_setup(f->ya, blank, r->v.row);
+    if (setup) {
         /* NTSC setup: black is 7.5 % of the span above blanking (the burst read blanking itself) */
         int32_t b2 = blank + rk_fx_round(RK_ACC_SETUP / inv * 4096.0f);
         blank = b2 > 32767 ? 32767 : b2;
@@ -1668,7 +1704,7 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
                       (pq_sat < 256 ? (float)pq_sat * (1.0f / 256.0f) : 1.0f), &m);
     if (use_chroma) {
         /* 2.45 x the burst reference in Q12 (x the ACC gain) */
-        const float cg = 2.45f * (g_acc_on && !is_pal ? 1.0f - RK_ACC_SETUP : 1.0f);
+        const float cg = 2.45f * (setup ? 1.0f - RK_ACC_SETUP : 1.0f);
         /* Match the burst axes to the active FIR. Its response relative
          * to TX.taps has phase -0.49826 (NTSC), -0.48802 (PAL) radians.
          * The burst projection uses the conjugate response. */
@@ -2117,8 +2153,11 @@ void rk_cvbs_decode_worker(volatile int *quit)
     const int me = __atomic_fetch_add(&g_lq.workers, 1, __ATOMIC_SEQ_CST);
     if (me >= RK_DECODE_WORKERS_MAX) return;
     while (!*quit) {
-        uint32_t w = __atomic_load_n(&g_lq.w, __ATOMIC_SEQ_CST);
+        /* Snapshot claim first. Otherwise a peer can consume newly published
+         * work between loads, leaving claim beyond a stale w. The CAS below
+         * rejects a claim that moved while we were reading w. */
         uint32_t c = __atomic_load_n(&g_lq.claim, __ATOMIC_SEQ_CST);
+        uint32_t w = __atomic_load_n(&g_lq.w, __ATOMIC_SEQ_CST);
         if (c == w) {
             rk_lq_sleep(&g_lq.w, w, &g_lq.waiting_w);
             continue;
