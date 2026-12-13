@@ -1,12 +1,14 @@
 # Goggles N3 port notes (`zv300`, fw `01.00.0900`)
 
-**Status: bench bringup (2026-12-13).** The hook + CP fusion image load, the AP enumerates
-`2ca3:1020`, `CMD_SET_CFG` (layout `n3`) is accepted, a 5806 MHz tune locks in 56–69 ms and
-`CMD_IQ_STREAM_BLK` returns real FM-S8 blocks with the CP fusing. The stock L1C2 search/AGC
-cycle is **held off** by a profile-driven `CMD_SEARCH_HOLD` (site `0x73029d70`, measured
-31.6 % → 100.0 % STRONG). `s2/profiles/n3_0900.json` carries `"status": "bringup"`. It is
-**not** `ported` until a real analog picture is seen; the remaining issue is CP-scheduling
-headroom on the short 3 ms ring, not the AGC cycle. See “Bench bringup 2026-12-13” below.
+**Status: live 60 FPS continuous VIDEO0 bringup (2026-12-13).** On Goggles N3
+(`e3t_zv300`, fw `01.00.0900`, build `29024`, `za530_lite`), the hook + CP fusion image
+deliver **940–944 FM-S8 blocks/s (100 % duty cycle)** with **0 CP overruns** across
+305,918 consecutive jobs (`AP push gap max = 1.16 ms`), **0 drops / 0 gap_overrun**,
+**57–58 FPS** on native `VIDEO0`, **+9.2–10.3 dB** auto-gain CVBS SNR, and a **5.0 s**
+51-channel hardware scan (`R5 5806 MHz -50 dBm hit=2`). Passed >129 s continuous soak
+without Sparrow2 AP watchdog reset. `s2/profiles/n3_0900.json` keeps `"status": "bringup"`
+until on-device LK bringup / SELinux standalone install is ported (currently PC-assisted
+RAM-only bringup). See “Zero-overrun continuous streaming (2026-12-13)” below.
 
 ## Why this is not a profile clone
 
@@ -428,3 +430,63 @@ Installing it on the N3 0900 from the bench does **not** work as the G3 flasher 
 So the standalone/VIDEO0 path is not yet testable on this unit; the PC-bringup daemon path
 (`rk_analogd --ipc /data/local/tmp/raven-analog`) is, and it produced the picture above.
 `/vendor` was remounted back to `ro` after the attempt.
+
+## Zero-overrun continuous streaming, dual-site search hold & cal alignment (2026-12-13)
+
+Five root causes were isolated and fixed live on N3 (`fw 01.00.0900`, `za530_lite`),
+taking the stream from ~640 blocks/s with ~60 Hz 6 ms dropouts (`st_gap_overrun ~6.4M/s`,
+`AP overrun = 431`) to **100 % continuous 940–944 blocks/s with zero overruns**:
+
+1. **Dual-site `search_hold` (`0x73029d70` + `0x73029de4`) — eliminates the 60 Hz 6 ms RX dropouts.**
+   Even with `case 2` (`0x73029d70`) held, live 1 ms tracing of `0x7124c4f4` (`state`) and
+   `RXDFE2_TICKS` showed `state` transitioning externally `2 → 3` every ~10–40 ms whenever a
+   strong analog VTX was present. Disassembly of `l1c_bllk.bin` identified the writer at
+   `0x71038354` (O4 sync-detect callback: `if (state == 2) state = 3`). In `l1c_seg1.bin`'s
+   `tbb` at `0x73029c00`, `case 3` (`0x73029de4`, stock `0x20bae06d`: `b.n 0x73029ec2; movs r0,#0xba`)
+   closed the RX window (`#0xbb`) and walked `3 → 4 → 5 → 6 → 7 → 0 → 1 → 2` over 6.0 ms
+   (~36 % dead airtime). Adding a profile-driven second guarded hold site
+   (`search_hold.branch2_addr = 0x73029de4`, `0x20bae06d → 0x20bae036` = `b.n 0x73029e54; movs r0,#0xba`)
+   routes `case 3` to the exact same keep-window-open target as `case 2`:
+   - Live tick trace: `1805 / 1805` ticks over 1.1 s (`0` frozen); restoring both words
+     cleanly resumes stock search and 51-channel scanning.
+   - Live `cp-status` across 305,918 consecutive CP jobs: `AP overrun = 0` (was `431`),
+     `AP push gap max = 724,201` cycles (`1.16 ms`, down from `3,771,669` = `6.04 ms`).
+2. **N3 RXDFE I/Q calibration alignment (`rk_cal_align`).**
+   `l1c_bllk` (`0x7103a180`) reads 5.8 GHz (`band = 3`) RXDFE I/Q cal from SHARERAM
+   `0x73195c40 + a*0x24` (`+0x00` mode, `+0x04..+0x10` taps `c0..c3`, `+0x20` valid).
+   On this unit `RXDFE2` (`0x73195c88`) was calibrated in path mode 3 (`0x712136b0 = 0xb503`)
+   while `RXDFE3` (`0x73195cac`) was in mode 2 (`0x71214ab0 = 0xb502`) — 1 sample out of
+   phase between the two live chains. Shifting mode `3 → 2` with taps `(0, c0, c1, c2 + c3)`
+   aligned both descriptors (`0xb502`).
+3. **4.0 ms AP ring (`0x78000`) + AP task priority `0x15` with 20 ms cooperative yield.**
+   Enlarged `ap_ring.length` from `0x5a000` (3 ms) to `0x78000` (4 ms) with `out_base = 0x733b8000`,
+   `out_length = 0x8000` inside the verified 512 KiB quiet window (`0x73340000..0x733bffff`).
+   Setting `RK_TASK_PRIO = 0x15u` (above `ui_rpt`/`data_feed` at `0x14`, below `ipc_sendbuf` at
+   `0x18`) with `RK_STREAM_YIELD_MS = 20` on short-ring profiles dropped `AP phase max` 14×
+   (`717,760 → 52,334` cycles = `0.084 ms`) and passed a **>129 s** continuous soak (past
+   `dev_mgr_t`'s 100 s `rw_lock` timeout).
+4. **Live-tick guard in `wait_active_rx_phase()` (`0xE000E112` fix).**
+   Requires `RXDFE2` ticks (`0x520430b8`) to advance alongside `REG32(0x52043018) >= 0x400`,
+   preventing `search_hold` from freezing a closed window whose power register held a stale value.
+5. **N3 auto-gain start (`+20 dB`) and `fine_db = 48 dB` (`rk_analogd`).**
+   Starting N3 (`!g_gain_state`) at `0 dB` pushed empty channels into the `±1 LSB` noise floor
+   (triggering `quad8_layout_matches` repeated-record rejects) and left a 4 m VTX at `0 dB`
+   (`pq_snr_cdb = 6.2 dB`). Starting at `+20 dB` with `fine_db = 48 dB` lets auto-gain
+   converge cleanly to `+15 dB` (`gain_level_cdb = 523`), raising SNR to **`+9.18 dB`**
+   (auto) / **`+10.33 dB`** (+20 dB) and halving FM clicks (`2837 → 1441`), while `GAIN_FAST`
+   still steps down `-9 dB` in 1 ms on a close VTX.
+
+### Live benchmark summary (`R5 5806 MHz`, N3 `0900`, `analog_view` on native `VIDEO0`)
+
+| Metric | Before (3 ms ring, single-site hold) | After (4 ms ring, dual-site hold + cal + gain) |
+| --- | --- | --- |
+| `st_blocks` / s | ~640 | **940–944** (100 % continuous) |
+| `st_gap_overrun` | ~6.4M samples/s | **0** |
+| `AP overrun` (`cp-status`) | 431 | **0 / 305,918 jobs** |
+| `AP push gap max` | `3,771,669` cyc (6.04 ms) | **`724,201` cyc (1.16 ms)** |
+| `AP phase max` | `717,760` cyc (1.15 ms) | **`52,334` cyc (0.084 ms)** |
+| `st_drops` / `st_skipped` | 6–75 / 17–25 | **0 / 0** |
+| `st_video0` (native `VIDEO0`) | 24–40 FPS | **57–58 FPS** (`sharp`: `st_line_ns = 29.7 µs`) |
+| `pq_snr_cdb` (auto) | 4.3–4.5 dB | **9.18 dB** (`gain_db = 15`, `clicks = 1441`) |
+| 51-ch `search all` scan | locked / hung | **5.0 s** (`R5 5806 MHz -50 dBm hit=2`) |
+| Continuous soak | stalled | **>129 s** (`usb=1, link=1, 0 overruns`) |

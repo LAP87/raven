@@ -1162,8 +1162,9 @@ static int gain_frame(u32 code, u32 ns, int now)
     if (total) {
         int top_db = top + GAIN_BIN0;                         /* at a gain of 0 */
         int aim = gain_clamp(GAIN_HIGH_DB - GAIN_ROOM_DB - top_db);
+        int fine_db = g_gain_state ? GAIN_FINE_DB : 48;       /* N3 (2 chains): +3..4 dB SNR up to ~56 dB */
         if (aim <= now - 4) to = aim;                          /* too close to the clip */
-        else if (aim >= now + 6 && !G.hold && top_db + now < GAIN_FINE_DB) to = aim;  /* weak */
+        else if (aim >= now + 6 && !G.hold && top_db + now < fine_db) to = aim;  /* weak */
     }
     for (u32 i = 0; i < GAIN_BINS; i++) G.ms[i] -= G.ms[i] / 40u;   /* 1 s memory */
     if (to != now) G.settle = GAIN_SETTLE;
@@ -1216,7 +1217,11 @@ static int gain_write_idle(int db)
 static int gain_initial(void)
 {
     if (!g_gain_ok || g_gain_mode == 0) return GAIN_NONE;
-    return g_gain_mode == 2 ? gain_clamp(g_gain_fixed) : 0;
+    if (g_gain_mode == 2) return gain_clamp(g_gain_fixed);
+    /* N3 (!g_gain_state): start at +20 dB so empty channels stay above the 1-LSB IQ8X4
+     * noise floor (avoiding layout-probe repeated-record rejects) and distant VTXs start
+     * near optimal SNR; GAIN_FAST drops by 9 dB in 1 ms if a close VTX clips. */
+    return !g_gain_state ? GAIN_MAX : 0;
 }
 
 static int cap_send_stream_request(void)
@@ -2847,7 +2852,7 @@ static void handle_line_cmd(const char *line)
         /* set-gain auto | stock | <dB -40..20> */
         const char *a = line + 9;
         int db = GAIN_NONE;
-        if (streq(a, "auto")) { g_gain_mode = 1; gain_reset_loop(); db = 0; }
+        if (streq(a, "auto")) { g_gain_mode = 1; gain_reset_loop(); db = gain_initial(); }
         else if (streq(a, "stock")) { g_gain_mode = 0; }
         else {
             int neg = *a == '-';
