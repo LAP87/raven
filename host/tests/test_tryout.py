@@ -139,7 +139,7 @@ def test_profile_for_accepts_the_g3_and_refuses_an_incomplete_profile(tmp_path, 
         "ap": {"omc_init": "0x1"},
     }))
     monkeypatch.setattr(profiles, "PROFILE_DIR", tmp_path)
-    with pytest.raises(t.TryoutError, match="incomplete"):
+    with pytest.raises(t.TryoutError, match="not ready"):
         t.profile_for(_FakeAdb("e3t_zv300", "10.00.59.41"))
 
 
@@ -160,3 +160,28 @@ def test_can_bringup_requires_the_l1c_runtime_words(tmp_path, monkeypatch):
     p = profiles.load("x")
     assert p.missing("runtime")
     assert "l1c_runtime.stock" in p.can_bringup()
+
+
+def test_can_bringup_refuses_an_unported_profile(tmp_path, monkeypatch):
+    """Complete addresses are not the same as a path someone has run."""
+    from raven_analog import profiles
+
+    complete = {
+        "id": "x",
+        "product": "e3t_zv300",
+        "status": "unported",
+        "fingerprint": {"ro_dji_build_version": "1", "omc_check_addr": "0x1", "omc_expect_word": "0x2"},
+        "ap": {"omc_slot": "0x1", **{k: "0x1" for k in profiles.AP_SYMBOLS}},
+        "lk": {"tbb_ap_byte": "0x1", "tbb_ap_noj": "0x2",
+               "tbb_boot_bytes": ["0x1"], "tbb_boot_value": "0x6"},
+        "l1c_runtime": {"layout": "n3", "dump_base_ptr": "0x1", "rxdfe_dump_ctl": "0x2",
+                        "rf_cur_nf": "0x3", "slots": ["0x1", "0x2", "0x3"],
+                        "stock": ["0x4", "0x5", "0x6"]},
+    }
+    (tmp_path / "x.json").write_text(json.dumps(complete))
+    monkeypatch.setattr(profiles, "PROFILE_DIR", tmp_path)
+    assert profiles.load("x").can_bringup() == ["status=unported"]
+
+    complete["status"] = "ported"
+    (tmp_path / "x.json").write_text(json.dumps(complete))
+    assert profiles.load("x").can_bringup() == []

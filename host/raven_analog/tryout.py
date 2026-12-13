@@ -312,7 +312,7 @@ def profile_for(adb: Adb) -> profiles.Profile:
     missing = prof.can_bringup()
     if missing:
         raise TryoutError(
-            f"profile {prof.id} is incomplete ({', '.join(missing)}): bringup would write unverified "
+            f"profile {prof.id} is not ready ({', '.join(missing)}): bringup would write unverified "
             "addresses. Fill the profile first (see docs/N3-PORT.md).")
     return prof
 
@@ -367,7 +367,7 @@ def cmd_doctor(a) -> int:
         missing = prof.can_bringup()
         line(not missing,
              f"goggles {product} build {build}: profile {prof.id}"
-             + ("" if not missing else f", {len(missing)} value(s) missing"),
+             + ("" if not missing else f", not ready: {', '.join(missing)}"),
              "incomplete profile: bringup would write unverified addresses (see docs/N3-PORT.md)")
     tg_ver = adb.sh("ls /vendor/tinkerglass 2>/dev/null", check=False).split()
     line(bool(tg_ver), f"tinkerglass on the goggles: {', '.join(tg_ver) or 'not found'}",

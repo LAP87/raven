@@ -104,10 +104,15 @@ class Profile:
         """Everything bringup needs (band 4 is optional: without it only 5725-5874 MHz tune).
 
         The L1C runtime words are required too: without them CMD_SET_CFG refuses and the hook
-        cannot tune, so a "complete" profile that cannot be configured must not pass the gate.
+        cannot tune. And a profile whose status is still "unported" is refused whatever its
+        fields say: complete addresses are not the same as a path someone has run, and on the
+        N3 the CP half is still G3-linked.
         """
-        return (self.missing("ap") + self.missing("fingerprint") + self.missing("lk")
+        need = (self.missing("ap") + self.missing("fingerprint") + self.missing("lk")
                 + self.missing("runtime"))
+        if self.status == "unported":
+            need.append("status=unported")
+        return need
 
     # ---- outputs -------------------------------------------------------------------------
     def header(self) -> str:
