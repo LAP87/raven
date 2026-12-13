@@ -534,11 +534,10 @@ static const char *waiting_message(int canvas, struct menu_start *start, time_t 
             }
             char tune_cmd[192];
             snprintf(tune_cmd, sizeof tune_cmd,
-                     "set-search-hold %d\nset-dc-cal %d\nset-std %s\nset-picture %s\nset-bw %d\n"
+                     "set-search-hold %d\nset-dc-cal %d\nset-std %s\nset-picture %s\n"
                      "set-mode analog band %c ch %d freq %d\n",
                      cfg.rf_assist ? 1 : 0, cfg.rf_assist ? 1 : 0,
                      cfg.std == 2 ? "pal" : (cfg.std == 1 ? "ntsc" : "auto"), rk_picture_name(cfg.picture),
-                     cfg.bw20 ? 20 : 10,
                      RK_BAND_LETTERS[cfg.band], cfg.channel + 1, freq);
             int queued = request_receiver(tune_cmd);
             if (queued < 0)
@@ -922,9 +921,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     }
 #endif
 
-    int return_fd = -1;
-    if (access(RK_ANALOG_IPC "/video0_wake", F_OK) == 0)
-        return_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    int return_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     v0_observe_returns(return_fd, NULL);
     while (!stop_requested()) {
         receiver_running(start);
@@ -971,12 +968,15 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
 #endif
             unsigned h = native_frame->hdr.mode == MODE_ANALOG && canvas_sequence()
                 ? native_frame->hdr.h : 0;
+            unsigned was_cropped = aspect.crop;
             v0_aspect_update(&aspect, mode, native_frame->hdr.freq_mhz, h, native_frame->pixels.y);
             v0_width = aspect.width;
             v0_pq_level = rk_canvas_pq_level(native_frame->hdr.reserved[RK_CANVAS_PQ]);
             /* Beam deadlines refer to uncropped panel rows. Zoom needs full fields. */
-            if (aspect.crop && (beam.front || beam.tracing || beam.seed))
-                v0_beam_disarm(&beam, &shared_canvas->beam, 0, 0);
+            if (use_beam && shared_canvas && V0.active && !!was_cropped != !!aspect.crop) {
+                if (aspect.crop) v0_beam_stop(&beam, &shared_canvas->beam);
+                else v0_beam_start(&beam, allow_panel_sync);
+            }
         }
         if (use_beam && !aspect.crop && V0.active && shared_canvas && start->demod_ready) {
             /* read_canvas drains the eventfd. Consume stripes afterwards so
@@ -996,7 +996,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     if (!stop_peek()) snprintf(failure, sizeof failure, "%s", v0_error);
                     break;
                 }
-                if (use_beam && shared_canvas) v0_beam_start(&beam, allow_panel_sync);
+                if (use_beam && shared_canvas && !aspect.crop) v0_beam_start(&beam, allow_panel_sync);
             }
             struct timespec now = {0};
             clock_gettime(CLOCK_MONOTONIC, &now);
@@ -1043,10 +1043,14 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     snprintf(failure, sizeof failure, "VIDEO0 buffers did not return (%d).", ETIMEDOUT);
                     break;
                 }
-                if (return_fd >= 0 && native_frame) {
+                /* A busy plane did not consume this sequence. Drop the pin before
+                 * waiting so the producer can replace it with a fresher field. */
+                if (native_frame) {
                     shared_sequence = previous_sequence;
                     native_frame = NULL;
                     rk_canvas_unpin(shared_canvas);
+                }
+                if (return_fd >= 0) {
                     struct pollfd wake = { .fd = return_fd, .events = POLLIN };
                     uint64_t wait_t0 = v0_now_us();
                     vstats.ret_waits++;
@@ -1057,7 +1061,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                         (void)read(return_fd, &returned, sizeof(returned));
                     }
                 } else {
-                    usleep(8000);
+                    usleep(1000); /* eventfd unavailable */
                 }
                 continue;
             }

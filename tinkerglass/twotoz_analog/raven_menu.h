@@ -163,7 +163,6 @@ static void vm_sync_conf(struct view_menu *vm)
     vm->m.aspect = vm->conf.aspect;
     vm->m.topbar = vm->conf.topbar;
     vm->m.picture = vm->conf.picture;
-    vm->m.bw20 = vm->conf.bw20;
 }
 
 /* --- actions ---------------------------------------------------------------------------- */
@@ -468,11 +467,6 @@ static void vm_rx_change(struct view_menu *vm, int dir)
     switch (vm->rx_sel) {
     case RAVEN_RX_ASPECT:
         vm->m.aspect = vm->conf.aspect = (vm->conf.aspect + 3 + dir) % 3;
-        break;
-    case RAVEN_RX_BW:
-        vm->conf.bw20 = !vm->conf.bw20;
-        vm->m.bw20 = vm->conf.bw20;
-        vm_rx_send(vm->conf.bw20 ? "set-bw 20\n" : "set-bw 10\n");
         break;
     case RAVEN_RX_PICTURE:
         vm->conf.picture = (vm->conf.picture + 3 + dir) % 3;
