@@ -1,5 +1,6 @@
 """#23 regression: shared FM_S8 inputs through the decoder's stream API, and the SIMD audit."""
 import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -429,3 +430,29 @@ def test_a_bad_burst_neither_greys_a_line_nor_turns_its_hue(tmp_path, pal):
     grey, off = _burst_hits(exe, tmp_path, pal)
     assert grey == 0.0, grey
     assert off < 0.01, off
+
+
+def _shed_run(exe, src, *args):
+    r = subprocess.run([str(exe), f"in={src}", "std=ntsc", "async=2", "workers=2", "fieldend=1", "rt=1",
+                        "blk=16368", *args], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    sm = nr.parse(r.stdout)["summary"]
+    return int(sm["shed"]), int(sm["lat_p99"]) / 1000.0
+
+
+@pytest.mark.skipif((os.cpu_count() or 1) < 4, reason="real time with two workers and a feeder")
+def test_shedding_on_backlog_time(tmp_path):
+    """docs/NEON-AUDIT.md, "Shedding on backlog time": 2 s of bars fed in real time with two decode
+    workers at ~30 us a line (slow=25). A 20 ms USB hiccup every 100 ms: shedding on 12 ms of
+    backlog drops far fewer fields than on 160 lines (whose samples arrive late anyway). An
+    overloaded decoder (90 us a line): both shed, and the 12 ms rule keeps the delay bounded."""
+    exe = nr.build_host(tmp_path)
+    src = tmp_path / "bars.fm8"
+    nr.to_fm_s8(nr.composite(False, 120, color=True, box=False)).view(np.uint8).tofile(src)
+    shed, _ = _shed_run(exe, src, "slow=25", "shed_us=12000")
+    assert shed == 0                                   # keeps up: never sheds
+    by_lines, _ = _shed_run(exe, src, "slow=25", "hiccup=20:100", "shed_lines=160")
+    by_time, _ = _shed_run(exe, src, "slow=25", "hiccup=20:100", "shed_us=12000")
+    assert by_time * 2 <= by_lines, (by_time, by_lines)
+    shed, p99 = _shed_run(exe, src, "slow=90", "shed_us=12000")
+    assert shed > 20 and p99 < 25.0, (shed, p99)

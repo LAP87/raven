@@ -101,6 +101,13 @@ void rk_cvbs_set_field_tag(uint64_t tag);
 int rk_cvbs_field_async(void);   /* 1 when field ends go to the callback (no drain) */
 void rk_cvbs_decode_drain(void);
 unsigned rk_cvbs_decode_pending(void);
+/* The queued lines as time on the screen: pending lines x the workers' measured time per line
+ * (rk_cvbs_set_clock gives the clock; without one, or before a measurement, a line period).
+ * A burst of blocks after a USB hiccup queues many lines that the workers clear in a few ms;
+ * shedding on this instead of the line count drops a field only when the backlog is real. */
+void rk_cvbs_set_clock(uint64_t (*now_us)(void));
+unsigned rk_cvbs_decode_backlog_us(void);
+unsigned rk_cvbs_decode_line_ns(void);   /* the measured time per line (0: not yet) */
 void rk_cvbs_decode_worker(volatile int *quit);
 /* Monotonic stream sample index of the H-sync falling edge that terminated the most recently
  * decoded scanline (returns 1 when driven by a real H-sync pulse, 0 on flywheel free-run). */

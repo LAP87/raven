@@ -668,6 +668,11 @@ static struct {
     int workers;                   /* decode workers started (each has its g_front) */
     int mode;                      /* 0 at once, 1 queued (caller drains), 2 queued + worker threads */
     int waiting_r, waiting_w;      /* threads asleep on r (drain, full, a line's turn) / w (idle) */
+    /* the decode rate (rk_cvbs_decode_backlog_us): the time from one decoded line to the next
+     * while more were queued, an average over ~16 lines (ns, 0 not measured yet) */
+    uint64_t done_us;
+    int done_busy;
+    uint32_t line_ns;
     void (*wait)(uint32_t *word, uint32_t seen);
     void (*wake)(uint32_t *word);
     fm_cvbs_demod_t *d;
@@ -1717,8 +1722,27 @@ static void rk_lq_sleep(uint32_t *word, uint32_t seen, int *count)
 
 /* Line n is decoded (field: it was a line of that field, else a field end): the next one's turn
  * (every sleeper on r looks again). */
+static uint64_t (*g_now_us)(void);
+void rk_cvbs_set_clock(uint64_t (*now_us)(void)) { g_now_us = now_us; }
+
+/* After line n: the time since the line before, if the workers had more queued since then. */
+static void rk_lq_rate(uint32_t n)
+{
+    const uint64_t t = g_now_us();
+    if (g_lq.done_busy && g_lq.done_us && t > g_lq.done_us) {
+        uint64_t ns = (t - g_lq.done_us) * 1000u;
+        if (ns > 1000000u) ns = 1000000u;                  /* a stall counts as 1 ms */
+        const uint32_t old = __atomic_load_n(&g_lq.line_ns, __ATOMIC_RELAXED);
+        const uint32_t v = old ? (uint32_t)((int64_t)old + ((int64_t)ns - (int64_t)old) / 16) : (uint32_t)ns;
+        __atomic_store_n(&g_lq.line_ns, v ? v : 1u, __ATOMIC_RELAXED);
+    }
+    g_lq.done_us = t;
+    g_lq.done_busy = __atomic_load_n(&g_lq.w, __ATOMIC_SEQ_CST) - (n + 1u) > 0u;
+}
+
 static void rk_lq_done(uint32_t n, const uint32_t *field)
 {
+    if (field && g_now_us) rk_lq_rate(n);
     if (field) {
         __atomic_store_n(&g_lq.bfield, *field, __ATOMIC_RELAXED);
         __atomic_store_n(&g_lq.bseen, 1, __ATOMIC_RELAXED);
@@ -1969,6 +1993,19 @@ int rk_cvbs_decode_async(int mode, void (*wait)(uint32_t *word, uint32_t seen), 
 unsigned rk_cvbs_decode_pending(void)
 {
     return __atomic_load_n(&g_lq.w, __ATOMIC_SEQ_CST) - __atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST);
+}
+
+/* The queued lines in time: how long the decode workers take to clear them at their measured rate
+ * (before it is measured, or without a clock: one line period each, 63.6 us). */
+unsigned rk_cvbs_decode_backlog_us(void)
+{
+    const uint32_t ns = __atomic_load_n(&g_lq.line_ns, __ATOMIC_RELAXED);
+    return (unsigned)((uint64_t)rk_cvbs_decode_pending() * (ns ? ns : 63600u) / 1000u);
+}
+
+unsigned rk_cvbs_decode_line_ns(void)
+{
+    return __atomic_load_n(&g_lq.line_ns, __ATOMIC_RELAXED);
 }
 
 void rk_cvbs_decode_worker(volatile int *quit)

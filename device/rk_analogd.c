@@ -724,10 +724,18 @@ static int g_stream_synced;
 static int g_low_latency_jobs = 1;
 /* <ipc>/sync_field_end = 1: the old field end (the sync thread drains the decode thread), A/B */
 static int g_sync_field_end;
-/* <ipc>/shed_lines = N: shed the next field when more than N lines wait for the decode thread
- * (0 = off, the old behaviour). ~63.6 us a line: 160 = ~10 ms (measured 2026-12-13: 120 sheds
- * ~2 fields/s, 200 lets p99 grow; 160 is between). */
-static u32 g_shed_lines = 160u;
+/* Shed the next field when the decode workers are behind by more than g_shed_us of screen time:
+ * the queued lines at their measured rate (rk_cvbs_decode_backlog_us). Counting lines (Stan,
+ * 2026-12-13: shed_lines 160, ~10 ms of signal) also shed after the burst of blocks that follows
+ * a USB hiccup, although those samples are late anyway and shedding gains ~2 ms of p95; with a
+ * slow decoder 160 lines are far more than 10 ms, so the delay grew. Host, real time, 2 workers
+ * (test_shedding_on_backlog_time): 20 ms hiccups every 100 ms shed 20 fields of 120 by line
+ * count, 4 at 12 ms; overloaded (70..90 us a line) p99 delay 34..38 ms by line count, 15..16 ms
+ * at 12 ms (8 ms sheds more on hiccups, 16 ms lets the delay grow).
+ * <ipc>/shed_us = N (0 = off); <ipc>/shed_lines = N > 0 brings back the line count, for A/B. */
+static u32 g_shed_us = 12000u;
+static u32 g_shed_lines;
+static u32 g_backlog_max_us;   /* the largest backlog seen this status second (demod thread) */
 
 static inline void st_rel(u32 *p, u32 v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 static inline int ldi(const int *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
@@ -1691,8 +1699,13 @@ static void demod_main(void)
         /* shed the next field when the blocks or the decode thread's lines are behind: every
          * queued line is delay on the screen (2026-12-13: with async field ends the decode
          * thread's queue, up to 384 lines, is where a backlog builds) */
-        rk_cvbs_set_load(ld_acq(&g_sw) - rd > SB_SHED ||
-                         (g_shed_lines && rk_cvbs_decode_pending() > g_shed_lines));
+        {
+            const unsigned backlog = rk_cvbs_decode_backlog_us();
+            if (backlog > g_backlog_max_us) g_backlog_max_us = backlog;
+            const int lines_behind = g_shed_lines ? rk_cvbs_decode_pending() > g_shed_lines
+                                                  : g_shed_us && backlog > g_shed_us;
+            rk_cvbs_set_load(ld_acq(&g_sw) - rd > SB_SHED || lines_behind);
+        }
         count_work(&g_prep_blocks, 1u);
         g_feed_slot[fed % FEED_FIFO] = slot;
         rk_cvbs_set_field_tag(rx_us);
@@ -1722,6 +1735,7 @@ static void lq_wake(uint32_t *word)
 {
     sc6(SYS_futex, (u64)word, 129 /* WAKE_PRIVATE */, 1, 0, 0, 0);
 }
+static uint64_t decoder_clock_us(void) { return (uint64_t)now_us(); }   /* u64 is not uint64_t */
 static void decode_main(void)
 {
     rk_cvbs_decode_worker(&g_quit);
@@ -1733,6 +1747,7 @@ static void stream_threads_start(void)
     if (g_threads_up) return;
     g_threads_up = 1;
     thread_spawn(reader_main, g_reader_stack + sizeof(g_reader_stack));
+    rk_cvbs_set_clock(decoder_clock_us);
     if (g_decode_thread && rk_cvbs_decode_async(2, lq_wait, lq_wake) == 0) {
         for (int k = 0; k < g_decode_thread; k++)
             thread_spawn(decode_main, g_decode_stack[k] + sizeof(g_decode_stack[k]));
@@ -2609,6 +2624,8 @@ static void write_status(void)
     p = p_str(p, "\nfast_gain_blocks="); p = p_u64(p, g_fg_blocks);
     p = p_str(p, "\ndc_slow="); p = p_u64(p, (u64)g_dc_slow_cfg);
     p = p_str(p, "\nst_shed="); p = p_u64(p, work_delta(&st_shed, &last_shed));
+    p = p_str(p, "\nst_backlog_max_us="); p = p_u64(p, __atomic_exchange_n(&g_backlog_max_us, 0u, __ATOMIC_RELAXED));
+    p = p_str(p, "\nst_line_ns="); p = p_u64(p, rk_cvbs_decode_line_ns());
     p = p_str(p, "\nst_req_err="); p = p_u64(p, work_delta(&st_req_err, &last_req_err));
     p = p_str(p, "\nst_demod_pct="); p = p_u64(p, st_demod_us / 10000u);
     p = p_str(p, "\nst_synced="); p = p_u64(p, (u64)g_stream_synced);
@@ -2926,6 +2943,9 @@ static void load_config_files(void)
     scpy(path, g_ipc_dir); scat(path, "/shed_lines");
     n = read_file(path, t, sizeof(t) - 1);
     if (n > 0) { t[n] = 0; u32 v = parse_u32(t, NULL); if (v <= 380u) g_shed_lines = v; }
+    scpy(path, g_ipc_dir); scat(path, "/shed_us");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; u32 v = parse_u32(t, NULL); if (v <= 100000u) g_shed_us = v; }
     scpy(path, g_ipc_dir); scat(path, "/backlog_skip");
     n = read_file(path, t, sizeof(t) - 1);
     if (n > 0) {
