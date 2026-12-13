@@ -11,6 +11,8 @@ Tests:
    - False-V-sync single-pulse disturbance rejection (0.5H broad-pulse train validation)
 3. Profile & S2 build invariants (`host/raven_analog/profiles.py`, `s2build.py`):
    - `g3_1600` 60-byte `cfg_blob()` packing, the release hook fits its ITCM slot
+   - both profiles carry complete CP constants; the G3 CP header matches the constants the CP
+     image used to hardcode (so the G3 image is unchanged); both CP images build in profile
 """
 from __future__ import annotations
 
@@ -533,6 +535,107 @@ def test_profiles_cfg_blob_60_bytes():
     p = profiles.load("g3_1600")
     assert p.can_build_hook()
     assert len(p.cfg_blob()) == 60
+
+
+def _cp_macros(header: str) -> dict[str, int]:
+    macros: dict[str, int] = {}
+    for line in header.splitlines():
+        f = line.split()
+        if len(f) == 3 and f[0] == "#define" and f[1].startswith("RK_CP_") and f[2].startswith("0x"):
+            macros[f[1]] = int(f[2].rstrip("u"), 0)
+    return macros
+
+
+# The CP constants s2/rk_cp_fusion.h hardcoded for G3 1600 before the profile port. The generated
+# header must reproduce every one of them, or the G3 image would change.
+G3_CP_FROZEN = {
+    "RK_CP_ENTRY": 0x0006e500,
+    "RK_CP_GLOBAL_ENTRY": 0x7006e500,
+    "RK_CP_IDLE_GLOBAL": 0x70004118,
+    "RK_CP_IDLE_STOCK": 0xe7fdbf30,
+    "RK_CP_IDLE_BRANCH": 0xb9f2f06a,
+    "RK_CP_IDLE_PARK": 0xe7fde7fe,
+    "RK_CP_MAILBOX": 0x611ff000,
+    "RK_CP_DIAG": 0x611ff040,
+    "RK_CP_MPU_DUMP": 0x611ff100,
+    "RK_CP_OUTPUT": 0x611f0000,
+}
+G3_CP_MPU_FROZEN = {
+    "RK_CP_MPU_R13_RBAR": 0x732f001d,   # 0x732f0000 | VALID | region 13
+    "RK_CP_MPU_R13_RASR": 0x1302001f,   # WT, S 0, 64 KiB
+    "RK_CP_MPU_R14_RBAR": 0x7330001e,   # 0x73300000 | VALID | region 14
+    "RK_CP_MPU_R14_RASR": 0x1302c027,   # WT, S 0, SRD 0xc0, 1 MiB
+    "RK_CP_MPU_R15_RBAR": 0x611fe01f,   # 0x611fe000 | VALID | region 15
+    "RK_CP_MPU_R15_RASR": 0x130b0017,   # WB, 4 KiB
+}
+
+
+def test_profiles_cp_constants_complete():
+    """Both profiles fill every CP value the image, hook and loader use (schema check)."""
+    sys.path.insert(0, str(ROOT / "host"))
+    from raven_analog import profiles
+
+    required = ("RK_CP_ENTRY", "RK_CP_GLOBAL_ENTRY", "RK_CP_IDLE_GLOBAL", "RK_CP_IDLE_STOCK",
+                "RK_CP_IDLE_BRANCH", "RK_CP_IDLE_PARK", "RK_CP_MAILBOX", "RK_CP_DIAG",
+                "RK_CP_MPU_DUMP", "RK_CP_OUTPUT", "RK_CP_STACK", "RK_CP_STACK_LENGTH",
+                "RK_CP_ITCM_ORIGIN", "RK_CP_ITCM_LENGTH", "RK_CP_RING_BASE", "RK_CP_RING_END",
+                "RK_CP_MPU_R13_RBAR", "RK_CP_MPU_R13_RASR", "RK_CP_MPU_R14_RBAR",
+                "RK_CP_MPU_R14_RASR", "RK_CP_MPU_R15_RBAR", "RK_CP_MPU_R15_RASR")
+    for pid in ("g3_1600", "n3_0900"):
+        p = profiles.load(pid)
+        assert p.can_build_cp(), (pid, p.missing("cp"))
+        m = _cp_macros(p.cp_header())
+        assert not set(required) - set(m), (pid, sorted(set(required) - set(m)))
+        assert m["RK_CP_ENTRY"] == m["RK_CP_ITCM_ORIGIN"], pid
+        assert m["RK_CP_RING_END"] > m["RK_CP_RING_BASE"], pid
+        assert m["RK_CP_STACK_LENGTH"] == 0x1000, pid
+        ld = p.cp_linker_script()
+        assert (f"ITCM (rx) : ORIGIN = 0x{m['RK_CP_ITCM_ORIGIN']:x}, "
+                f"LENGTH = 0x{m['RK_CP_ITCM_LENGTH']:x}") in ld, pid
+        assert f"RAM (rw) : ORIGIN = 0x{m['RK_CP_STACK']:x}, LENGTH = 0x1000" in ld, pid
+        assert "@" not in ld, pid      # every placeholder was filled
+
+    n3 = _cp_macros(profiles.load("n3_0900").cp_header())
+    assert n3["RK_CP_ENTRY"] == 0x0006e500 and n3["RK_CP_ITCM_LENGTH"] == 0x1b00
+    assert n3["RK_CP_IDLE_GLOBAL"] == 0x70003bc6      # stock `wfi; b` (docs/CP-PORT-N3.md §5)
+    assert n3["RK_CP_IDLE_STOCK"] == 0xe7fdbf30
+    assert n3["RK_CP_IDLE_BRANCH"] == 0xbc9bf06a      # b.w 0x6e500 from 0x3bc6
+    assert n3["RK_CP_IDLE_PARK"] == 0xe7fde7fe
+    assert n3["RK_CP_RING_BASE"] == 0x73340000 and n3["RK_CP_RING_END"] == 0x733c0000
+    assert n3["RK_CP_MPU_R13_RBAR"] == 0x7330001d and n3["RK_CP_MPU_R13_RASR"] == 0x1302c327
+    assert n3["RK_CP_MPU_R14_RBAR"] == 0x7330001e and n3["RK_CP_MPU_R14_RASR"] == 0
+    for k in ("RK_CP_MAILBOX", "RK_CP_OUTPUT", "RK_CP_DIAG", "RK_CP_MPU_DUMP"):
+        assert n3[k] == G3_CP_FROZEN[k], k     # the AP pages do not move
+    assert n3["RK_CP_STACK"] == 0x611fe000 and n3["RK_CP_STACK_LENGTH"] == 0x1000
+
+
+def test_g3_cp_header_matches_frozen_constants():
+    """The generated CP header reproduces the old hardcoded G3 constants exactly, and the
+    checked-in defaults (s2/rk_cp_gen.h, s2/rk_cp_fusion.ld) are not stale."""
+    sys.path.insert(0, str(ROOT / "host"))
+    from raven_analog import profiles
+
+    p = profiles.load("g3_1600")
+    m = _cp_macros(p.cp_header())
+    for k, v in {**G3_CP_FROZEN, **G3_CP_MPU_FROZEN}.items():
+        assert m[k] == v, (k, hex(m[k]), hex(v))
+    assert (ROOT / "s2" / "rk_cp_gen.h").read_text(encoding="utf-8") == p.cp_header()
+    assert (ROOT / "s2" / "rk_cp_fusion.ld").read_text(encoding="utf-8") == p.cp_linker_script()
+
+
+def test_cp_fusion_builds_for_each_profile(tmp_path):
+    """`cp-fusion --profile <id>` links each profile's image into its own ITCM window."""
+    sys.path.insert(0, str(ROOT / "host"))
+    from raven_analog import profiles, s2build
+
+    images = {}
+    for pid in ("g3_1600", "n3_0900"):
+        p = profiles.load(pid)
+        out = tmp_path / f"cp_{pid}.bin"
+        assert s2build.main(["cp-fusion", "--profile", pid, "-o", str(out)]) == 0
+        assert 0 < out.stat().st_size <= p.cp("itcm_length")
+        images[pid] = out.read_bytes()
+    assert images["g3_1600"] != images["n3_0900"]     # the profile really changes the image
 
 
 def test_stream_ring_resume_and_signal_fence(tmp_path):
