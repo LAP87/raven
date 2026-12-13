@@ -630,10 +630,11 @@ static struct {
 } g_usb_spacing[2]; /* same response, next response */
 #define RENDER_MIN_US 4000u                  /* never drop 50 / 60 Hz fields on wakeup jitter */
 /* Behind by more than g_sb_skip blocks: jump to the newest g_sb_keep (a known gap). Every block
- * the decoder is behind is delay on the screen, so the limit is low (2026-12-13: was 24 / 8,
- * ~26 ms / ~8.5 ms at 16 KiB). <ipc>/backlog_skip = 2..40 blocks sets it for A/B tests. */
-#define SB_SKIP_DEFAULT 6u                   /* ~6.4 ms at 16 KiB */
-#define SB_KEEP_DEFAULT 2u                   /* ~2.1 ms */
+ * the decoder is behind is delay on the screen, but a skip throws samples away, so the limit
+ * stays a last resort; the decoder keeps up instead (two decode workers, no field-end drain).
+ * <ipc>/backlog_skip = 2..40 blocks sets it for A/B tests (6 tried 2026-12-13). */
+#define SB_SKIP_DEFAULT 24u                  /* ~26 ms at 16 KiB */
+#define SB_KEEP_DEFAULT 8u                   /* ~8.5 ms */
 static u32 g_sb_skip = SB_SKIP_DEFAULT, g_sb_keep = SB_KEEP_DEFAULT;
 /* Queue delay on the goggles: how long a block waited in g_sring before the sync stage took it,
  * and how many blocks were waiting then. Max and sum per status second (demod thread writes,
