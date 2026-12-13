@@ -124,16 +124,16 @@ way that looks like bad RF.
 
 Each step has a stop criterion; do not continue past a failed one.
 
-1. **AP hook on N3 `0900`.** The profile is complete enough to build it. `s2build` still
-   hardcodes `g3_1600`, so that flag has to come first. Stop: `CMD_INFO` answers, tune
+1. **AP hook on N3 `0900`.** The profile is complete enough to build it; selecting it needs
+   the `--profile` flag from the profile-driven target PR. Stop: `CMD_INFO` answers, tune
    locks, `RXDFE` status words read back.
 2. **L1C runtime config.** Dump base, dump control, scan slots are known; stock scan-state
    words are not (they are `null` in the profile). Stop: one continuous subframe, no
    overrun, `CMD_RESTORE_DIGITAL` puts stock back.
 3. **Quiet window.** Adopt `0x73340000..0x733bffff`. Stop: 60 s with the cache on and no
    stock overwrite.
-4. **Two-lane fusion on the CP.** The kernel side exists (`RK_QUAD_LANES=2`, see
-   [CP-LANES](CP-LANES.md)); the N3 entry point and link map do not. Stop: CP job under the
+4. **Two-lane fusion on the CP.** The kernel side exists in its own PR (`RK_QUAD_LANES=2`);
+   the N3 entry point and link map do not. Stop: CP job under the
    per-subframe budget with a real VTX, picture on the canvas.
 5. **Native presentation.** `ANALOG` in the N3 `libew_gls` menu (`0900` auto-object
    `0x640c730`) and the `VIDEO0` plane on `zv300`. Stop: analog under the DJI OSD, stock
