@@ -601,6 +601,7 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
 
         {
             v0_buf_t *b = beam->front;
+            v0_vshift = s->vshift;
             v0_scale_nv12_rows(s->y, s->uv, height, row, end, 0u, b->y, b->uv, b->stride);
             unsigned luma_end = rk_scale_row_start(end, height, V0_PANEL_H);
             v0_beam_flush(b->y, b->stride, top, luma_end);

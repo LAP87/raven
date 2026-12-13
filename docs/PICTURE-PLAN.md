@@ -117,12 +117,48 @@ optimum (which would filter even at 40 dB).
 - Menu: Receiver → **Picture: Auto / Sharp / Rescue**, saved as `picture=` in `analog.conf`,
   sent at start (`analog_view.c`).
 
+## Scaler: cubic and field parity (v0.1.05)
+
+Every field (240 / 288 lines) was scaled to the panel's 1080 rows on its own, linear, and both
+fields of a frame landed on the same rows. Interlaced cameras film the two fields half a field
+line apart, so horizontal edges jumped by about two panel rows at 60 Hz and the eye saw 240
+lines instead of 480.
+
+- **Field parity (decoder).** A field's first rendered row measures where it sits against the
+  start of its broad V-sync pulses (`rk_field_parity`, `vp_series`): interlaced fields alternate
+  by half a line. Each line carries `vshift` in quarter field lines (+1 lower, -1 higher, 0
+  progressive or unsure); the daemon passes it in the canvas header (`rk_canvas_pq_vshift`) and
+  in every line-mode stripe. Measured on the series start, not on the decoder's own row count,
+  so it also corrects how the line counter assigns rows after a V-sync (the second field comes
+  in through the 263-line wrap, ~0.78 rows off instead of 0.5).
+- **Scaler (viewer).** The scaler draws each field a quarter line down or up (luma; chroma rows
+  stay) and interpolates with Catmull-Rom cubic, vertical on quarter phases (1/128) and
+  horizontal (1/64, the 3x path at weights 5, 50, 21, 2), in NEON with a matching C path
+  (host/tests/picture.c, also under qemu-aarch64 in CI). Line mode clamps the taps to its
+  8-row stripe, as before.
+
+Host-tested (`picture_bench.ntsc_interlaced`: 525-line interlace with burst, through the real
+decoder and both scalers, 1440 wide; contrast left per frequency, against 20 cycles):
+
+| vertical, cycles per picture height | 60 | 100 | 140 | 180 |
+|---|---|---|---|---|
+| v0.1.04 (linear, no parity), two fields averaged | 0.80 | 0.43 | 0.16 | 0.02 |
+| v0.1.05 (cubic + parity) | 0.99 | 0.66 | 0.29 | 0.05 |
+
+A soft edge across the two fields: 0.46 rows apart as decoded, 0.04 after the shift (0.53 /
+0.03 at 10 dB CNR); a progressive source gets no shift (`test_picture_quality.py`).
+
+Horizontal detail is limited before the scaler: luma is `(2 raw + prev + next) / 4` at half a
+subcarrier cycle (a notch, cos^2(pi f / 2 fsc)): 0.15 contrast at 2.7 MHz, 0.02 at 3.8 MHz.
+
 ## On the goggles (to do)
 
 1. `analog.status` while flying out: `pq_snr_cdb` should fall smoothly, `pq_level` follow,
    `st_shed` and `st_drops` stay where Sharp has them (no sample or field is given up for this).
 2. A/B Sharp vs Auto on the same scene near and far; Rescue at the edge of range.
 3. `st_dec_pct` Auto vs Sharp: the E3T cost.
+4. Scaler: `view.stats` scale time v0.1.04 vs v0.1.05 (cubic reads four rows); a fine
+   horizontal pattern (a fence, a roof edge) should stop twittering.
 
 ## Next
 

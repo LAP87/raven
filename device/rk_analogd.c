@@ -760,6 +760,7 @@ static void bench_count_meter(u32 seq, u32 info)
 static struct rk_canvas_shared *g_shared_canvas;
 static u32 g_disp_seq;
 static u32 g_disp_slot_seq[RK_CANVAS_SLOTS], g_disp_slot_height[RK_CANVAS_SLOTS];
+static int g_disp_slot_vshift[RK_CANVAS_SLOTS], g_field_vshift;   /* field parity (rk_cvbs_line) */
 static u64 g_disp_rx_us[RK_CANVAS_SLOTS];
 
 static int g_field_work = -1;
@@ -889,6 +890,7 @@ static void beam_offer_row(const struct rk_cvbs_line *l, const struct rk_nv12_pi
     stripe->field = g_beam_field;
     stripe->row = (u16)first;
     stripe->height = (u16)height;
+    stripe->vshift = l->vshift;
     stripe->ready_us = now_us();
     memcpy(stripe->y, pixels->y + first * RK_CANVAS_WIDTH, sizeof(stripe->y));
     memcpy(stripe->uv, pixels->uv + first / 2u * RK_CANVAS_WIDTH, sizeof(stripe->uv));
@@ -902,6 +904,7 @@ static void beam_offer_row(const struct rk_cvbs_line *l, const struct rk_nv12_pi
 static void scale_decoded_line(const struct rk_cvbs_line *l)
 {
     unsigned row = l->row;
+    g_field_vshift = l->vshift;
     if (g_field_work < 0 || row >= l->out_h || row >= sizeof(g_field_written) || !g_field_written[row])
         return;
     beam_offer_row(l, direct_field_pixels((unsigned)g_field_work), row, l->out_h, l->frames_completed);
@@ -1453,6 +1456,7 @@ static void demod_publish(int f, u32 blocks, u64 rx_us)
             if (!seq) seq = 1u;
             g_disp_slot_seq[nx] = seq;
             g_disp_slot_height[nx] = (u32)g_demod.out_h;
+            g_disp_slot_vshift[nx] = g_field_vshift;
             g_disp_rx_us[nx] = rx_us;
             unsigned old = __atomic_exchange_n(&g_canvas_ready, (unsigned)nx + 1u, __ATOMIC_SEQ_CST);
             rk_canvas_release_slot(g_canvas_reserved, old);
@@ -2219,7 +2223,8 @@ static void render_canvas(void)
     u32 source = show_lock ? g_disp_slot_seq[video_slot] : 0u;
     header->reserved[RK_CANVAS_FIELD_SEQ] = source;
     header->reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
-    header->reserved[RK_CANVAS_PQ] = rk_canvas_pq(rk_cvbs_picture(), rk_cvbs_pq_level());
+    header->reserved[RK_CANVAS_PQ] = rk_canvas_pq(rk_cvbs_picture(), rk_cvbs_pq_level(),
+                                                  show_lock ? g_disp_slot_vshift[video_slot] : 0);
     rk_canvas_set_rx_us(header, g_bench && source ? g_disp_rx_us[video_slot] : 0u);
     rk_canvas_publish(g_shared_canvas, slot);
     if (g_canvas_viewer) {

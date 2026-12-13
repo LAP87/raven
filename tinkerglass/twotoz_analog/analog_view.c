@@ -985,6 +985,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             v0_aspect_update(&aspect, mode, native_frame->hdr.freq_mhz, h, native_frame->pixels.y);
             v0_width = aspect.width;
             v0_pq_level = rk_canvas_pq_level(native_frame->hdr.reserved[RK_CANVAS_PQ]);
+            v0_vshift = rk_canvas_pq_vshift(native_frame->hdr.reserved[RK_CANVAS_PQ]);
             /* Beam deadlines refer to uncropped panel rows. Zoom needs full fields. */
             if (use_beam && shared_canvas && V0.active && !!was_cropped != !!aspect.crop) {
                 if (aspect.crop) v0_beam_stop(&beam, &shared_canvas->beam);

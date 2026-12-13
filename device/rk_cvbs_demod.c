@@ -45,6 +45,13 @@ static struct {
     uint64_t last_vp_start;  /* sample index where previous >=13.5us broad pulse started */
     int      vp_armed;       /* 1 once at least one broad pulse has been seen */
     int      vp_in_broad;    /* 1 while inside the current >=13.5us broad pulse */
+    /* Field parity (docs/PICTURE-PLAN.md): vp_series is where the last run of broad pulses
+     * began (its first pulse). A field's first rendered row measures where it sits against them,
+     * phi = (line start - vp_series) / line - row, in 1/256 line: interlaced fields alternate by
+     * half a line (and by whatever the row count adds), the later one is drawn lower. */
+    uint64_t vp_series;
+    uint32_t par_field;
+    int      par_prev, vshift;
     uint64_t last_edge_samp; /* monotonic sample index of latest real H-sync falling edge */
     int      last_edge_valid;
     /* #21 auto standard from the field length: the time between V-sync trains, which does not
@@ -58,7 +65,7 @@ static struct {
     uint64_t line_start;
     uint64_t hist_w;          /* the stream sample index of the next fed sample */
     uint64_t hist_valid;      /* real samples from here (after a gap) */
-} g_st = { .click_rad = 2.4f, .declick = 1, .render = 1, .last_rendered = 1 };
+} g_st = { .click_rad = 2.4f, .declick = 1, .render = 1, .last_rendered = 1, .par_prev = -1 };
 /* Colour (cvbs_acc=1, the default): ACC, a colour killer on the burst's phase, NTSC setup. After
  * upstream tinkerglass mods/analog/view/fm_cvbs_demod.c (7c6f29f, AGPL-3.0-or-later, Zuim and
  * contributors; it credits FelipeCris, LAP87/OpenDJI PR #6, for the ACC): the FM link leaves the
@@ -1473,6 +1480,30 @@ static float rk_fs_mean(uint64_t from, uint64_t to, float fallback);
 /* The line comes from the 3.84 MS/s sync stage (rk_fs_run): its length is line_len, the level
  * windows come from the sync stage's history, and the pixel stage measures them again on its own
  * samples (relevel). */
+/* A field's first rendered row (row y, starting at g_st.line_start): its height against the field
+ * before, in quarter field lines (+ lower, - higher, 0 the same or unknown). Half the difference
+ * of the two fields' phases: each is drawn half way towards where it really is, which puts the
+ * pair a full difference apart. */
+static void rk_field_parity(const fm_cvbs_demod_t *d, int y)
+{
+    const int fresh = d->frames_completed == g_st.par_field + 1u;
+    g_st.par_field = d->frames_completed;
+    const float line = d->nom_line_samples;
+    int phi = -1;
+    if (g_st.line_start > g_st.vp_series && line > 1.0f) {
+        const float f = (float)(g_st.line_start - g_st.vp_series) / line;
+        if (f < 80.0f) phi = (int)((f - (float)y) * 256.0f + 4096.5f);   /* + 16 lines: >= 0 */
+    }
+    int shift = 0;
+    if (phi >= 0 && fresh && g_st.par_prev >= 0) {
+        int q = phi - g_st.par_prev;                      /* 1/256 line */
+        q = (q >= 0 ? q + 64 : q - 64) / 128;             /* quarter lines, half the difference */
+        if (q >= -3 && q <= 3) shift = q;
+    }
+    g_st.par_prev = phi;
+    g_st.vshift = shift;
+}
+
 static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
 {
     const int is_pal = (d->detected_std == CVBS_STD_PAL);
@@ -1525,6 +1556,7 @@ static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
     float inv_video_span = 1.0f / video_span;
 
     g_st.rendered_lines++;
+    if (d->frames_completed != g_st.par_field) rk_field_parity(d, y);
 
     struct rk_line_rec *r = rk_lq_slot();
     r->v.fb = d->fb;
@@ -1537,6 +1569,7 @@ static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
     r->v.sample_rate_hz = d->sample_rate_hz;
     r->v.edge_valid = g_st.last_edge_valid;
     r->v.edge_samp = g_st.last_edge_samp;
+    r->v.vshift = g_st.vshift;
     r->sample_rate_hz = d->sample_rate_hz;
     r->is_pal = is_pal;
     r->line_len = line_len;
@@ -1894,6 +1927,9 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
         if (!g_st.vp_in_broad && g_fs.run >= g_fs.k_broad) {
             g_st.vp_in_broad = 1;
             uint64_t p0 = now >= (uint64_t)g_fs.run ? now - (uint64_t)g_fs.run : 0u;
+            if (!g_st.vp_armed || p0 <= g_st.last_vp_start ||
+                (float)(p0 - g_st.last_vp_start) > g_fs.k_vp_hi)
+                g_st.vp_series = p0;
             if (g_st.vp_armed && p0 > g_st.last_vp_start) {
                 float dt = (float)(p0 - g_st.last_vp_start);
                 if (dt >= g_fs.k_vp_lo && dt <= g_fs.k_vp_hi) vsync_hit = 1;
@@ -1930,6 +1966,7 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
             }
             d->cur_line = 0;
             d->vsync_cooldown = 180;
+
             rk_fs_consts(d);
         }
     } else {
@@ -2071,6 +2108,9 @@ void rk_cvbs_stream_begin(fm_cvbs_demod_t *d)
     g_st.last_vp_start = 0;
     g_st.vp_armed = 0;
     g_st.vp_in_broad = 0;
+    g_st.par_field = 0;
+    g_st.par_prev = -1;
+    g_st.vshift = 0;
     g_st.last_edge_samp = 0;
     g_st.last_edge_valid = 0;
     g_st.std_vs_samp = 0;

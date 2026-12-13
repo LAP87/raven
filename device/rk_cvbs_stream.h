@@ -64,6 +64,8 @@ struct rk_cvbs_line {
     int edge_valid;                 /* edge_samp: H-sync edge that ended the line (else flywheel) */
     uint64_t edge_samp;
     int color_locked;               /* after this line's burst */
+    int vshift;                     /* field parity: this field's vertical offset in quarter
+                                     * field lines, +1 lower / -1 higher, 0 progressive or unsure */
 };
 void rk_cvbs_set_line_sink(void (*sink)(const struct rk_cvbs_line *l));
 /* Phase B: native NV12 output. With a target set, the decoder asks target(l, &y, &uv) for each

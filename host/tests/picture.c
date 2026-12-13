@@ -52,7 +52,7 @@ static void check_filter(unsigned h, unsigned width)
             struct v0_taps *t = &filter.taps[uv][i];
             assert(t->offset <= 624);
             for (int j = 0; j < 16; ++j)
-                assert(t->left[j] < 16 && t->right[j] < 16 && t->weight[j] <= 16);
+                for (int k = 0; k < 4; ++k) assert(t->tap[k][j] < 16);
         }
     }
     /* Cross-check every horizontal output against the pixel-centre formula,
@@ -64,11 +64,16 @@ static void check_filter(unsigned h, unsigned width)
         for (unsigned i = 0; i < width; ++i) {
             double pos = ((i / step) + 0.5) * 640 / width - 0.5;
             if (pos < 0) pos = 0;
-            if (pos > 640/step-1) pos = 640/step-1;
-            int a = (int)pos * step + (i % step);
-            int b = a + step < 640 ? a + step : a;
-            int w = (int)((pos - (int)pos) * 16 + 0.5);
-            assert(dst[0][i] == ((16-w)*src[0][a] + w*src[0][b] + 8)/16);
+            int n = (int)pos, px[4];
+            for (int k = 0; k < 4; ++k) {
+                int c = n - 1 + k;
+                if (c < 0) c = 0;
+                if (c > 640/step-1) c = 640/step-1;
+                px[k] = src[0][c * step + (int)(i % step)];
+            }
+            uint8_t w[4];
+            v0_cubic(pos - n, w);
+            assert(dst[0][i] == v0_cubic_px(px[0], px[1], px[2], px[3], w, 6));
         }
     }
     memset(dst, 7, sizeof dst);
@@ -96,6 +101,36 @@ static void check_filter(unsigned h, unsigned width)
             assert(dst[y][x] == (x < pad || x >= pad+width ? 128 : x%2 ? 211 : 41));
 }
 
+/* Field parity: a field drawn with v0_vshift = +1 is the same picture a quarter field line
+ * lower, so its rows match the unshifted field's rows above them, interpolated. Check on a
+ * vertical ramp (cubic is exact on it): row y of +1 equals row y of 0 minus a quarter source
+ * line, and -1 the other way. */
+static void check_parity(void)
+{
+    static uint8_t ref[1080][1936], up[1080][1936];
+    v0_filter_init(&filter, 1920);
+    for (unsigned y = 0; y < 240; ++y)
+        for (unsigned x = 0; x < 640; ++x) src[y][x] = (uint8_t)(20 + y * 4 / 5);
+    v0_vshift = 0;
+    v0_resample(&filter,*src,240,0,240,0,1080,0,*ref,1936,NULL,NULL,NULL);
+    v0_vshift = 1;
+    v0_resample(&filter,*src,240,0,240,0,1080,0,*dst,1936,NULL,NULL,NULL);
+    v0_vshift = -1;
+    v0_resample(&filter,*src,240,0,240,0,1080,0,*up,1936,NULL,NULL,NULL);
+    v0_vshift = 0;
+    for (unsigned y = 20; y < 1060; ++y) {
+        double r = ref[y][960], quarter = 0.25 * 4 / 5;
+        assert(fabs(dst[y][960] - (r - quarter)) <= 1.0);
+        assert(fabs(up[y][960] - (r + quarter)) <= 1.0);
+    }
+    /* and the two fields of a frame are half a source line apart on average */
+    double sum = 0;
+    for (unsigned y = 20; y < 1060; ++y) sum += (double)up[y][960] - dst[y][960];
+    sum /= 1040;
+    printf("parity: +1 / -1 fields %.3f source lines apart\n", sum * 5 / 4);
+    assert(fabs(sum * 5 / 4 - 0.5) < 0.1);
+}
+
 static void check_detail(void)
 {
     uint8_t in[640], out[640];
@@ -117,6 +152,7 @@ static void check_detail(void)
 int main(void)
 {
     check_detail();
+    check_parity();
     check_aspect(240);
     check_aspect(288);
     unsigned heights[] = {180,216,240,288,360};

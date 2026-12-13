@@ -89,6 +89,79 @@ def ntsc(rgb: np.ndarray, n_fields: int = FIELDS) -> np.ndarray:
     return bb
 
 
+def ntsc_interlaced(frame: np.ndarray, n_fields: int = FIELDS) -> np.ndarray:
+    """525-line interlaced NTSC (SMPTE 170M timing) of a frame of 2 x 240 rows (grey, or RGB with
+    ntsc()'s colour conventions): frame
+    row 2k is field 1's k-th active line (line 21 + k), row 2k + 1 field 2's (line 284 + k), half
+    a field line lower. The vertical interval is built from half lines: 6 equalizing, 6 serrated
+    broad, 6 equalizing, starting on a line boundary in field 1 and mid-line in field 2."""
+    fs = nr.FS
+    nom = fs / 15734.2657
+    us = fs * 1e-6
+    half = nom / 2
+    fsc = 3579545.45
+    colour = frame.ndim == 3
+    if colour:
+        r, g, b = frame[..., 0], frame[..., 1], frame[..., 2]
+        y = 0.299 * r + 0.587 * g + 0.114 * b
+        u, v = 0.492 * (b - y), 0.877 * (r - y)
+        camp = 92.5 * np.hypot(u, v) * nr.IRE
+        cph = np.arctan2(v, u)
+    else:
+        y = frame
+    luma = nr.BLANK + (7.5 + 92.5 * y) * nr.IRE
+    cols = frame.shape[1]
+    a0, a1 = 9.4 * us, 62.0 * us
+    n_half = n_fields * 525
+    total = int(round(n_half * half)) + int(nom) + 4
+    bb = np.full(total, nr.BLANK)
+    for h in range(n_half):
+        s = int(round(h * half))
+        hf = h % 1050
+        # half-line index from the start of either field's vertical interval
+        v = hf if hf < 525 else hf - 525
+        if v < 18:
+            kind = 1 if 6 <= v < 12 else 0
+            w = int(27.1 * us) if kind else int(2.3 * us)
+            bb[s:s + w] = nr.SYNC
+            continue
+        if hf % 2:
+            continue                                  # the second half of a full line
+        line = hf // 2 + 1                            # 1..525
+        bb[s:s + int(4.7 * us)] = nr.SYNC
+        if 21 <= line <= 260:
+            r = 2 * (line - 21)
+        elif 284 <= line <= 523:
+            r = 2 * (line - 284) + 1
+        else:
+            continue
+        lo, hi = s + int(a0), s + int(a1)
+        xs = (np.arange(lo, hi) - s - a0) / (a1 - a0) * (cols - 1)
+        bb[lo:hi] = np.interp(xs, np.arange(cols), luma[r])
+        if colour:
+            b0, b1 = s + int(5.3 * us), s + int(7.8 * us)
+            bb[b0:b1] += 20.0 * nr.IRE * np.cos(2 * math.pi * fsc * np.arange(b0, b1) / fs + math.pi)
+            ca = np.interp(xs, np.arange(cols), camp[r])
+            cc = np.interp(xs, np.arange(cols), np.cos(cph[r]))
+            cs = np.interp(xs, np.arange(cols), np.sin(cph[r]))
+            t = 2 * math.pi * fsc * np.arange(lo, hi) / fs
+            bb[lo:hi] += ca * (np.cos(t) * cc - np.sin(t) * cs)
+    return bb
+
+
+def field_shifts(exe: Path, fm8: Path, dump: Path) -> tuple[dict, list[int]]:
+    """Decode -> (rows as decode() gives them, the vshift of every field)"""
+    r = subprocess.run([str(exe), f"in={fm8}", "std=ntsc", f"dump={dump}"],
+                       capture_output=True, text=True, timeout=600)
+    if r.returncode:
+        raise RuntimeError(r.stderr)
+    raw = np.fromfile(dump, dtype=np.uint32).reshape(-1, 642)
+    rows = {(int(rec[0]), int(rec[1])): (rec[2:] & 255).astype(np.uint8) for rec in raw}
+    shifts = [int(dict(x.split("=", 1) for x in line.split()[1:])["vshift"])
+              for line in r.stdout.splitlines() if line.startswith("field ")]
+    return rows, shifts
+
+
 def build(out: Path) -> Path:
     return nr.build_host(out)
 

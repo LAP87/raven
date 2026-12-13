@@ -130,3 +130,38 @@ def test_auto_does_not_depend_on_how_the_stream_is_cut(bench):
         assert r.returncode == 0, r.stderr
         out.append([line.split(" nv12")[0] for line in r.stdout.splitlines() if line.startswith("field ")])
     assert out[0] and all(fields == out[0] for fields in out[1:])
+
+
+def _edge_rows(bench, cnr):
+    """Interlaced NTSC with a soft horizontal edge -> per field (50 % crossing row, vshift)."""
+    r = np.arange(480)
+    frame = np.repeat((0.1 + 0.8 / (1 + np.exp(-(r - 240.5) / 2.0)))[:, None], 720, 1)
+    bb = pb.ntsc_interlaced(frame, 10)
+    f = bench["tmp"] / f"il{cnr}.fm8"
+    (nr.through_channel(bb, cnr, seed=5) if cnr else nr.to_fm_s8(bb)).view(np.uint8).tofile(f)
+    got, shifts = pb.field_shifts(bench["exe"], f, bench["tmp"] / "il.bin")
+    out = []
+    for field in range(3, len(shifts)):
+        rows = sorted(k for ff, k in got if ff == field)
+        y = np.array([got[(field, k)][150:490].mean() for k in rows])
+        t = (y - np.median(y[40:90])) / (np.median(y[160:220]) - np.median(y[40:90]))
+        i = [i for i in np.nonzero((t[:-1] < 0.5) & (t[1:] >= 0.5))[0] if 100 < i < 140][0]
+        out.append((rows[i] + (0.5 - t[i]) / (t[i + 1] - t[i]), shifts[field]))
+    return out
+
+
+@pytest.mark.parametrize("cnr", [0, 12])
+def test_interlaced_fields_land_on_the_same_height_after_the_parity_shift(bench, cnr):
+    """The two fields of a frame see a horizontal edge half a field line apart; the decoder's
+    vshift (quarter lines, alternating -1 / +1) moves each half way, so drawn they agree."""
+    res = _edge_rows(bench, cnr)
+    raw = [c for c, _ in res]
+    drawn = [c + s / 4 for c, s in res]
+    assert sorted({s for _, s in res}) == [-1, 1]
+    assert 0.35 < max(raw) - min(raw) < 0.65
+    assert max(drawn) - min(drawn) < 0.1
+
+
+def test_a_progressive_source_gets_no_parity_shift(bench):
+    _, shifts = pb.field_shifts(bench["exe"], bench["inputs"][40], bench["tmp"] / "p.bin")
+    assert set(shifts) == {0}
