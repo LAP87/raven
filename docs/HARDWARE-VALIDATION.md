@@ -164,6 +164,25 @@ arrivals), `st_skip_span_max_us`, `st_iter_slow` (sync steps over 2 ms), `st_ite
 | + shed_lines 160 (default) | 6 / 14 / 24 ms | 58.7 | 446 |
 | + shed_lines 200 | 6 / 16 / 26 ms | 59.1 | 436 |
 
+### Decode workers in batches (latency)
+
+Measured 2026-12-13 on the goggles (quad on R1): with one line per hand-off, two decode workers
+showed fewer fields than one (live 54.3 vs 59.2 fields/s, shed rules off, back to back). Each
+worker switched ~7,500 times a second with 11-13 % kernel time: every line waited for its turn
+and every finished line woke all sleepers. Now a worker takes up to `RK_DECODE_BATCH` (8) queued
+lines, runs their fronts, waits for its turn once, runs their backs and wakes once. Auto's level
+is taken at the same point as before (a field's first line flushes the backs before it). The
+front's scratch is per worker, its output per line of the batch (~10 KB).
+
+- Rows: identical to v0.1.06 with one worker in all 36 on-goggle cases (the `autogain1` quad
+  recording at every picture level, synthetic NTSC/PAL/noise), with 1, 2 and 3 workers.
+- Harness, `autogain1`, picture Auto, goggles idle: v0.1.06 1/2/3 workers 3.53/3.21/3.39 s,
+  batched 3.36/2.28/2.51 s.
+- Live, two workers: ~2,650 switches/s and 3-4 % kernel time a worker (user ~50 % each); 60 s
+  bench USB -> VIDEO0 p50/p95/p99 5 / 15 / 22 ms. ~3 fields/s are still shed, as with one
+  worker: that floor comes from uneven block arrival, not the decoder. (Runs with signal
+  dropouts, -67 dBm average or no carrier, are left out.)
+
 ### Scaler threads (latency)
 
 The cubic scaler takes ~5 ms of A53 time per whole field (1620 output rows of 1920 bytes;
