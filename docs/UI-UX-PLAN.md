@@ -157,7 +157,7 @@ Built 2026-12-11 (`mod/view_menu.h`, `mod/ui/raven_overlay.h`, changes in `analo
   Off / Auto / On hides or shows the old receiver OSD (Auto: while there is no lock and 4 s after
   a change; the new top bar is U2). **Exit to digital** stops analog and restores stock.
   **Scan** and **Receiver** show "Soon" (U3, U4).
-- **Goggles menu** (new row): DJI's UI stays in front of VIDEO0, so while analog runs the 5D
+- **Goggles menu** (new row; removed again in v0.1.02, it did not help in practice): DJI's UI stays in front of VIDEO0, so while analog runs the 5D
   press belongs to RAVEN. This row hands the next 5D press back to DJI's menu, until that menu
   has been opened and closed (`display/ui_busy`) or 8 s pass.
 

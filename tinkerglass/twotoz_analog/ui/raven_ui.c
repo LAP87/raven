@@ -233,7 +233,7 @@ void raven_draw_menu(tg_ui *ui, const raven_model *m, int sel)
     tg_ui_rect(ui, MENU_X + 32, y - 2, MENU_W - 64, 2, 0, RV_LINE);
     char v[48], name[4];
     static const char *const names[RAVEN_ROW_COUNT] = {
-        "Channel", "Band", "Scan", "Best signal", "Top bar", "Receiver", "Goggles menu", "Exit to digital",
+        "Channel", "Band", "Scan", "Best signal", "Top bar", "Receiver", "Exit to digital",
     };
     for (int r = 0; r < RAVEN_ROW_COUNT; r++, y += ROW_H) {
         int s = r == sel;
@@ -275,9 +275,6 @@ void raven_draw_menu(tg_ui *ui, const raven_model *m, int sel)
             break;
         case RAVEN_ROW_RECEIVER:
             row(ui, MENU_X, y, MENU_W, ROW_H, "Receiver", NULL, ROW_LINK, s, RV_MUTED);
-            break;
-        case RAVEN_ROW_GOGGLES:
-            row(ui, MENU_X, y, MENU_W, ROW_H, "Goggles menu", NULL, ROW_LINK, s, RV_MUTED);
             break;
         case RAVEN_ROW_EXIT:
             row(ui, MENU_X, y, MENU_W, ROW_H, "Exit to digital", NULL, ROW_LINK, s, RV_MUTED);

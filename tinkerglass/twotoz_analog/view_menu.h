@@ -8,8 +8,7 @@
  * Buttons: DJI's UI stays in front of VIDEO0 (lease alpha 255), so it would get every press.
  * The lease line claims the buttons core.display keeps from DJI's UI while that UI is not busy:
  * only OK while the menu is closed (DJI's BACK and the rest keep working), all six while it is
- * open. We read the same input devices without a grab. "Goggles menu" hands the 5D press back
- * to DJI until its menu has been opened and closed (display/ui_busy) or 8 s pass.
+ * open. We read the same input devices without a grab.
  *
  * Top bar (U2): channel, MHz, signal bars, lock and video standard at full resolution, fed from
  * the daemon's OSD state (shared canvas seqlock) rather than analog.status; On / Auto / Off saved
@@ -123,7 +122,7 @@ static void vm_init(struct view_menu *vm, const char *logo)
 /* After the lease is taken: claim the 5D press. */
 static void vm_lease_ready(struct view_menu *vm)
 {
-    if (vm->ready) v0_lease_keys(vm->open ? VM_KEYS_OPEN : vm->released ? "" : VM_KEYS_CLOSED);
+    if (vm->ready) v0_lease_keys(vm->open ? VM_KEYS_OPEN : VM_KEYS_CLOSED);
 }
 
 static enum vm_key vm_map(int dev, unsigned code)
@@ -146,14 +145,6 @@ static void vm_poll_keys(struct view_menu *vm, int video_up)
     if (!vm->ready) return;
     int busy = vm_busy(vm);
     uint64_t now = vm_ms();
-    if (vm->released) {
-        if (busy) vm->saw_busy = 1;
-        if ((vm->saw_busy && !busy) || (!vm->saw_busy && now - vm->released_ms > VM_GOGGLES_MS)) {
-            vm->released = 0;
-            if (!vm->open) v0_lease_keys(VM_KEYS_CLOSED);
-            vm_log("5D back to the analog menu");
-        }
-    }
     for (int i = 0; i < 2; i++) {
         struct input_event ev[16];
         ssize_t r;
@@ -162,8 +153,8 @@ static void vm_poll_keys(struct view_menu *vm, int video_up)
                 if (ev[j].type != EV_KEY || ev[j].value == 0) continue;
                 enum vm_key k = vm_map(i, ev[j].code);
                 if (k == VM_NONE) continue;
-                /* DJI's own menu has the buttons (it is busy, or we handed it the 5D press) */
-                if (busy || (vm->released && !vm->open)) continue;
+                /* DJI's own menu has the buttons while it is busy */
+                if (busy) continue;
                 if (!vm->open && (!video_up || ev[j].value != 1)) continue;   /* open on a press, not a repeat */
                 vm->last_key_ms = now;
                 vm_key(vm, k);

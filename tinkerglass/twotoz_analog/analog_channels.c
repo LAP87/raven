@@ -5,8 +5,8 @@
  * the same one analog_view opens on a 5D press, so there is one menu, not two (UI/UX plan U4).
  *
  * Differences from the view: the receiver may not run yet. A scan starts it (scan-only) and
- * waits for it; a channel picked here starts analog when the popup closes. "Goggles menu" is
- * off (we are DJI's menu already); "Exit to digital" is only on while analog runs.
+ * waits for it; a channel picked here starts analog when the popup closes. "Exit to digital" is
+ * only on while analog runs.
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #ifndef _POSIX_C_SOURCE
@@ -204,7 +204,7 @@ int main(int argc, char **argv)
 
     static struct view_menu vm;
     int running = view_is_running();
-    vm_brain_init(&vm, (1u << RAVEN_ROW_GOGGLES) | (running ? 0u : 1u << RAVEN_ROW_EXIT));
+    vm_brain_init(&vm, running ? 0u : 1u << RAVEN_ROW_EXIT);
     vm_load_status(&vm);
     vm_load_scan(&vm);
     vm.open = 1;
