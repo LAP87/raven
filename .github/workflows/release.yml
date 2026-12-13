@@ -1,9 +1,10 @@
-# Attach the standalone package to a GitHub release, so the web flasher lists it.
+# Attach the standalone packages to a GitHub release, so the web flasher lists them.
 #
-# The flasher's server reads the releases of this repository: each release carries
-# raven-<version>-<git>-g3_1600.json (the entry: id, title, notes, date, git, mod_version, firmware,
-# standalone {size, sha256}) and raven-<version>-<git>-g3_1600-standalone.zip. A pre-release shows on the
-# flasher's test channel, a v* tag on stable.
+# The flasher's server reads the releases of this repository: each release carries, per profile
+# (g3_1600 and n3_0900), raven-<version>-<git>-<profile>.json (the entry: id, title, notes, date,
+# git, mod_version, model, firmware, standalone {size, sha256}) and the matching
+# raven-<version>-<git>-<profile>-standalone.zip. A pre-release shows on the flasher's test channel,
+# a v* tag on stable.
 #
 # Then announces the release in Discord (DISCORD_WEBHOOK secret, .github/scripts/discord_release.py).
 #
@@ -45,9 +46,11 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
       - name: Host tests
         run: python -m pytest -q host/tests
-      - name: Standalone package
+      - name: Standalone packages (G3 and N3)
         working-directory: host
-        run: python -m raven_analog.standalone build --out ../build
+        run: |
+          python -m raven_analog.standalone build --out ../build --profile g3_1600
+          python -m raven_analog.standalone build --out ../build --profile n3_0900
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}

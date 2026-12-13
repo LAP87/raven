@@ -52,17 +52,22 @@ python -m raven_analog.standalone gen       # contract/*.json -> runtime/sdk/tg_
 python -m raven_analog.standalone build     # needs the Android NDK and `pip install ziglang`
 ```
 
-The standalone runtime supports G3 01.00.1600 only. The default profile is
-`g3_1600`. Run `python -m raven_analog.standalone check-profile --profile n3_0900`
-from `host/` for an offline N3 receiver build. Only a diagnostic report with the
-image sizes and hashes goes into `build/checks/`. It cannot be installed.
+The standalone runtime supports two profiles, each an installable package: `g3_1600`
+(G3 01.00.1600, the default) and `n3_0900` (N3 01.00.0900). Pass `--profile` to build
+one: `python -m raven_analog.standalone build --profile n3_0900`. N3 supports firmware
+`01.00.0900` only. N3 is still bring-up: the install path is identical to G3's, but the
+receiver may not yet show an analog picture, SELinux-permissive is unverified on the N3
+kernel (a graceful failure, never a brick), and boot start is unavailable
+(`contract/firmware.json`), so N3 is a RAM trial or a non-persistent install only.
+`check-profile --profile <p>` still builds a profile's receiver offline and writes a
+diagnostic report (image sizes and hashes) to `build/checks/`, without packaging.
 The N3 bench UI uses `-DRK_N3` for its run directory and longer menu timeouts.
 
-Standalone output in `build/`:
+Standalone output in `build/`, per profile `<p>` (`g3_1600` or `n3_0900`):
 
-- `raven-<version>-<git>-g3_1600-standalone.zip`: `index` plus `files/<path>`, an extracted version for
+- `raven-<version>-<git>-<p>-standalone.zip`: `index` plus `files/<path>`, an extracted version for
   `tgd commit` (the flasher uploads it as is; the device parses no JSON or zip);
-- `raven-<version>-<git>-g3_1600.json`: the release entry the flasher lists.
+- `raven-<version>-<git>-<p>.json`: the release entry the flasher lists.
 
 CI builds both on every push (artifact `raven-standalone`); `.github/workflows/release.yml`
 attaches them to a published GitHub release, which is where the flasher finds them.

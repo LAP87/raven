@@ -28,7 +28,7 @@ def test_contract_is_ravens_own_tree():
             assert v.startswith("/data/raven"), k
     assert d["init"]["boot_trigger_property"] == "dji.raven.boot"
     assert "usb" not in d
-    assert sa.firmware()["firmware"].keys() == {"01.00.1600"}
+    assert sa.firmware()["firmware"].keys() == {"01.00.1600", "01.00.0900"}
 
 
 def test_boot_rc_matches_the_contract():
@@ -162,8 +162,10 @@ def test_release_profiles_are_distinct(tmp_path):
     n3 = sa.target("n3_0900")
     assert (g3["model"], g3["firmware"], g3["lanes"]) == ("G3", ["01.00.1600"], 4)
     assert (n3["model"], n3["firmware"], n3["lanes"]) == ("N3", ["01.00.0900"], 2)
-    with pytest.raises(sa.BuildError, match="no supported standalone"):
-        sa.build(tmp_path, profile="n3_0900")
+    # both firmwares now ship an installable standalone package
+    fw = sa.firmware()["firmware"]
+    assert fw["01.00.1600"]["status"] == "supported" and fw["01.00.1600"]["boot_start"] is True
+    assert fw["01.00.0900"]["status"] == "supported" and fw["01.00.0900"]["boot_start"] is False
     with pytest.raises(sa.BuildError, match="unknown profile"):
         sa.build(tmp_path, profile="../g3_1600")
     assert not list(tmp_path.iterdir())

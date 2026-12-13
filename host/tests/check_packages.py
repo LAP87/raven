@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""CI integration check. Run with the Android NDK and the receiver toolchain."""
+"""CI integration check. Run with the Android NDK and the receiver toolchain.
+
+Builds both release profiles (G3 01.00.1600 and N3 01.00.0900), one installable standalone
+package each, and checks every package against an isolated, independent receiver build."""
 import hashlib
 import json
 import sys
@@ -9,33 +12,44 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from raven_analog import standalone as sa  # noqa: E402
 
+PROFILES = ("g3_1600", "n3_0900")
+
+
+def verify_package(out: Path, profile: str, images: dict) -> None:
+    """Build the package and compare its shipped receiver bytes to the isolated check build."""
+    pkg = sa.build(out, profile=profile)
+    entry = json.loads(pkg.entry.read_text(encoding="utf-8"))
+    assert pkg.zip.name == entry["id"] + "-standalone.zip"
+    assert pkg.entry.stem == entry["id"] and entry["id"].endswith(f"-{profile}")
+    assert sa.target(profile).items() <= entry.items()
+    assert hashlib.sha256(pkg.zip.read_bytes()).hexdigest() == entry["standalone"]["sha256"]
+    root = f"files/{sa.mod_root(sa.MOD)}"
+    with zipfile.ZipFile(pkg.zip) as archive:
+        binaries = sorted(p for p in archive.namelist() if p.endswith(".bin"))
+        assert binaries == sorted(f"{root}/assets/{name}" for name in images)
+        for path in binaries:
+            assert hashlib.sha256(archive.read(path)).hexdigest() == images[Path(path).name]["sha256"]
+        viewer = archive.read(f"{root}/bin/analog_view")
+        assert b"/dev/raven-analog" in viewer
+        assert b"/data/raven/run/raven-analog" not in viewer
+
 
 def main(out: Path) -> None:
     def check(profile):
         path = sa.check_profile(out / "checks", profile)
         return json.loads(path.read_text(encoding="utf-8"))["images"]
 
-    g3 = check("g3_1600")
-    n3 = check("n3_0900")
-    assert set(n3) == set(sa.image_names("n3_0900"))
-    assert len({image["sha256"] for image in [*g3.values(), *n3.values()]}) == 4
+    images = {profile: check(profile) for profile in PROFILES}
+    for profile, imgs in images.items():
+        assert set(imgs) == set(sa.image_names(profile))
+    # every receiver image across both profiles is distinct (two images per profile)
+    hashes = [img["sha256"] for imgs in images.values() for img in imgs.values()]
+    assert len(set(hashes)) == len(hashes) == 2 * len(PROFILES)
 
-    # Rebuild G3 after N3. Compare the shipped bytes to the first, isolated build.
-    pkg = sa.build(out, profile="g3_1600")
-    entry = json.loads(pkg.entry.read_text(encoding="utf-8"))
-    assert pkg.zip.name == entry["id"] + "-standalone.zip"
-    assert pkg.entry.stem == entry["id"] and entry["id"].endswith("-g3_1600")
-    assert sa.target("g3_1600").items() <= entry.items()
-    assert hashlib.sha256(pkg.zip.read_bytes()).hexdigest() == entry["standalone"]["sha256"]
-    root = f"files/{sa.mod_root(sa.MOD)}"
-    with zipfile.ZipFile(pkg.zip) as archive:
-        binaries = sorted(p for p in archive.namelist() if p.endswith(".bin"))
-        assert binaries == sorted(f"{root}/assets/{name}" for name in g3)
-        for path in binaries:
-            assert hashlib.sha256(archive.read(path)).hexdigest() == g3[Path(path).name]["sha256"]
-        viewer = archive.read(f"{root}/bin/analog_view")
-        assert b"/dev/raven-analog" in viewer
-        assert b"/data/raven/run/raven-analog" not in viewer
+    # build each package after the isolated checks, so the shipped bytes are compared to a
+    # separate, independent build of the same receiver
+    for profile, imgs in images.items():
+        verify_package(out, profile, imgs)
 
 
 if __name__ == "__main__":

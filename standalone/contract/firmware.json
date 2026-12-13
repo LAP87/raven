@@ -1,5 +1,5 @@
 {
-  "$comment": "Firmware Raven's standalone runtime knows (from tinkerglass' contract/firmware.json at 8c953eb). Raven's receiver is built for 01.00.1600 only, so that is the only entry.",
+  "$comment": "Firmware Raven's standalone runtime knows (from tinkerglass' contract/firmware.json at 8c953eb). The web flasher ships one installable package per supported firmware: G3 01.00.1600 (ported) and N3 01.00.0900 (bring-up).",
   "latest": "01.00.1600",
   "$comment_selinux": "Physical addresses of the kernel's selinux_state, all tried on any firmware: the enforce byte (address + selinux_enforce_offset) is written only where the 32-bit word is one of selinux_signature (initialized, enforcing or permissive), so a wrong address writes nothing and one found on a new kernel is simply added.",
   "selinux_state": [
@@ -17,6 +17,13 @@
       "build": "10.00.67.17",
       "boot_start": true,
       "boot_start_note": "init never reads an rc from writable storage, but upgrade_test's saved-command hook runs a fixed line from /cache/upgrade_test on every normal boot; that line sets ctl.loadrc, which makes init parse /vendor/raven/boot.rc. Boot start stays off until `tgd arm`."
+    },
+    "01.00.0900": {
+      "$comment": "N3 (e3t_zv300, build 29024). The stock N3 reports no ro.dji.build.version, so `build` carries the incremental. Enabled 2026-12-14 so the web flasher can install the n3_0900 package; the receiver is still bring-up (see s2/profiles/n3_0900.json status_note) and may not yet show an analog picture.",
+      "status": "supported",
+      "build": "29024",
+      "boot_start": false,
+      "boot_start_note": "Boot start is unavailable on N3: the G3 upgrade_test saved-command hook (/cache/upgrade_test) is unverified on 01.00.0900, so init is not known to parse /vendor/raven/boot.rc at power-on. A RAM trial or a non-persistent install only; SELinux goes permissive through the same firmware-agnostic devmem path as G3 (a wrong address is a no-op), though whether a known address matches the N3 kernel is unverified."
     }
   }
 }

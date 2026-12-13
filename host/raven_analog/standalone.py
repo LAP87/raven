@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Build Raven's standalone package: the receiver with its own small runtime, no tinkerglass.
 
-    python -m raven_analog.standalone build [--out DIR] [--channel stable|latest|test]
+    python -m raven_analog.standalone build [--out DIR] [--channel stable|latest|test] [--profile P]
     python -m raven_analog.standalone gen [--check]
 
 ``build`` compiles, with the Android NDK, the cut-down runtime in ``standalone/runtime`` (tgd, the
 loader, core.display, the launch-only core.menu, the UI toolkit; derived from tinkerglass, see
 ``standalone/README.md``) and the mod ``tinkerglass/twotoz_analog`` with this checkout's receiver
-and Sparrow2 images, and writes:
+and Sparrow2 images for the chosen profile, and writes (``--profile`` is ``g3_1600`` or ``n3_0900``;
+release CI builds both, one installable package each):
 
-    raven-<version>-<git>-g3_1600-standalone.zip   index + files/<path>: an extracted version, ready for
-                                           ``tgd commit`` (what the web flasher uploads)
-    raven-<version>-<git>-g3_1600.json             the release entry the web flasher lists
+    raven-<version>-<git>-<profile>-standalone.zip  index + files/<path>: an extracted version, ready
+                                           for ``tgd commit`` (what the web flasher uploads)
+    raven-<version>-<git>-<profile>.json            the release entry the web flasher lists
 
 ``gen`` writes ``standalone/runtime/sdk/tg_contract.h`` from ``standalone/contract/*.json``.
 Everything the goggles get is decided here (index, menu, preload order); the flasher only uploads.
@@ -451,7 +452,7 @@ def validate_viewer(viewer: bytes, profile: str) -> None:
 def build(out: Path, channel: str | None = None, log=print, *, profile=STANDALONE_PROFILE) -> Package:
     metadata = target(profile)
     fw = metadata["firmware"][0]
-    if profile != STANDALONE_PROFILE or firmware()["firmware"].get(fw, {}).get("status") != "supported":
+    if firmware()["firmware"].get(fw, {}).get("status") != "supported":
         raise BuildError(f"{profile} has no supported standalone runtime. Use check-profile instead.")
     if not gen(check=True):
         raise BuildError(f"{HEADER.relative_to(REPO)} is out of date: run `python -m raven_analog.standalone gen`")
