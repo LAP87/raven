@@ -34,7 +34,7 @@ installed: `tgd boot` sees the changed build and starts the stock UI instead of 
 | `core.menu` | `device/core/menu` | **launch-only**: starts the mod's apps on `run/menu/launch.req`; nothing in DJI's More menu |
 | `core.background` | `mods/background` | **one picture**: serves RAVEN's home screen background (`core/assets/raven_background.jpg`) in place of DJI's `background_disconnect.jpg` by interposing `open`/`openat`/`stat` in `dji_glasses`; `/system` untouched, DJI's picture when the file is missing. No presets, settings, upload or live reload |
 | `splash/` (`bin/raven-splash`) | new | **start screen**: while `tgd` swaps the stock UI for RAVEN's (8-10 s with nothing drawn), shows "Starting RAVEN" on DJI's VIDEO0 plane beneath the UI. Started before the stock UI stops, gone shortly after `core.display` writes `run/display/ui_ready` (new) or after 40 s; skipped when VIDEO0 is busy. Picture from `tools/gen_splash.py` |
-| `core.sounds` | `mods/sounds` | **one set**: the button clicks (move, select, back) and the connected chime play tinkerglass' **Bubble** set at 50 % through DJI's own `BuzzerManager::playBack`, by interposing `buzzer_play`; warnings, recording and all other sounds stay stock. No choice, volume or preview |
+| Audio | DJI | Stock sounds in 0.1.03. The build omits the Bubble module while a reported startup crash in libapp_util.so is under investigation. |
 | UI toolkit, SDK | `device/lib/ui`, `device/sdk` | unchanged (`tg_contract.h` generated from `contract/`) |
 | `boot.rc` | `device/runtime/boot/boot.rc` | the two services, without the USB mode |
 
