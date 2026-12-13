@@ -228,6 +228,42 @@ without `--allow-size-mismatch`; that number is stale for this build. The plaint
 every address here describes `za530_lite`. A second N3 build with a different radio image
 needs its own profile, exactly like the G3's `wm1695` next to `za530_pro`.
 
+## The receive cycle that tears the picture
+
+Measured on the bench unit, this is not the capture format and not the kernel — it is the
+stock scheduler muting the receiver:
+
+| Property | Measured |
+| --- | --- |
+| Pattern | **STRONG → WEAK → DEAD → STRONG**, not a ~110 ms on/off gate |
+| Period | 0.55–0.70 s (median 557 ms; 627–710 ms in the stream) |
+| Duty | STRONG 26–31 %, WEAK 31–36 %, DEAD 32–41 % |
+| STRONG run | ~174 ms median |
+| Edges | 169 → 4 in one 1 ms bin (**< 2 ms**) |
+| Tuning | `cur_nf` (`0x71238dac`) stays `0x0a3c` through all phases — not a retune |
+| What it is | RF gain mute / AGC re-acquisition; the DMA keeps running |
+
+A 16 ms capture that straddles an edge carries a step, and that is the band tearing. The
+same alternation explains why consecutive captures read 3.5 / 50–150 / 1370 RMS.
+
+**Mechanism (found).** N3 L1C2 (`l1c_seg1`, byte-identical to the live image) runs the same
+scheduler as G3 at `0x7302a11a`: mode dispatch `0x7302a250`, counters `c0`/`c1` at
+`0x7124c50c/50e`, status bits 8..11 at `0x7120006e`, slot context `0x7124c4c0 + slot*0xa0`.
+The ~110 ms re-arm is `c0 >= 10`; the ~507 ms phase is `c1 >= 50`.
+
+**The G3 hold does not port.** N3 `0x7302a690 = 0x21062001` and `0x7302f8a8 = 0x71aaf204`
+are different code, and `hold` returns `0xe0000005`. A single-word write of the status bits
+was tested and reverted: negative, because the counters are 0 in mode 2 (idle).
+
+**Two ways to live with it:**
+
+- **No firmware change:** gate captures on `0x52043018 >= 0x00020000` (N3 `RXDFE2`; note it
+  is *not* the G3 `0x52041018`). This is a measurement/tooling fix and removes the tearing
+  from any capture, but it costs ~2/3 of the wall clock.
+- **The real fix:** an L1C2 code patch at `0x7302a25e` / `0x7302a2be` (or the re-arm routine
+  `0x7302a2f0`), applied at LK time like the G3 hold. That is a port blocker for a
+  continuous pipeline: the CP ring would otherwise combine WEAK/DEAD samples every cycle.
+
 ## Quality: what the 16-bit path actually gives
 
 Measured on the bench unit (VTX on R5 = 5806 MHz, `-39 dBm` at the goggles):
