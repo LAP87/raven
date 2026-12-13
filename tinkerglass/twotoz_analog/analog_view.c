@@ -534,10 +534,11 @@ static const char *waiting_message(int canvas, struct menu_start *start, time_t 
             }
             char tune_cmd[192];
             snprintf(tune_cmd, sizeof tune_cmd,
-                     "set-search-hold %d\nset-dc-cal %d\nset-std %s\nset-picture %s\n"
+                     "set-search-hold %d\nset-dc-cal %d\nset-std %s\nset-picture %s\nset-bw %d\n"
                      "set-mode analog band %c ch %d freq %d\n",
                      cfg.rf_assist ? 1 : 0, cfg.rf_assist ? 1 : 0,
                      cfg.std == 2 ? "pal" : (cfg.std == 1 ? "ntsc" : "auto"), rk_picture_name(cfg.picture),
+                     cfg.bw20 ? 20 : 10,
                      RK_BAND_LETTERS[cfg.band], cfg.channel + 1, freq);
             int queued = request_receiver(tune_cmd);
             if (queued < 0)

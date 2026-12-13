@@ -307,6 +307,8 @@ void raven_draw_receiver(tg_ui *ui, const raven_model *m, int sel)
     row(ui, MENU_X, y, MENU_W, ROW_H, "Picture",
         m->picture == 1 ? "Sharp" : m->picture == 2 ? "Rescue" : "Auto",
         ROW_CHOICE, sel == RAVEN_RX_PICTURE, RV_TEXT); y += ROW_H;
+    row(ui, MENU_X, y, MENU_W, ROW_H, "Bandwidth", m->bw20 ? "20 MHz (exp.)" : "10 MHz",
+        ROW_CHOICE, sel == RAVEN_RX_BW, RV_TEXT); y += ROW_H;
     row(ui, MENU_X, y, MENU_W, ROW_H, "Aspect ratio",
         m->aspect == 1 ? "4:3" : m->aspect == 2 ? "16:9" : "Auto",
         ROW_CHOICE, sel == RAVEN_RX_ASPECT, RV_TEXT); y += ROW_H;

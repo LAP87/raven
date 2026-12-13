@@ -664,8 +664,9 @@ static u32 g_s2_bench_modes, g_stream_modes;
  * this firmware doesn't have, the stock search runs so its sweep keeps the gain moving.
  * `set-search-hold 0` turns it off. g_search_held: the hook confirmed the hold. */
 static int g_search_hold_cfg = 1, g_dc_slow_cfg = 1;
-/* Receiver bandwidth: 20 MHz (bw code 5) by default, the analog sweet spot (a 5.8 GHz video
- * signal with its FM deviation and sound carriers is wider than 10 MHz). The hook then reads
+/* Receiver bandwidth: 10 MHz (bw code 4) by default. 20 MHz (bw code 5, experimental, menu
+ * Receiver > Bandwidth) passes more of a wide or off-frequency VTX signal but more noise too
+ * (~+2 dB, calculated) and costs the CP the double ring reads. The hook then reads
  * 30.72 MS/s and averages each pair of IQ8X4 records back to 15.36 MS/s (RK_FM_CAP_BW20); scans
  * and a hook without the cap stay at 10 MHz (bw 4). `set-bw 10|20`. */
 static u32 g_bw_cfg = 4u;
