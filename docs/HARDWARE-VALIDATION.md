@@ -131,11 +131,13 @@ about 1.07 ms of delay on the screen. `analog.status` reports, per second,
 `st_queue_age_avg_us` / `st_queue_age_max_us` (USB arrival to the sync stage)
 and `st_queue_blocks_max`; `bench.status` has the totals since start
 (`queue_age_*`, shown by `bench.py` under `pipeline_timings.queue_age`). When
-the decoder falls more than `backlog_skip` blocks behind (default 6, about
-6.4 ms; was 24, about 26 ms) it jumps to the newest third of that as a known
-gap, counted in `st_skipped`. Set `/dev/raven-analog/backlog_skip` (2..40)
-before the analog start to compare 6 with the old 24: watch the queue age,
-`st_skipped` and whether lock or picture suffer.
+the decoder falls more than `backlog_skip` blocks behind (default 24, about
+26 ms) it jumps to the newest third of that as a known gap, counted in
+`st_skipped`. A skip throws samples away, so v0.1.06 keeps 24 as the last
+resort and makes the decoder keep up instead (two decode workers, no
+field-end drain). Set `/dev/raven-analog/backlog_skip` (2..40) before the
+analog start to compare 6 with 24: watch the queue age, `st_skipped` and
+whether lock or picture suffer.
 
 ### Scaler threads (latency)
 
