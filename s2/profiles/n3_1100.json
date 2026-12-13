@@ -1,0 +1,9 @@
+{
+  "id": "n3_1100",
+  "label": "Goggles N3 (e3t_zv300), firmware 01.00.1100",
+  "product": "e3t_zv300",
+  "firmware": "01.00.1100",
+  "lanes": 2,
+  "status": "unported",
+  "status_note": "Skeleton, not a port. 01.00.1100 exists only as the DJI Assistant `UFIE`-encrypted module (v10.00.62.25) in the archive, so even the A55 build.prop (and its ro.build.version.incremental) is not extracted yet. The Sparrow2 ap/l1c/cp images are PRAK/TBIE-signed and do not un-sign offline. This profile needs, in order: (1) the build.prop/fingerprint from the 2805 payload, (2) a plaintext Sparrow2 dump from a unit on this build, then every address as n3_0900. Keep status unported."
+}

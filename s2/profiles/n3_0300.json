@@ -1,0 +1,12 @@
+{
+  "id": "n3_0300",
+  "label": "Goggles N3 (e3t_zv300), firmware 01.00.0300 (build 18074)",
+  "product": "e3t_zv300",
+  "firmware": "01.00.0300",
+  "lanes": 2,
+  "status": "unported",
+  "status_note": "Skeleton, not a port. The 01.00.0300 OTA is archived (firmware-archive/V01.00.0300_zv300_dji_system.bin) and the build fingerprint is from its build.prop (ro.build.version.incremental=18074), but the Sparrow2 ap/l1c/cp images are PRAK/TBIE-signed and do not un-sign with the public DJI keys (the Sparrow2 product key is different), so the runtime addresses are not derivable offline. Every address in this profile needs a plaintext dump from a unit on this build (OpenDJI `port lk/dump`, or the LK console `read` of the decrypted ITCM), then the same fields as n3_0900: ap symbols, l1c_runtime, l1c_band4 stock words, cp entry/idle/ring, lk tbb bytes, search_hold and gain sites. Keep status unported until someone runs it.",
+  "fingerprint": {
+    "ro_build_incremental": "18074"
+  }
+}
