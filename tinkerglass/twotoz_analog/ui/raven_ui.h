@@ -17,7 +17,15 @@
 #include "tg_ui.h"
 
 /* ---- tokens (RAVEN) --------------------------------------------------------- */
+/* The package build passes both (host/raven_analog/standalone.py): the version from mod.json and
+ * the git commit it was built from ("-dirty" with uncommitted changes). Other builds (the try-out,
+ * the PC preview) fall back to these. */
+#ifndef RAVEN_VERSION
 #define RAVEN_VERSION "v0.1.06"
+#endif
+#ifndef RAVEN_BUILD
+#define RAVEN_BUILD ""
+#endif
 
 #define RV_RED        0xffed0101u  /* the "RA" of the wordmark */
 #define RV_INK        0xff13181eu  /* the "VEN" of the wordmark */

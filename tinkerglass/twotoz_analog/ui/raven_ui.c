@@ -378,8 +378,9 @@ void raven_draw_about(tg_ui *ui, const char *version)
     int x = (TG_UI_W - ABOUT_W) / 2, y = (TG_UI_H - ABOUT_H) / 2;
     card(ui, x, y, ABOUT_W, ABOUT_H);
     draw_logo(ui, x + 40, y + 34, 64);
-    char v[48];
-    if (version && *version) snprintf(v, sizeof v, "Analog G3 · %s", version);
+    char v[96];
+    if (version && *version && *RAVEN_BUILD) snprintf(v, sizeof v, "Analog G3 · %s · %s", version, RAVEN_BUILD);
+    else if (version && *version) snprintf(v, sizeof v, "Analog G3 · %s", version);
     else snprintf(v, sizeof v, "Analog G3");
     text_r(ui, TG_FONT_STRONG, x + ABOUT_W - 44, y + 66, v, RV_MUTED);
     static const char *const lines[] = {

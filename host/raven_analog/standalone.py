@@ -272,13 +272,15 @@ class Builder:
     tc: Toolchain
     stage: Path
     version: str
+    build: str = ""            # the git commit, shown in RAVEN's About ("-dirty": uncommitted changes)
     files: dict[str, tuple[Path, str, str]] = field(default_factory=dict)   # rel -> (local, mode, label)
     log: callable = print
 
     def common(self) -> list[str]:
         return ["-O2", "-g0", "-Wall", "-Wextra", "-Wno-unused-parameter", "-std=gnu11", "-ffunction-sections",
                 "-fdata-sections", "-fstack-protector-strong", "-D_FORTIFY_SOURCE=2",
-                f'-DTG_BUILD_VERSION="{self.version}"', "-I", RT / "sdk", "-I", RT / "common"]
+                f'-DTG_BUILD_VERSION="{self.version}"', f'-DRAVEN_VERSION="v{self.version}"',
+                f'-DRAVEN_BUILD="{self.build}"', "-I", RT / "sdk", "-I", RT / "common"]
 
     LD = ["-Wl,--gc-sections", "-Wl,-z,max-page-size=4096", "-Wl,--build-id=none", "-Wl,-z,relro,-z,now"]
 
@@ -383,7 +385,9 @@ def build(out: Path, channel: str | None = None, log=print) -> Package:
     shutil.rmtree(work, ignore_errors=True)
     stage = work / "files"
     stage.mkdir(parents=True)
-    b = Builder(tc, stage, version, log=log)
+    dirty = bool(_git("status", "--porcelain", "--untracked-files=no"))
+    build = "" if git == "nogit" else git + ("-dirty" if dirty else "")
+    b = Builder(tc, stage, version, build=build, log=log)
     common = RT / "common"
     ui = RT / "lib" / "ui"
 
