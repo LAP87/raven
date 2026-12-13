@@ -5,6 +5,7 @@
 <p align="center">
   <a href="#-install"><img src="https://img.shields.io/badge/Goggles_3-01.00.1600-ed0101?style=for-the-badge" alt="Goggles 3 firmware 01.00.1600"></a>
   <a href="https://github.com/raven-analog/raven-webflasher"><img src="https://img.shields.io/badge/Install-web_flasher-13181e?style=for-the-badge" alt="Install with the web flasher"></a>
+  <a href="https://discord.gg/dETRDc6Jw2"><img src="https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Raven Discord"></a>
   <a href="NOTICE"><img src="https://img.shields.io/badge/License-AGPL--3.0-13181e?style=for-the-badge" alt="AGPL-3.0-or-later"></a>
 </p>
 
@@ -49,7 +50,7 @@ needed, and the only thing it adds to DJI's menus is **ANALOG** in *Select Aircr
 - **Remove:** flasher → connect → **Remove RAVEN**, then restart the goggles once. For one flight
   without Raven: exit to digital in the Raven menu, or hold BACK while powering on.
 
-Deep dive: **[How QuadFusion works](docs/CP-FUSION.md)**
+Deep dive: **[How QuadFusion works](docs/CP-FUSION.md)** · questions and flight reports: **[Discord](https://discord.gg/dETRDc6Jw2)**
 
 ## ✦ For developers: try on tinkerglass
 
