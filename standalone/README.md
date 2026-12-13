@@ -8,6 +8,18 @@ Evidence level: `source-code verified` and `host-tested` (the package builds wit
 index and launch table are checked in `host/tests/test_standalone.py`). **Not yet verified on
 actual Raven hardware.**
 
+## Supported setups
+
+Raven supports fully stock goggles (this runtime) and goggles with tinkerglass (Raven as a
+tinkerglass mod, `docs/TRY-ON-TINKERGLASS.md`), nothing else. The flasher refuses to install when it
+finds tinkerglass, a running natartos, a library preloaded into `dji_glasses` that isn't Raven's, a
+program running from writable storage, or a saved boot command that isn't Raven's; `tgd arm` itself
+never overwrites a foreign boot command.
+
+**Firmware:** stock 01.00.1600 only. Don't upgrade or downgrade the DJI firmware while Raven is
+installed: `tgd boot` sees the changed build and starts the stock UI instead of Raven (logged as
+`skipped: firmware build changed since install`). Remove Raven before changing firmware.
+
 ## What it is
 
 `runtime/` is a cut-down copy of tinkerglass (commit `8c953eb`, with Raven's

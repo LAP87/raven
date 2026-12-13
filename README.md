@@ -46,6 +46,12 @@ python -m raven_analog.tryout go F4
 A RAM try on top of your tinkerglass: nothing is written to `/system`, a reboot puts everything back.
 Full guide: **[Try Raven](docs/TRY-ON-TINKERGLASS.md)** · deep dive: **[How QuadFusion works](docs/CP-FUSION.md)**
 
+**Supported setups:** fully stock DJI Goggles 3 on firmware 01.00.1600 (install with the web
+flasher, which brings Raven's own small runtime: [`standalone/`](standalone/README.md)) and goggles
+with tinkerglass (the try-out tool above). Other mods, mod loaders or modified firmware are not
+supported. **Don't upgrade or downgrade the DJI firmware** while Raven is on the goggles: Raven only
+works on 01.00.1600, and after a firmware change it no longer starts (the goggles start stock).
+
 <br>
 
 <p align="center">
