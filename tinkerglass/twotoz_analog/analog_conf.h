@@ -27,10 +27,6 @@
 #endif
 #include <sys/stat.h>
 
-#ifndef RK_ANALOG_IPC
-#define RK_ANALOG_IPC "/dev/raven-analog"
-#endif
-
 /* Fallbacks when no TG_DATA_DIR / TG_RUN_DIR is set: the runtime's own tree (tinkerglass or
  * Raven's standalone runtime) when its contract header is on the include path. */
 #if !defined(RK_DEFAULT_DATA_DIR) && defined(__has_include)
@@ -38,6 +34,17 @@
 #include "tg_contract.h"
 #define RK_DEFAULT_DATA_DIR TG_PATH_DATA "/twotoz_analog"
 #define RK_DEFAULT_RUN_DIR TG_PATH_RUN "/twotoz_analog"
+#endif
+#endif
+
+/* The receiver IPC directory. A runtime with a writable run root (Raven standalone:
+ * /data/raven/run) uses it; without one the historical /dev/raven-analog is kept. On the N3
+ * /dev is a read-only devtmpfs, so the run root is the path that works there. */
+#ifndef RK_ANALOG_IPC
+#if defined(TG_PATH_RUN)
+#define RK_ANALOG_IPC TG_PATH_RUN "/raven-analog"
+#else
+#define RK_ANALOG_IPC "/dev/raven-analog"
 #endif
 #endif
 

@@ -42,10 +42,6 @@
  * loader SDKs still provide bounded key polling. */
 extern int tg_ui_key_or_fd(tg_ui *ui, int timeout_ms, int fd) __attribute__((weak));
 
-#ifndef RK_ANALOG_IPC
-#define RK_ANALOG_IPC "/dev/raven-analog"
-#endif
-
 #define ANALOG_CANVAS RK_ANALOG_IPC "/sdr-canvas.bin"
 #define ANALOG_STATUS RK_ANALOG_IPC "/analog.status"
 #define ANALOG_CONFIG RK_ANALOG_IPC "/l1c.cfg"

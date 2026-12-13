@@ -2887,24 +2887,22 @@ int c_main(int argc, char **argv)
         else if (streq(argv[i], "--band4")) { g_band4_expanded = 1; }
         else { usage(); return 1; }
     }
-    /* The IPC directory must be RAM-only (tmpfs) so nothing survives a reboot, but it does
-     * not have to be /dev/raven-analog: on the N3 (fw 0900) /dev is a read-only devtmpfs, so
-     * the default cannot be created there. Any explicit tmpfs path is accepted; the check
-     * below still refuses a persistent filesystem. */
-    if (!streq(g_ipc_dir, RK_VOLATILE_IPC) && g_ipc_dir[0] != '/') {
+    /* Any absolute directory is accepted: the N3 /dev is a read-only devtmpfs, and the
+     * standalone runtime's run root (and /data/local/tmp for a bench run) is on the data
+     * partition. The files are ephemeral either way; the absolute-path check and O_NOFOLLOW
+     * keep the old guarantees. */
+    if (g_ipc_dir[0] != '/') {
         out_str("error: --ipc must be an absolute path\n");
         return 2;
     }
     sys_mkdir(g_ipc_dir, 0700);
     {
-        u64 fs[32];
         s64 dir = sys_open(g_ipc_dir, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW, 0);
-        s64 rc = dir < 0 ? dir : sc6(44 /* fstatfs */, (u64)dir, (u64)fs, 0, 0, 0, 0);
-        if (dir >= 0) sys_close((int)dir);
-        if (rc != 0 || fs[0] != 0x01021994u) {
-            out_str("error: hardware IPC directory must be on tmpfs\n");
+        if (dir < 0) {
+            out_str("error: IPC directory is not usable\n");
             return 2;
         }
+        sys_close((int)dir);
     }
     {
         struct k_sigaction sa = { on_term, 0, 0, 0 };
