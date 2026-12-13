@@ -2673,6 +2673,15 @@ static void write_status(void)
         p = p_str(p, "\nst_dec_pct="); p = p_u64(p, pf[RK_CVBS_PROF_DECODE] * 100u / hz);
         p = p_str(p, "\nst_scale_pct="); p = p_u64(p, pf[RK_CVBS_PROF_SCALE] * 100u / hz);
         p = p_str(p, "\nst_wait_pct="); p = p_u64(p, pf[RK_CVBS_PROF_WAIT] * 100u / hz);
+        /* st_dec_pct adds up every worker (up to 100 % a worker); this is each one's own load */
+        uint64_t wk[RK_CVBS_WORKERS_MAX];
+        int nw = rk_cvbs_worker_take(wk);
+        p = p_str(p, "\nst_dec_workers="); p = p_u64(p, (uint64_t)nw);
+        p = p_str(p, "\nst_dec_worker_pct=");
+        for (int i = 0; i < nw; i++) {
+            if (i) p = p_str(p, ",");
+            p = p_u64(p, wk[i] * 100u / hz);
+        }
         p = p_str(p, "\ndecode_thread="); p = p_u64(p, (u64)g_decode_thread);
         p = p_str(p, "\ncvbs_acc="); p = p_u64(p, (u64)rk_cvbs_acc());
         p = p_str(p, "\npicture="); p = p_str(p, rk_cvbs_picture() == 0 ? "sharp" : rk_cvbs_picture() == 2 ? "rescue" : "auto");

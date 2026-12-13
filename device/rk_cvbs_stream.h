@@ -141,6 +141,12 @@ enum rk_cvbs_prof_stage {
 /* One status reader samples work completed since its last call. Tick rate is 0 when unknown. */
 void rk_cvbs_prof_take(uint64_t out[RK_CVBS_PROF_COUNT], uint64_t *hz);
 
+/* Work per decode worker since the last call (fronts, backs, sink, field ends; not the waits for
+ * a turn or for lines), in the same ticks. Returns the number of workers (0: the lines are decoded on
+ * the sync thread). One status reader. */
+#define RK_CVBS_WORKERS_MAX 4
+int rk_cvbs_worker_take(uint64_t out[RK_CVBS_WORKERS_MAX]);
+
 #ifdef __cplusplus
 }
 #endif
