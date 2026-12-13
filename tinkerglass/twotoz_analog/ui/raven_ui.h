@@ -17,7 +17,11 @@
 #include "tg_ui.h"
 
 /* ---- tokens (RAVEN) --------------------------------------------------------- */
-#define RAVEN_VERSION "v0.1.05"
+/* The package build passes the version it derives from git (standalone.py build_version: the
+ * release tag or the v<x.y.z> branch). Other builds (the try-out, the PC preview) show this one. */
+#ifndef RAVEN_VERSION
+#define RAVEN_VERSION "v0.1.06"
+#endif
 
 #define RV_RED        0xffed0101u  /* the "RA" of the wordmark */
 #define RV_INK        0xff13181eu  /* the "VEN" of the wordmark */

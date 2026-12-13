@@ -368,3 +368,66 @@ counters (`<run>/view.stats`, written by `analog_view`) found the cause:
   | Fields on VIDEO0 per second | ~36 | 57–61 |
 
   VIDEO0 now gets every field the decoder publishes (58–61/s), at full NTSC field rate.
+
+## 15. Two decode workers (v0.1.06, host-tested; goggles to do)
+
+Measured on the goggles 2026-12-13 (`latency-checks`, quad on R1): the decode thread is 73-92 %
+busy, the limit behind the field sheds (drops to ~55 fps) and the queue that delays the picture.
+Profile per line on the PC (`pq=1`, NTSC at 16 dB): samples + FIR 22 %, burst 2 %, comb 20 %,
+the chroma low-pass along the line 31 % (a serial recursion, in Sharp too), luma, matrix and
+row 18 %.
+
+The line decode is now two halves (`rk_cvbs_demod.c`):
+- **`rk_line_front`**, ~3/4 of the work, needs only the line: samples, declick, FIR, the C2
+  levels, the burst sums, pixel positions, the comb (luma before the black level) and the chroma
+  demodulated on the free-running subcarrier (p = c cos, q = c sin) and low-passed there.
+- **`rk_line_back`**, in line order: the field's picture level, the colour killer and PAL switch,
+  the black level (`rk_fx_unblank`), the burst rotation of the filtered p, q into u, v
+  (`rk_fx_rotate`; the filters are linear, so this equals the old order up to rounding), the
+  vertical filters, the matrix and the row, the sink.
+
+`<ipc>/decode_thread` is now the number of workers (default 2, 0..4; 1 the single thread
+before). Each takes the next line, runs its front, waits for its turn and runs its back. Auto's
+level for field F comes from the fields before it; the first line of F, once every line before
+it is decoded, finishes F - 1 itself, the same moment as before. The tables are built only by
+the sync thread, after the queue has drained (this also removes a race on a standard switch).
+`st_dec_pct` adds the workers (percent of one core).
+
+Host results: every row identical with 1, 2 and 3 workers, in Sharp, Auto and Rescue, across
+uneven blocks and gaps (`test_two_or_more_decode_workers_give_the_same_rows`, 10 of 10 runs);
+the harness now runs threads on Windows too. Picture (picture_bench, 99..10 dB): Sharp the same
+to 0.01 dB, Auto within +-0.04 dB. Throughput of the whole harness on the PC (sync stage
+included): Sharp 163 -> 221 MS/s, Auto 148 -> 184 MS/s with 2 workers. Goldens re-recorded
+(rounding of the chroma only).
+
+On the goggles: `st_dec_pct`, `st_shed`, `st_wait_pct` and fields/s with `decode_thread` 1 and 2.
+
+## 16. Shedding on backlog time (v0.1.06, host-tested; goggles to do)
+
+With async field ends (`latency-checks`) the next field was shed when more than 160 lines waited
+for the decode thread. The sync stage queues a block's lines at once, and after a USB hiccup a
+run of blocks: a burst of lines that two workers clear in a few ms, yet past 160 lines. Those
+samples arrive late whatever the decoder does, so the shed gains little (~2 ms of p95) and costs
+a visible field; with a slow decoder, 160 lines are far more than 10 ms and the delay grew.
+
+Now the decoder measures the workers' time per line while lines are queued (an average over ~16
+lines, `rk_cvbs_set_clock`), and `rk_cvbs_decode_backlog_us` gives the queued lines as time on the
+screen. The daemon sheds above `<ipc>/shed_us` (default 12000; 0 off; `shed_lines` > 0 brings the
+line count back for A/B). New in `analog.status`: `st_backlog_max_us` (the largest backlog this
+second) and `st_line_ns` (time per line).
+
+Host, 2 s of bars fed in real time (harness `rt=1`, USB hiccups `hiccup=MS:EVERY`, a slow sink
+`slow=US`), two workers, no drain; fields shed of 120 and line delay (arrival to sink) p99:
+
+| Case | none | 160 lines | 8 ms | 12 ms | 16 ms |
+|---|---|---|---|---|---|
+| ~30 us a line, no hiccups | 0, 1.0 | 0, 1.0 | 0, 1.0 | 0, 1.1 | 0, 1.0 |
+| 10 ms hiccup / 50 ms | 0, 4.6 | 0, 4.6 | 0, 4.6 | 0, 4.6 | 0, 4.6 |
+| 20 ms hiccup / 100 ms | 0, 8.7 | 20, 6.9 | 15, 8.0 | 4, 8.7 | 0, 8.7 |
+| 30 ms hiccup / 200 ms | 0, 12.9 | 12, 6.5 | 10, 12.9 | 3, 12.9 | 0, 12.9 |
+| overloaded, 70 us a line | | 17, 34.4 | 27, 30.3 | 15, 14.7 | 15, 24.1 |
+| overloaded, 90 us a line | | 37, 38.5 | 41, 15.3 | 40, 15.7 | 35, 22.1 |
+
+(`test_shedding_on_backlog_time`.) Remaining drops with the decoder keeping up come from
+elsewhere: late USB blocks (`st_rx_gap3`, `st_rx_gap_max_us`) or VIDEO0 (`busy_skipped` in
+`view.stats`); `st_line_ns` and `st_backlog_max_us` show whether the workers keep up.

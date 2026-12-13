@@ -138,3 +138,18 @@ def test_background_is_raven_picture_without_settings():
     i = jpg.index(b"\xff\xc0")                                   # baseline frame header
     h, w = int.from_bytes(jpg[i + 5:i + 7], "big"), int.from_bytes(jpg[i + 7:i + 9], "big")
     assert (w, h) == (1920, 1080)
+
+
+def test_build_version_comes_from_git_refs(monkeypatch):
+    """The package version follows the release tag or the v<x.y.z> branch, so mod.json needs no
+    bump per release; any other branch keeps mod.json's."""
+    monkeypatch.setattr(sa, "_git", lambda *a: "")
+    v = sa.build_version
+    assert v("0.1.06", {}) == "0.1.06"
+    assert v("0.1.06", {"TAG": "v0.1.07"}) == "0.1.07"
+    assert v("0.1.06", {"TAG": "v0.1.07-beta.1"}) == "0.1.07-beta.1"
+    assert v("0.1.06", {"GITHUB_HEAD_REF": "decode-batch", "GITHUB_REF_NAME": "v0.1.08"}) == "0.1.08"
+    assert v("0.1.06", {"GITHUB_REF_NAME": "15/merge"}) == "0.1.06"
+    assert v("0.1.06", {"RAVEN_VERSION": "v9.9.9", "TAG": "v0.1.07"}) == "9.9.9"
+    monkeypatch.setattr(sa, "_git", lambda *a: "v0.1.09" if a[0] == "rev-parse" else "")
+    assert v("0.1.06", {}) == "0.1.09"
