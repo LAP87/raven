@@ -33,21 +33,27 @@ static void rk_cp_main(uint32_t stock_rbar12, uint32_t stock_rasr12)
  * L1 core stopped opening receive windows (verified on actual Raven hardware, 2026-12-12).
  * The loop never returns, so the old SP is not needed.
  *
- * The quiet DMA ring (0x732f0000..0x733a3fff) sits in stock region 6 (0x73000000, 4 MiB, shareable
- * write-through), which this M7 treats as non-cacheable: every ring word was a single bus read
- * (~200k cycles a 1024-sample job, measured on actual Raven hardware, 2026-12-12). Regions 13
- * and 14 (free on fw 1600: RASR 0, dumped) map exactly the ring non-shareable write-through, so
- * it is read in cache lines and PLD works; rk_cp_serve drops the job's lines before reading.
- * 13: 0x732f0000, 64 KiB. 14: 0x73300000, 1 MiB with subregions 6-7 (0x733c0000 up, stock's)
- * off, so above the ring region 6 still decides. The higher region wins where they overlap.
+ * The quiet DMA ring (RK_CP_RING_BASE..RK_CP_RING_END) sits in stock region 6 (0x73000000,
+ * 4 MiB, shareable write-through), which this M7 treats as non-cacheable: every ring word was a
+ * single bus read (~200k cycles a 1024-sample job, measured on actual Raven hardware,
+ * 2026-12-12). Regions 13 and 14 (free on fw 1600: RASR 0, dumped) map the ring non-shareable
+ * write-through, so it is read in cache lines and PLD works; rk_cp_serve drops the job's lines
+ * before reading. The windows and RASR come from the profile (rk_cp_gen.h):
+ *   G3 1600: 13 = 0x732f0000, 64 KiB; 14 = 0x73300000, 1 MiB with subregions 6-7 off, so above
+ *            the ring region 6 still decides.
+ *   N3 0900: 13 = 0x73300000, 1 MiB with subregions 0-1 and 6-7 off (SRD 0xc3), which maps
+ *            exactly 0x73340000..0x733bffff; 14 is disabled (RASR 0).
+ * The higher region wins where they overlap.
  *
- * Region 15 (free) maps our private page, bss + stack (0x611fe000, 4 KiB; the AP never touches
+ * Region 15 (free) maps our private page, bss + stack (RK_CP_STACK, 4 KiB; the AP never touches
  * it), write-back cacheable: the IQ8X4 kernel reads its lane correction from the stack every
  * sample (quad_fm.S sample8 `ldr r11, [sp]`), which non-cacheable was a bus round trip each
  * (167k cycles a 1024-sample job with the ring cached, measured 2026-12-12). Its lines are
  * dropped first, before the stack is used.
  *
  * Region 12 as stock had it goes to rk_cp_main for the bench dump. */
+#define RK_CP_STR_(x) #x
+#define RK_CP_STR(x) RK_CP_STR_(x)
 __attribute__((section(".text.entry"), used, naked, noreturn))
 void rk_cp_idle(void)
 {
@@ -62,23 +68,23 @@ void rk_cp_idle(void)
         "str r3, [r2, #4]\n"
         "ldr r3, =0x13080025\n"      /* XN, full access, TEX 1 C 0 B 0, 512 KiB, enabled */
         "str r3, [r2, #8]\n"
-        "ldr r3, =0x732f001d\n"      /* 0x732f0000 | VALID | region 13 */
+        "ldr r3, =" RK_CP_STR(RK_CP_MPU_R13_RBAR) "\n"   /* ring, region 13 (profile) */
         "str r3, [r2, #4]\n"
-        "ldr r3, =0x1302001f\n"      /* XN, full access, TEX 0 C 1 B 0 (WT), S 0, 64 KiB, enabled */
+        "ldr r3, =" RK_CP_STR(RK_CP_MPU_R13_RASR) "\n"
         "str r3, [r2, #8]\n"
-        "ldr r3, =0x7330001e\n"      /* 0x73300000 | VALID | region 14 */
+        "ldr r3, =" RK_CP_STR(RK_CP_MPU_R14_RBAR) "\n"   /* region 14 (RASR 0: disabled on N3) */
         "str r3, [r2, #4]\n"
-        "ldr r3, =0x1302c027\n"      /* XN, full access, WT, S 0, SRD 0xc0, 1 MiB, enabled */
+        "ldr r3, =" RK_CP_STR(RK_CP_MPU_R14_RASR) "\n"
         "str r3, [r2, #8]\n"
-        "ldr r3, =0x611fe01f\n"      /* 0x611fe000 | VALID | region 15 */
+        "ldr r3, =" RK_CP_STR(RK_CP_MPU_R15_RBAR) "\n"   /* private page, region 15 */
         "str r3, [r2, #4]\n"
-        "ldr r3, =0x130b0017\n"      /* XN, full access, TEX 1 C 1 B 1 (WB, RW-allocate), S 0, 4 KiB, enabled */
+        "ldr r3, =" RK_CP_STR(RK_CP_MPU_R15_RASR) "\n"
         "str r3, [r2, #8]\n"
         "dsb sy\n"
         "isb sy\n"
-        "ldr r3, =0x611fe000\n"      /* drop any old lines of the page (DCIMVAC) */
+        "ldr r3, =" RK_CP_STR(RK_CP_STACK) "\n"      /* drop any old lines of the page (DCIMVAC) */
         "ldr r12, =0xe000ef5c\n"
-        "add r2, r3, #4096\n"
+        "add r2, r3, #" RK_CP_STR(RK_CP_STACK_LENGTH) "\n"
         "1:\n"
         "str r3, [r12]\n"
         "adds r3, r3, #32\n"
@@ -145,7 +151,7 @@ static void rk_cp_main(uint32_t stock_rbar12, uint32_t stock_rasr12)
             continue;
         }
         uint32_t c0 = CP_REG(0xe0001004u);
-        rk_cp_serve(job, &fusion, 0x732f0000u, 0x733a4000u);
+        rk_cp_serve(job, &fusion, RK_CP_RING_BASE, RK_CP_RING_END);
         uint32_t cycles = CP_REG(0xe0001004u) - c0;
         diag[RK_CP_D_CP_CYCLES] = cycles;
         if (cycles > diag[RK_CP_D_CP_CYCLES_MAX]) diag[RK_CP_D_CP_CYCLES_MAX] = cycles;
