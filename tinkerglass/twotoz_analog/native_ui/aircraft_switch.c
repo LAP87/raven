@@ -64,7 +64,7 @@ static const tg_host *H;
 static char g_dir[192] = "";
 static ew_syms_t g_ew;
 static int g_row = -1;
-static int g_priority_menu;
+static int g_priority_menu = 1;   /* O4 Pro, O4, ANALOG first; aircraft_priority=0 turns it off */
 static __thread int t_stock_index;
 static struct rk_aircraft_order g_order = { .o4 = -1, .pro = -1 };
 static void *g_order_ds;
@@ -338,7 +338,7 @@ int tg_mod_init(const tg_host *host)
     int cfg = open(priority_path, O_RDONLY | O_CLOEXEC);
     if (cfg >= 0) {
         char enabled;
-        g_priority_menu = read(cfg, &enabled, 1) == 1 && enabled == '1';
+        if (read(cfg, &enabled, 1) == 1) g_priority_menu = enabled != '0';
         close(cfg);
     }
 

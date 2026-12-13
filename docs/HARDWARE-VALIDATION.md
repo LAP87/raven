@@ -107,11 +107,12 @@ option off. Test startup, idle, retune, stop and stock recovery as separate runs
 
 ### Select Aircraft order
 
-On Goggles 3 build 38460, set `aircraft_priority` to `1` in the
-`twotoz_analog` Mod Loader run directory before starting the DJI UI. With
-recognizable O4 and O4 Pro stock labels present, the expected top rows are
-ANALOG, O4 and O4 Pro. The rest retain their stock relative order. Without a
-unique match for both devices, the UI keeps its stock order and appends ANALOG.
+On Goggles 3 build 38460 the order is on by default. With recognizable O4
+and O4 Pro stock labels present, the expected top rows are O4 Pro, O4 and
+ANALOG. The rest retain their stock relative order. Without a unique match
+for both devices, the UI keeps its stock order and appends ANALOG. Writing
+`0` to `aircraft_priority` in the `twotoz_analog` run directory before the
+DJI UI starts turns it off.
 
 On the disarmed bench, confirm the highlighted row, actual device type, pairing
 and analog-to-digital recovery for O4 and O4 Pro. Repeat from digital mode and
