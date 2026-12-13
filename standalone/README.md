@@ -52,16 +52,19 @@ python -m raven_analog.standalone gen       # contract/*.json -> runtime/sdk/tg_
 python -m raven_analog.standalone build     # needs the Android NDK and `pip install ziglang`
 ```
 
-The standalone runtime supports two profiles, each an installable package: `g3_1600`
-(G3 01.00.1600, the default) and `n3_0900` (N3 01.00.0900). Pass `--profile` to build
-one: `python -m raven_analog.standalone build --profile n3_0900`. N3 supports firmware
-`01.00.0900` only. N3 is still bring-up: the install path is identical to G3's, but the
-receiver may not yet show an analog picture, SELinux-permissive is unverified on the N3
-kernel (a graceful failure, never a brick), and boot start is unavailable
-(`contract/firmware.json`), so N3 is a RAM trial or a non-persistent install only.
-`check-profile --profile <p>` still builds a profile's receiver offline and writes a
-diagnostic report (image sizes and hashes) to `build/checks/`, without packaging.
-The N3 bench UI uses `-DRK_N3` for its run directory and longer menu timeouts.
+Two profiles: `g3_1600` (G3 01.00.1600, the default) and `n3_0900` (N3 01.00.0900, its
+only firmware). Pass `--profile`. Only a profile whose firmware is `supported` in
+`contract/firmware.json` is packaged into an installable standalone zip. **G3 is
+`supported`; N3 0900 is `bringup`**, so `build --profile n3_0900` is refused for now: the
+on-goggles loader (`tinkerglass/twotoz_analog/sparrow_load.h` — the `CMD_SET_CFG` blob,
+band-4 and LK register writes, and image names) is still G3-only and must be ported to N3
+from the profile, then verified on hardware, before the N3 package ships. When it does,
+boot start stays unavailable on N3 (the G3 boot hook is unverified there) — a RAM trial or
+a non-persistent install only — and SELinux-permissive is unverified on the N3 kernel (a
+graceful failure, never a brick). Until then, `check-profile --profile n3_0900` builds the
+N3 receiver offline and writes a diagnostic report (image sizes and hashes) to
+`build/checks/`, without packaging. The N3 bench UI uses `-DRK_N3` for its run directory
+and longer menu timeouts.
 
 Standalone output in `build/`, per profile `<p>` (`g3_1600` or `n3_0900`):
 

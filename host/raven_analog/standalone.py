@@ -8,7 +8,9 @@
 loader, core.display, the launch-only core.menu, the UI toolkit; derived from tinkerglass, see
 ``standalone/README.md``) and the mod ``tinkerglass/twotoz_analog`` with this checkout's receiver
 and Sparrow2 images for the chosen profile, and writes (``--profile`` is ``g3_1600`` or ``n3_0900``;
-release CI builds both, one installable package each):
+only a profile whose firmware is ``supported`` in ``contract/firmware.json`` is packaged — N3 0900
+is ``bringup`` until its on-goggles loader is ported, so ``check-profile`` builds its receiver for a
+diagnostic instead):
 
     raven-<version>-<git>-<profile>-standalone.zip  index + files/<path>: an extracted version, ready
                                            for ``tgd commit`` (what the web flasher uploads)

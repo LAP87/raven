@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """CI integration check. Run with the Android NDK and the receiver toolchain.
 
-Builds both release profiles (G3 01.00.1600 and N3 01.00.0900), one installable standalone
-package each, and checks every package against an isolated, independent receiver build."""
+Builds the receiver for both release profiles (G3 01.00.1600 and N3 01.00.0900) and checks their
+images are distinct. Only a profile whose firmware is `supported` in contract/firmware.json is
+packaged into an installable standalone zip; N3 0900 is `bringup` (its on-goggles loader is not
+ported yet), so only its receiver images are built, for a diagnostic."""
 import hashlib
 import json
 import sys
@@ -46,10 +48,13 @@ def main(out: Path) -> None:
     hashes = [img["sha256"] for imgs in images.values() for img in imgs.values()]
     assert len(set(hashes)) == len(hashes) == 2 * len(PROFILES)
 
-    # build each package after the isolated checks, so the shipped bytes are compared to a
-    # separate, independent build of the same receiver
-    for profile, imgs in images.items():
-        verify_package(out, profile, imgs)
+    # package only the profiles whose firmware is supported; build after the isolated checks so the
+    # shipped bytes are compared to a separate, independent build of the same receiver
+    fw = sa.firmware()["firmware"]
+    packaged = [p for p in PROFILES if fw.get(sa.target(p)["firmware"][0], {}).get("status") == "supported"]
+    assert "g3_1600" in packaged
+    for profile in packaged:
+        verify_package(out, profile, images[profile])
 
 
 if __name__ == "__main__":

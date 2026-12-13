@@ -2,10 +2,11 @@
 #
 #   test-and-hook   host tests (incl. the qemu-arm kernel check), the Sparrow2 hook and CP image,
 #                   rk_analogd. Artifact "s2-hooks-and-daemon".
-#   standalone      the standalone packages (Raven with its own runtime, no tinkerglass), one per
-#                   release profile (g3_1600, n3_0900), and their release entries, as the web
-#                   flasher installs them. Artifact "raven-standalone". release.yml attaches the
-#                   same builds to a GitHub release.
+#   standalone      the standalone package (Raven with its own runtime, no tinkerglass) and its
+#                   release entry, as the web flasher installs it, for each supported profile
+#                   (g3_1600 today; n3_0900 is bringup, receiver only). Plus the receiver-image
+#                   diagnostics for both profiles. Artifacts "raven-standalone" and
+#                   "receiver-checks". release.yml attaches the package(s) to a GitHub release.
 #
 # The tinkerglass package is built locally (python -m raven_analog.tryout build), see AGENTS.md.
 name: build
@@ -63,7 +64,7 @@ jobs:
       - name: Contract header is current
         working-directory: host
         run: python -m raven_analog.standalone gen --check
-      - name: Verify G3 and N3 receiver builds and both standalone packages
+      - name: Verify G3 and N3 receiver builds and the G3 standalone package
         working-directory: host
         run: python tests/check_packages.py
       - uses: actions/upload-artifact@v4
