@@ -1,0 +1,54 @@
+{
+  "id": "n3_0900",
+  "label": "Goggles N3 (e3t_zv300), firmware 01.00.0900 (build 29024)",
+  "product": "e3t_zv300",
+  "firmware": "01.00.0900",
+  "status": "unported",
+  "status_note": "Skeleton, not a port. Every value here was read from a live N3 0900 unit or its dumps by OpenDJI (sdr/s2_ap_hook.c, TARGET_N3_0900) and has NOT been exercised through Raven's build. omc_slot, the fingerprint check word and the L1C scan-state stock words are still unknown, so profiles.complete/header/cfg refuse this profile and bringup must too. The radio is a 2-antenna za530_lite: only RXDFE2/3 tick, so a 4-lane QuadFusion kernel cannot be used as is. See docs/N3-PORT.md.",
+  "fingerprint": {
+    "ro_build_incremental": "29024",
+    "omc_check_addr": null,
+    "omc_expect_word": null
+  },
+  "ap": {
+    "omc_slot": null,
+    "omc_init": "0x00028781",
+    "ap_log": "0x0000587d",
+    "kal_task_create": "0x00023391",
+    "vtask_delay": "0x0003a7d9",
+    "xtask_get_tick": "0x0003f6e9",
+    "dev_find_name": "0x0000e4cd",
+    "dev_open_id": "0x0000e529",
+    "dev_read": "0x0000e555",
+    "dev_write": "0x0000e5e1"
+  },
+  "lk": {
+    "tbb_ap_byte": "0x6110bcc9",
+    "tbb_ap_noj": "0x57",
+    "tbb_boot_bytes": null,
+    "tbb_boot_value": null
+  },
+  "l1c_band4": {
+    "check_addr": null,
+    "check_value": null,
+    "stock": null,
+    "patches": null
+  },
+  "l1c_runtime": {
+    "layout": "n3",
+    "dump_base_ptr": "0x71201ddc",
+    "rxdfe_dump_ctl": "0x71202e64",
+    "rf_cur_nf": "0x71238dac",
+    "slots": [
+      "0x7125331c",
+      "0x71253324",
+      "0x71253328"
+    ],
+    "stock": null
+  },
+  "iq8x4": {
+    "dump_cfg": "0x00103100",
+    "status": "upstream",
+    "note": "The stock post-filter word, the only one the L1C2 overlay writes; the same engine takes it on N3 0900 (live OpenDJI captures use 0x00103100). The ant mask is where N3 differs: only 0x0c (RXDFE2/3) has live chains."
+  }
+}
