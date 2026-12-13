@@ -278,7 +278,8 @@ class Builder:
     def common(self) -> list[str]:
         return ["-O2", "-g0", "-Wall", "-Wextra", "-Wno-unused-parameter", "-std=gnu11", "-ffunction-sections",
                 "-fdata-sections", "-fstack-protector-strong", "-D_FORTIFY_SOURCE=2",
-                f'-DTG_BUILD_VERSION="{self.version}"', "-I", RT / "sdk", "-I", RT / "common"]
+                f'-DTG_BUILD_VERSION="{self.version}"', f'-DRAVEN_VERSION="v{self.version}"',
+                "-I", RT / "sdk", "-I", RT / "common"]
 
     LD = ["-Wl,--gc-sections", "-Wl,-z,max-page-size=4096", "-Wl,--build-id=none", "-Wl,-z,relro,-z,now"]
 
@@ -330,6 +331,30 @@ def _git(*args: str) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+_VERSION_REF = re.compile(r"v(\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.]+)?)")
+
+
+def build_version(fallback: str, env=None) -> str:
+    """The version the package, the index and RAVEN's About carry, taken from git so nobody has to
+    bump it by hand. First match wins:
+      RAVEN_VERSION (env, an explicit override, with or without the v)
+      TAG (env: the release workflow's tag, e.g. v0.1.06)
+      a v<x.y.z> tag on HEAD
+      a v<x.y.z> branch: GITHUB_HEAD_REF (a pull request's branch), GITHUB_REF_NAME, the local branch
+      the version in mod.json (any other branch)"""
+    env = os.environ if env is None else env
+    if env.get("RAVEN_VERSION"):
+        return env["RAVEN_VERSION"].removeprefix("v")
+    refs = [env.get("TAG", ""), *_git("tag", "--points-at", "HEAD").split(),
+            env.get("GITHUB_HEAD_REF", ""), env.get("GITHUB_REF_NAME", ""),
+            _git("rev-parse", "--abbrev-ref", "HEAD")]
+    for ref in refs:
+        m = _VERSION_REF.fullmatch(ref.strip())
+        if m:
+            return m.group(1)
+    return fallback
+
+
 def prepare_mod(tmp: Path) -> Path:
     """The mod tree as tinkerglass' tryout `sync` lays it out (shell + receiver + S2 images)."""
     from .tryout import HOOK_ASSET, HOOK_LIMIT, sync_plan
@@ -375,7 +400,7 @@ def build(out: Path, channel: str | None = None, log=print) -> Package:
     tc = Toolchain.find()
     d = device()
     manifest = json.loads((MOD_SHELL / "mod.json").read_text(encoding="utf-8"))
-    version = manifest["version"]
+    version = manifest["version"] = build_version(manifest["version"])
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,40}", version):
         raise BuildError(f"mod version {version!r} is not a valid index token")
     git = _git("rev-parse", "--short=7", "HEAD") or "nogit"
