@@ -443,7 +443,15 @@ RK_COLD static uint32_t search_hold(uint32_t settle)
  * The external amplifiers (~18 dB) stay as the window opened them; the table alone covers 86 dB.
  * If the window is not one this can work in, or a bus does not answer, it leaves the gain
  * alone and reports itself off: rk_analogd's own loop takes over. */
-#define RF_BUS(i)        (0x52008800u + 0x800u * ((uint32_t)(i) >> 1))
+#ifndef RK_GAIN_BUS
+#define RK_GAIN_BUS          0u
+#define RK_GAIN_WORD         0u
+#define RK_GAIN_TABLE_PTR    0u
+#define RK_GAIN_TABLE_MIN    0u
+#define RK_GAIN_TABLE_MAX    0u
+#define RK_GAIN_CHAINS       0u
+#endif
+#define RF_BUS(i)        (RK_GAIN_BUS + 0x800u * ((uint32_t)(i) >> 1))
 #define RF_BUS_WORD      0x14u          /* register << 8 | value */
 #define RF_BUS_GO        0x1cu
 #define RF_BUS_DONE      0x44u          /* bit 1: written */
@@ -451,8 +459,8 @@ RK_COLD static uint32_t search_hold(uint32_t settle)
 #define RF_GAIN_REG(i)   (((i) & 1u) ? 0x2d00u : 0x2500u)
 /* What the L1 core last set: an antenna's gain byte in bits 17-24, the step asked for in 7-12,
  * the external amplifier in bit 6 */
-#define L1C_GAIN_WORD(i) (0x7126c028u + 4u * (i))
-#define L1C_GAIN_TABLE   0x7126c0e0u    /* the band's table in shared memory, a word a step */
+#define L1C_GAIN_WORD(i) (RK_GAIN_WORD + 4u * (i))
+#define L1C_GAIN_TABLE   RK_GAIN_TABLE_PTR   /* the band's table in shared memory, a word a step */
 #define FG_DB0           45             /* the highest step's gain in dB, with the external amplifier */
 #define FG_DB_MAX        36             /* more only amplifies noise */
 #define FG_GAIN_ZERO     64             /* reported: gain dB + this, 7 bits */
@@ -482,7 +490,7 @@ static int rf_write(uint32_t i, uint32_t word)
 RK_COLD static void rf_gain_set(void)
 {
     uint32_t ok = 1u;
-    for (uint32_t i = 0; i < 4u; i++) {
+    for (uint32_t i = 0; i < RK_GAIN_CHAINS; i++) {
         if (!(i & 1u)) ok &= (uint32_t)rf_write(i, 0x7c00u);
         ok &= (uint32_t)rf_write(i, RF_GAIN_REG(i) | g_fg.table[(int32_t)g_fg.at[i] + g_fg.g.d]);
     }
@@ -492,9 +500,9 @@ RK_COLD static void rf_gain_set(void)
 /* At each request: is the window one this can work in, and still the one it began with? */
 RK_COLD static void fg_look(uint32_t ring_n)
 {
-    if (g_cfg.layout != LAYOUT_G3 || RK_SEARCH_BR == 0u) { g_fg.on = 0u; return; }
+    if (RK_SEARCH_BR == 0u || RK_GAIN_CHAINS == 0u) { g_fg.on = 0u; return; }
     uint32_t w[4], same = 1u, ok = REG32(RK_SEARCH_BR) == RK_SEARCH_HOLD;
-    for (uint32_t i = 0; i < 4u; i++) {
+    for (uint32_t i = 0; i < RK_GAIN_CHAINS; i++) {
         w[i] = REG32(L1C_GAIN_WORD(i));
         same &= w[i] == g_fg.word[i];
         ok &= (w[i] >> 6) & 1u & (((w[i] ^ w[0]) & 0x1f80u) == 0u);
@@ -502,10 +510,10 @@ RK_COLD static void fg_look(uint32_t ring_n)
     if (g_fg.failed || (g_fg.on && same && ok)) return;
     g_fg.on = 0u;
     const uint32_t t = REG32(L1C_GAIN_TABLE);
-    if (!ok || t < 0x73002b54u || t > 0x73003000u || (t & 3u)) return;
+    if (!ok || t < RK_GAIN_TABLE_MIN || t > RK_GAIN_TABLE_MAX || (t & 3u)) return;
     int32_t lo = 0, hi = (int32_t)RK_FG_STEPS;
     for (uint32_t k = 0; k < RK_FG_STEPS; k++) g_fg.table[k] = (uint8_t)REG32(t + 4u * k);
-    for (uint32_t i = 0; i < 4u; i++) {
+    for (uint32_t i = 0; i < RK_GAIN_CHAINS; i++) {
         uint32_t k = 0u;
         while (k < RK_FG_STEPS && g_fg.table[k] != ((w[i] >> 17) & 0xffu)) k++;
         if (k == RK_FG_STEPS) return;
@@ -1432,11 +1440,13 @@ RK_COLD static void rk_sdr_task(void *arg)
              * G3-only (the N3 gain table is not mapped and its stock bw is already 20 MHz). */
             if (g_cfg.layout == LAYOUT_G3)
                 info[2] |= (RK_FM_CAP_QUAD | RK_FM_CAP_CACHE | RK_FM_CAP_CP_FUSION |
-                            RK_FM_CAP_FAST_GAIN | RK_FM_CAP_BW20) << 8;
+                            RK_FM_CAP_BW20) << 8;
             else if (g_cfg.layout == LAYOUT_N3)
                 info[2] |= (RK_FM_CAP_QUAD | RK_FM_CAP_CACHE | RK_FM_CAP_CP_FUSION) << 8;
             /* the profile's search-hold site is present and guarded by its stock word */
             if (RK_SEARCH_BR != 0u) info[2] |= RK_FM_CAP_SEARCH_HOLD << 8;
+            /* fast gain needs the held window and the profile's gain words + table */
+            if (RK_GAIN_CHAINS != 0u && RK_SEARCH_BR != 0u) info[2] |= RK_FM_CAP_FAST_GAIN << 8;
             info[3] = XTASK_GET_TICK();
             memcpy(&info[4], k_profile_id, 32);
             send_rsp(opened, CMD_INFO, ST_OK, info, sizeof(info));

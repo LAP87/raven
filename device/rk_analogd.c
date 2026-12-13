@@ -1171,7 +1171,8 @@ static int cap_send_stream_request(void)
 {
     struct odji_req req = { ODJI_MAGIC, CMD_IQ_STREAM_BLK, 3u, RK_FMT_FM_S8, g_usb_window_blocks * SB_BYTES,
                             1u | RK_FM_AUTO_LAYOUT_FLAG | RK_FM_IQ8X4_FLAG | g_stream_modes };
-    if (g_fast_gain_cfg && ldi(&g_fast_gain_cap) && g_gain_ok && g_gain_mode == 1 && ldi(&g_search_held))
+    if (g_fast_gain_cfg && ldi(&g_fast_gain_cap) && ldi(&g_search_held) &&
+        (g_gain_ok ? g_gain_mode == 1 : 1))
         req.a3 |= RK_FM_FAST_GAIN_FLAG;
     g_cap_request = req;
     g_cap_out = (struct usbdevfs_urb){ .type = USBDEVFS_URB_TYPE_BULK, .endpoint = EP_OUT,

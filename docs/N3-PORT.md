@@ -355,3 +355,26 @@ three 1 ms subframes (360 KiB), so a rare 1.4 ms CP wait can still overrun a blo
 longer ring needs a smaller USB output window (the 32 KiB block pair is fixed) or a
 different quiet window; the daemon already retries a refused stream and fences the gap.
 
+
+## Receive gain (fast gain) — ported 2026-12-13
+
+The G3 fast-gain path (`rk_fast_gain.h`) is now profile-driven and runs on N3. The RF bus is
+the same RFIC interface (`0x52008800`, `GO` word `0xa42001` for chain 0/1); a page-0 write and
+a gain write both ack (`DONE` bit 1). The L1 core's per-chain gain words live at
+**`0x71273d4c`** (two live chains; gain byte 21, step 0) and the band's gain table pointer at
+**`0x71273d84`** (points into `0x73002b54..0x73003000`). The five gain-control tables are at
+**`0x7127da2c + i*0x13c`** with the same stock words as G3 (`0x0aec1900` / `0x06121e2d`,
+one `0x06121e28`).
+
+Measured live:
+
+- writing gain byte `0x10` instead of `0x15` on chains 0/1 lowered RXDFE2 power; restoring
+  `0x15` brings it back (the RF bus and the register map are right);
+- `CMD_IQ_STREAM_BLK` with `RK_FM_FAST_GAIN_FLAG` reports the gain in the block header on
+  **all 29 real blocks** of a 2 MiB request, and the loop stepped 45 dB → 31 dB on a strong
+  signal (`cvr` bit 7 on, bits 0-6 = dB + 64).
+
+The daemon enables the flag when the hook advertises `RK_FM_CAP_FAST_GAIN` and the gain table
+is not ported (`g_gain_ok == 0`), i.e. N3. The manual five-table path (`CMD_SET_GAIN`) still
+needs the N3 `GAIN_STATE` word (the G3 `0x71248f40` is zero on N3); the fast path is the one
+in use and it is the one that works with the held window.

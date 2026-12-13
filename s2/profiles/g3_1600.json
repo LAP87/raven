@@ -167,5 +167,18 @@
     "stock_word": "0xe027e146",
     "hold_word": "0xe11ae11b",
     "rxdfe_tick_chain": 0
+  },
+  "gain": {
+    "fast_bus": "0x52008800",
+    "fast_gain_word": "0x7126c028",
+    "fast_table_ptr": "0x7126c0e0",
+    "fast_table_min": "0x73002b54",
+    "fast_table_max": "0x73003000",
+    "chains": 4,
+    "table_base": "0x71277468",
+    "table_count": 5,
+    "table_stride": "0x13c",
+    "stock_a": "0x0aec1900",
+    "stock_b": ["0x06121e2d", "0x06121e2d", "0x06121e2d", "0x06121e28", "0x06121e2d"]
   }
 }

@@ -552,6 +552,73 @@ def test_cvbs_noisy_vsync_pair_and_vbi_skip_commit(tmp_path):
         assert fields >= 3, f"Expected >=3 fields under noisy V-sync for {'PAL' if pal else 'NTSC'}, got {fields}"
 
 
+def test_profiles_gain_sites():
+    """The gain profile facts: the RF bus, the L1 core's per-chain gain words, the band table
+    pointer and the five gain-control tables. N3 has two clocked chains and its own addresses;
+    the stock words are the same as G3's."""
+    sys.path.insert(0, str(ROOT / "host"))
+    from raven_analog import profiles
+
+    g3 = profiles.load("g3_1600").data["gain"]
+    n3 = profiles.load("n3_0900").data["gain"]
+    for g in (g3, n3):
+        for k in ("fast_bus", "fast_gain_word", "fast_table_ptr", "chains",
+                  "table_base", "table_count", "table_stride", "stock_a", "stock_b"):
+            assert g.get(k) is not None, k
+        assert int(str(g["fast_bus"]), 0) % 4 == 0
+        assert int(str(g["fast_gain_word"]), 0) % 4 == 0
+        assert int(str(g["fast_table_ptr"]), 0) % 4 == 0
+        assert int(str(g["table_stride"]), 0) == 0x13C
+        assert int(g["table_count"]) == 5
+        assert len(g["stock_b"]) == 5
+
+    assert int(str(g3["fast_gain_word"]), 0) == 0x7126C028
+    assert int(str(g3["fast_table_ptr"]), 0) == 0x7126C0E0
+    assert int(g3["chains"]) == 4
+    assert int(str(g3["table_base"]), 0) == 0x71277468
+
+    assert int(str(n3["fast_gain_word"]), 0) == 0x71273D4C
+    assert int(str(n3["fast_table_ptr"]), 0) == 0x71273D84
+    assert int(n3["chains"]) == 2
+    assert int(str(n3["table_base"]), 0) == 0x7127DA2C
+    assert int(str(n3["stock_a"]), 0) == 0x0AEC1900
+    assert [int(str(x), 0) for x in n3["stock_b"]] == \
+           [0x06121E2D, 0x06121E2D, 0x06121E2D, 0x06121E28, 0x06121E2D]
+
+
+def test_profile_header_emits_gain():
+    """profile_gen.h carries the fast-gain addresses and chain count, so the hook has no
+    firmware constant for them."""
+    sys.path.insert(0, str(ROOT / "host"))
+    from raven_analog import profiles
+
+    def macros(h):
+        out = {}
+        for line in h.splitlines():
+            f = line.split()
+            if len(f) == 3 and f[0] == "#define":
+                v = f[2].rstrip("u")
+                if v.startswith("0x"):
+                    out[f[1]] = int(v, 16)
+                elif v.isdigit():
+                    out[f[1]] = int(v)
+        return out
+
+    n3 = macros(profiles.load("n3_0900").header())
+    assert n3["RK_GAIN_BUS"] == 0x52008800
+    assert n3["RK_GAIN_WORD"] == 0x71273D4C
+    assert n3["RK_GAIN_TABLE_PTR"] == 0x71273D84
+    assert n3["RK_GAIN_CHAINS"] == 2
+    assert n3["RK_GAIN_TABLE_BASE"] == 0x7127DA2C
+    assert n3["RK_GAIN_STOCK_A"] == 0x0AEC1900
+    assert n3["RK_GAIN_STOCK_B0"] == 0x06121E2D
+    assert n3["RK_GAIN_STOCK_B3"] == 0x06121E28
+
+    g3 = macros(profiles.load("g3_1600").header())
+    assert g3["RK_GAIN_WORD"] == 0x7126C028
+    assert g3["RK_GAIN_CHAINS"] == 4
+
+
 def test_profiles_search_hold_sites():
     """search_hold is a profile fact: the L1C2 branch site, its guarded stock word, the hold
     word and which RXDFE ticks. The N3 site (0x73029d70) was found live on fw 0900 and is a

@@ -152,6 +152,39 @@ class Profile:
             f"#define RK_SEARCH_HOLD       0x{sh_hold:08x}u",
             f"#define RK_SEARCH_TICK_CHAIN {sh_chain}u",
         ])
+        # Fast gain: the RF bus, the L1 core's per-chain gain words, the band table pointer
+        # and how many chains are clocked. The five gain-control tables are profile data for
+        # the daemon/port notes; the hook's fast path only needs the words + table.
+        g = self.data.get("gain") or {}
+        g_bus = _h(g.get("fast_bus")) or 0
+        g_word = _h(g.get("fast_gain_word")) or 0
+        g_ptr = _h(g.get("fast_table_ptr")) or 0
+        g_min = _h(g.get("fast_table_min")) or 0
+        g_max = _h(g.get("fast_table_max")) or 0
+        g_chains = int(g.get("chains", 0) or 0)
+        g_base = _h(g.get("table_base")) or 0
+        g_count = int(g.get("table_count", 0) or 0)
+        g_stride = _h(g.get("table_stride")) or 0
+        g_a = _h(g.get("stock_a")) or 0
+        g_b = [_h(x) or 0 for x in (g.get("stock_b") or [])]
+        if g_chains and not 1 <= g_chains <= 4:
+            raise ValueError(f"gain.chains={g_chains} is not 1..4")
+        if g_chains and (g_bus & 3 or g_word & 3 or g_ptr & 3):
+            raise ValueError(f"profile {self.id}: gain fast addresses are not 4-byte aligned")
+        lines.extend([
+            f"#define RK_GAIN_BUS          0x{g_bus:08x}u",
+            f"#define RK_GAIN_WORD         0x{g_word:08x}u",
+            f"#define RK_GAIN_TABLE_PTR    0x{g_ptr:08x}u",
+            f"#define RK_GAIN_TABLE_MIN    0x{g_min:08x}u",
+            f"#define RK_GAIN_TABLE_MAX    0x{g_max:08x}u",
+            f"#define RK_GAIN_CHAINS       {g_chains}u",
+            f"#define RK_GAIN_TABLE_BASE   0x{g_base:08x}u",
+            f"#define RK_GAIN_TABLE_COUNT  {g_count}u",
+            f"#define RK_GAIN_TABLE_STRIDE 0x{g_stride:08x}u",
+            f"#define RK_GAIN_STOCK_A      0x{g_a:08x}u",
+        ])
+        for i, b in enumerate(g_b):
+            lines.append(f"#define RK_GAIN_STOCK_B{i}      0x{b:08x}u")
         return "\n".join(lines) + "\n"
 
     # ---- CP -------------------------------------------------------------------------------
