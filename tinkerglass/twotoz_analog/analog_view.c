@@ -532,11 +532,12 @@ static const char *waiting_message(int canvas, struct menu_start *start, time_t 
                             cfg.channel = channel;
                         }
             }
-            char tune_cmd[160];
+            char tune_cmd[192];
             snprintf(tune_cmd, sizeof tune_cmd,
-                     "set-search-hold %d\nset-dc-cal %d\nset-std %s\nset-mode analog band %c ch %d freq %d\n",
+                     "set-search-hold %d\nset-dc-cal %d\nset-std %s\nset-picture %s\n"
+                     "set-mode analog band %c ch %d freq %d\n",
                      cfg.rf_assist ? 1 : 0, cfg.rf_assist ? 1 : 0,
-                     cfg.std == 2 ? "pal" : (cfg.std == 1 ? "ntsc" : "auto"),
+                     cfg.std == 2 ? "pal" : (cfg.std == 1 ? "ntsc" : "auto"), rk_picture_name(cfg.picture),
                      RK_BAND_LETTERS[cfg.band], cfg.channel + 1, freq);
             int queued = request_receiver(tune_cmd);
             if (queued < 0)
@@ -971,6 +972,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 ? native_frame->hdr.h : 0;
             v0_aspect_update(&aspect, mode, native_frame->hdr.freq_mhz, h, native_frame->pixels.y);
             v0_width = aspect.width;
+            v0_pq_level = rk_canvas_pq_level(native_frame->hdr.reserved[RK_CANVAS_PQ]);
             /* Beam deadlines refer to uncropped panel rows. Zoom needs full fields. */
             if (aspect.crop && (beam.front || beam.tracing || beam.seed))
                 v0_beam_disarm(&beam, &shared_canvas->beam, 0, 0);

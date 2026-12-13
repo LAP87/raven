@@ -91,8 +91,10 @@ static uint64_t nv12_hash(void)
 static void emit_field(void)
 {
     if (!g_rows) return;
-    printf("field n=%u rows=%u color=%u hash=%016llx nv12=%016llx\n", g_fields++, g_rows, g_field_color,
-           (unsigned long long)(g_out_nv12 ? 0 : g_hash), (unsigned long long)nv12_hash());
+    printf("field n=%u rows=%u color=%u hash=%016llx nv12=%016llx pq_level=%d pq_snr_cdb=%d pq_clicks=%u\n",
+           g_fields++, g_rows, g_field_color,
+           (unsigned long long)(g_out_nv12 ? 0 : g_hash), (unsigned long long)nv12_hash(),
+           rk_cvbs_pq_level(), rk_cvbs_pq_snr_cdb(), rk_cvbs_pq_clicks());
     g_hash = 1469598103934665603ull;
     g_rows = g_field_color = 0;
     memset(g_have, 0, sizeof g_have);
@@ -204,6 +206,7 @@ int main(int argc, char **argv)
     static uint64_t gap_off[MAX_GAPS], gap_len[MAX_GAPS];
     unsigned ngaps = 0;
     int acc = 1;
+    int pq = 0, pql = -1;   /* picture: 0 sharp (the goldens), 1 auto, 2 rescue; pql pins the level */
     uint32_t lead = 0;   /* a known gap of N samples after the first block: a long-running stream */
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
@@ -218,6 +221,8 @@ int main(int argc, char **argv)
         else if (!strncmp(a, "ring=", 5)) ring = (uint32_t)strtoul(a + 5, NULL, 10);
         else if (!strncmp(a, "lead=", 5)) lead = (uint32_t)strtoul(a + 5, NULL, 10);
         else if (!strncmp(a, "acc=", 4)) acc = atoi(a + 4);   /* colour: 1 ACC + phase killer, 0 old */
+        else if (!strncmp(a, "pq=", 3)) pq = atoi(a + 3);
+        else if (!strncmp(a, "pql=", 4)) pql = atoi(a + 4);
         else if (!strncmp(a, "edges=", 6)) {
             g_edges = fopen(a + 6, "wb");  /* hash identical LF bytes on Windows and Linux */
             if (!g_edges) { perror(a + 6); return 1; }
@@ -273,6 +278,8 @@ int main(int argc, char **argv)
     for (int r = 0; r < repeat; r++) {
         fm_cvbs_init(&g_d, 15360000, color);
         rk_cvbs_set_acc(acc);
+        rk_cvbs_set_picture(pq);
+        rk_cvbs_force_level(pql);
         if (!strcmp(std, "pal")) g_d.force_std = g_d.detected_std = CVBS_STD_PAL;
         else if (!strcmp(std, "ntsc")) g_d.force_std = g_d.detected_std = CVBS_STD_NTSC;
         if (g_d.detected_std == CVBS_STD_PAL) g_d.nom_line_samples = 983.04f;

@@ -1,0 +1,103 @@
+# Picture: noise-adaptive decoding (Auto / Sharp / Rescue)
+
+Status: 2026-12-13, v0.1.03. Implemented and **host-tested** (synthetic FM channel, real decoder
+source); compiled for the goggles; **not yet verified on actual Raven hardware**.
+
+## The problem
+
+The analog picture is grainy. FM noise rises with frequency, so most of it sits in the fine,
+high-frequency detail, and on top of that:
+
+- the decoder used one fixed luma filter, with a peak of 1.2x around 2 MHz, and the viewer
+  sharpened again before scaling (`v0_detail`): good on a clean signal, but on a weaker one it
+  enlarges the grain;
+- chroma noise came out as coloured specks and horizontal colour stripes (a 1-pole filter along
+  the line, nothing across lines), and the 1-pole filter shifted the colour ~2 pixels right;
+- FM clicks were filled by repeating the last good sample.
+
+## What Auto does
+
+One measurement drives everything. On every active line the decoder measures the noise on the
+sync tip (flat by definition, so every step there is noise) relative to the video span, plus the
+FM clicks it repairs; once per field that becomes the picture SNR (`pq_snr_cdb` in
+`analog.status`). Two levels follow from it, each fast to get worse (~3 fields) and slow to get
+better (~1 s), with a dead band so they hold still on a steady signal:
+
+| | full at | strongest at | what it does |
+|---|---|---|---|
+| luma level (`pq_level`, 0..256) | >= 34 dB | <= 18 dB | a 7-tap Gaussian low-pass on the 640 pixels (sigma 0.3 .. 1.1 px, -3 dB ~5.4 .. 1.5 MHz); the viewer's sharpening fades out by half the level |
+| colour | >= 12 dB | <= 5 dB | colour fades to grey; a grey line computes no chroma at all |
+
+Always in Auto (and Rescue), whatever the level:
+
+- **zero-phase chroma**: the line's chroma is filtered forward and backward, so the colour sits
+  on its pixels instead of 2 pixels to the right. The pole is a shift (1/4, 1/8 from half the
+  level up): no multiply in the serial loop.
+- **vertical chroma**: each line's chroma is blended with the row above (same field, already
+  decoded), up to 0.65 at the top level. This removes the colour stripes.
+- **clicks** are filled by a straight line between the good samples on either side.
+
+**Sharp** is the old decoder, pixel for pixel (the `c4_golden.json` hashes are recorded with it).
+**Rescue** is the strongest level, grey, always.
+
+### Latency
+
+Nothing waits: every filter uses the line in hand (its samples are all there when it is
+decoded) and rows above it in the same field. No later line or field is ever needed. The
+level of a field is fixed from the fields before it.
+
+### Compute (host-measured, x86 plain C; E3T numbers to measure)
+
+Decode stage, `rk_cvbs_regress`, 8 NTSC fields of a photo, best of 7:
+
+| | clean (40 dB) | noisy (16 dB) |
+|---|---|---|
+| Sharp | 25.6 ms | 25.6 ms |
+| Auto | +0.6 % | +4.9 % |
+| Rescue | -40 % | -41 % |
+
+On a clean signal Auto costs nearly nothing (level 0 skips the luma filter); the extra work only
+runs when the signal is noisy, and colour fading to grey removes the chroma work altogether.
+
+## Results (host-tested)
+
+`python -m raven_analog.picture_bench`: a photo (`docs/readme/feed.jpg`) as NTSC composite,
+through the suite's FM channel model (`neon_regress.through_channel`) at a range of CNRs,
+decoded by the real decoder, scored as PSNR (dB, higher is better) against the source picture
+through a gain/offset fit on the clean decode. `test_picture_quality.py` holds the gates.
+
+| CNR | measured SNR | luma Sharp | luma Auto | colour Sharp | colour Auto |
+|---|---|---|---|---|---|
+| 40 dB | 36.5 | 34.4 | 34.6 | 33.4 | 38.4 |
+| 24 dB | 21.8 | 32.4 | 34.0 | 28.6 | 36.1 |
+| 16 dB | 13.8 | 27.9 | 32.2 | 22.0 | 32.2 |
+| 10 dB | 7.7 | 22.7 | 28.1 | 16.9 | 24.5 |
+| 8 dB | 5.5 | 20.9 | 25.8 | 16.8 | 22.5 |
+
+Auto is never worse than Sharp and up to ~5 dB (luma) and ~10 dB (colour) better. PSNR favours
+blur more than the eye does, so the luma scale is deliberately less aggressive than the PSNR
+optimum (which would filter even at 40 dB).
+
+## Where it lives
+
+- `device/rk_cvbs_demod.c`: the meter (`rk_pq_field`), the levels, `rk_pq_luma`,
+  `rk_pq_chroma`, `rk_pq_chroma_vertical`, `rk_pq_declick`.
+- `device/rk_analogd.c`: `set-picture auto|sharp|rescue`; status `picture`, `pq_level`,
+  `pq_snr_cdb`, `pq_clicks`; the level in the canvas header (`RK_CANVAS_PQ`, `s2/rk_canvas.h`).
+- `tinkerglass/twotoz_analog/video0_scale.h`: `v0_detail_k`, sharpening by level.
+- Menu: Receiver → **Picture: Auto / Sharp / Rescue**, saved as `picture=` in `analog.conf`,
+  sent at start (`analog_view.c`).
+
+## On the goggles (to do)
+
+1. `analog.status` while flying out: `pq_snr_cdb` should fall smoothly, `pq_level` follow,
+   `st_shed` and `st_drops` stay where Sharp has them (no sample or field is given up for this).
+2. A/B Sharp vs Auto on the same scene near and far; Rescue at the edge of range.
+3. `st_dec_pct` Auto vs Sharp: the E3T cost.
+
+## Next
+
+- Sync robustness by level (flywheel weight, sync filter): the picture breaking up, not the
+  grain, ends the range.
+- Motion-adaptive temporal noise reduction in the viewer's scaler pass (chroma first).
+- Click marks from the AP (IQ amplitude), see the 20 MHz notes in the v0.1.03 PR.

@@ -18,6 +18,23 @@
 #define RK_CANVAS_FIELD_META 1u
 #define RK_CANVAS_RX_US_LO 2u
 #define RK_CANVAS_RX_US_HI 3u
+/* docs/PICTURE-PLAN.md: the picture level the field was decoded with, for the viewer's
+ * sharpening (0 = sharp or clean: as before; older daemons leave it 0) */
+#define RK_CANVAS_PQ 4u
+#define RK_CANVAS_PQ_TAG 0x5051u    /* "PQ" in the high half */
+static inline uint32_t rk_canvas_pq(int mode, int level)
+{
+    if (mode == 0) level = 0;
+    if (level < 0) level = 0;
+    if (level > 256) level = 256;
+    return RK_CANVAS_PQ_TAG << 16 | (uint32_t)level;
+}
+
+/* The level a published field carries, 0..256 (0 when the daemon did not set one). */
+static inline unsigned rk_canvas_pq_level(uint32_t word)
+{
+    return word >> 16 == RK_CANVAS_PQ_TAG && (word & 0xffffu) <= 256u ? word & 0xffffu : 0u;
+}
 
 /* Preserve the 64-byte OSDR header for standalone and older viewers. */
 static inline unsigned rk_canvas_valid_height(unsigned height)

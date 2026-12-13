@@ -2185,6 +2185,7 @@ static void scan_keepalive(void)
     header->published_ms = t;
     header->reserved[RK_CANVAS_FIELD_SEQ] = 0;
     header->reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
+    header->reserved[RK_CANVAS_PQ] = 0;
     rk_canvas_set_rx_us(header, 0u);
     rk_canvas_publish(g_shared_canvas, slot);
     rk_canvas_release_slot(g_canvas_reserved, slot);
@@ -2236,6 +2237,7 @@ static void render_canvas(void)
     u32 source = show_lock ? g_disp_slot_seq[video_slot] : 0u;
     header->reserved[RK_CANVAS_FIELD_SEQ] = source;
     header->reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
+    header->reserved[RK_CANVAS_PQ] = rk_canvas_pq(rk_cvbs_picture(), rk_cvbs_pq_level());
     rk_canvas_set_rx_us(header, g_bench && source ? g_disp_rx_us[video_slot] : 0u);
     rk_canvas_publish(g_shared_canvas, slot);
     if (g_canvas_viewer) {
@@ -2557,6 +2559,10 @@ static void write_status(void)
         p = p_str(p, "\nst_wait_pct="); p = p_u64(p, pf[RK_CVBS_PROF_WAIT] * 100u / hz);
         p = p_str(p, "\ndecode_thread="); p = p_u64(p, (u64)g_decode_thread);
         p = p_str(p, "\ncvbs_acc="); p = p_u64(p, (u64)rk_cvbs_acc());
+        p = p_str(p, "\npicture="); p = p_str(p, rk_cvbs_picture() == 0 ? "sharp" : rk_cvbs_picture() == 2 ? "rescue" : "auto");
+        p = p_str(p, "\npq_level="); p = p_u64(p, (u64)rk_cvbs_pq_level());
+        p = p_str(p, "\npq_snr_cdb="); p = p_s64(p, (s64)rk_cvbs_pq_snr_cdb());
+        p = p_str(p, "\npq_clicks="); p = p_u64(p, (u64)rk_cvbs_pq_clicks());
     }
     st_demod_us = 0;
     p = p_str(p, "\nscan=");
@@ -2575,7 +2581,7 @@ static void write_status(void)
  *   set-mode analog [band X ch N] freq F | set-mode digital | search common | search all
  *   set-color 0|1 | live on|off
  *   set-gain auto|stock|<dB> | set-search-hold 0|1 | set-fast-gain 0|1 | set-dc-cal 0|1 |
- *   set-bw 10|20 */
+ *   set-bw 10|20 | set-picture auto|sharp|rescue */
 static void handle_line_cmd(const char *line)
 {
     if (streq(line, "cp-status")) {
@@ -2697,6 +2703,11 @@ static void handle_line_cmd(const char *line)
             for (u32 i = 0; i < g_scan_n; i++) if (g_scan[i].dbm > best) { best = g_scan[i].dbm; bi = i; }
             if (tune_to(g_scan[bi].mhz) == 0) S.live = 1;
         }
+    } else if (starts_with(line, "set-picture ")) {
+        /* docs/PICTURE-PLAN.md: sharp = the old pixels, auto = noise-adaptive, rescue = grey and
+         * the strongest filter */
+        const char *a = line + 12;
+        rk_cvbs_set_picture(starts_with(a, "sharp") ? 0 : starts_with(a, "rescue") ? 2 : 1);
     } else if (starts_with(line, "set-std ")) {
         S.std_mode = starts_with(line + 8, "pal") ? 2u : (starts_with(line + 8, "ntsc") ? 1u : 0u);
         apply_std(S.std_mode);
