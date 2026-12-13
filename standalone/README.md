@@ -10,8 +10,9 @@ actual Raven hardware.**
 
 ## Supported setups
 
-Raven supports fully stock goggles (this runtime) and goggles with tinkerglass (Raven as a
-tinkerglass mod, `docs/TRY-ON-TINKERGLASS.md`), nothing else. The flasher refuses to install when it
+For users Raven supports fully stock goggles (this runtime) for now; adding Raven to an installed
+tinkerglass from the flasher is coming later (developers can already try Raven on tinkerglass with
+`docs/TRY-ON-TINKERGLASS.md`). The flasher refuses to install when it
 finds tinkerglass, a running natartos, a library preloaded into `dji_glasses` that isn't Raven's, a
 program running from writable storage, or a saved boot command that isn't Raven's; `tgd arm` itself
 never overwrites a foreign boot command.
