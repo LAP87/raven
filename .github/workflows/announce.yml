@@ -1,0 +1,22 @@
+# Post an existing release to Discord again, or for the first time (a release published before
+# the release workflow announced them). Only the message: nothing is built or uploaded.
+# Actions > announce > Run workflow, tag e.g. v0.1.06. Needs the DISCORD_WEBHOOK secret.
+name: announce
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "release tag to announce (e.g. v0.1.06)"
+        required: true
+permissions:
+  contents: read
+jobs:
+  discord:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Announce in Discord
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+        run: python .github/scripts/discord_release.py "${{ inputs.tag }}"

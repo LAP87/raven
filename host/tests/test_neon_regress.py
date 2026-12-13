@@ -1,5 +1,6 @@
 """#23 regression: shared FM_S8 inputs through the decoder's stream API, and the SIMD audit."""
 import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -166,6 +167,29 @@ def test_output_does_not_depend_on_block_size_ring_or_decode_thread(tmp_path):
                 assert got["fields"] == ref, (case.name, plan, extra)
 
 
+@pytest.mark.parametrize("pq", [0, 1, 2])
+def test_two_or_more_decode_workers_give_the_same_rows(tmp_path, pq):
+    """docs/NEON-AUDIT.md, "Two decode workers": the workers decode the fronts of different lines at
+    once and the backs in line order; every row, in every picture mode (Auto's level comes from the
+    fields before, finished by the first line of each field), equals the decode on one thread,
+    across uneven blocks and gaps, on clean, noisy and colourless inputs; also with the field ends
+    queued behind each field's last line (no drain), each after its field's lines."""
+    exe = nr.build_host(tmp_path)
+    for case in nr.make_cases():
+        path = _case_file(tmp_path, case)
+        for extra in ({}, {"gaps": nr.gaps_for(case)}):
+            base = {"split": 0, "pq": pq, "out": "nv12", **extra}
+            ref = nr.run_local(exe, case, base, path)
+            assert ref["fields"]
+            for plan in ({"async": 2, "workers": 1}, {"async": 2, "workers": 2, "blk": 4000, "split": 5},
+                         {"async": 2, "workers": 3, "blk": 701, "ring": 160}, {"async": 1, "blk": 700},
+                         {"async": 2, "workers": 2, "fieldend": 1, "blk": 4000, "split": 7},
+                         {"async": 2, "workers": 1, "fieldend": 1}):
+                got = nr.run_local(exe, case, {**base, **plan}, path)
+                assert got["fields"] == ref["fields"], (case.name, pq, plan, extra)
+                assert got["nv12"] == ref["nv12"], (case.name, pq, plan, extra)
+
+
 def test_decoder_writes_the_same_nv12_rows_as_the_packed_path(tmp_path):
     """Phase B: with an NV12 target the decoder writes luma and chroma rows straight into the
     field (no packed fb, no copy in the sink). Per field the rows equal what the daemon's sink
@@ -294,7 +318,7 @@ def test_compare_dumps_sees_rounding_and_missing_rows():
     assert nr.compare_dumps(a, dump([(0, 0, px)]))["rows_only_one_side"] == 1
 
 
-def _bar_colour(exe, tmp_path, pal, burst_scale, acc=1):
+def _bar_colour(exe, tmp_path, pal, burst_scale, acc=1, pq=0):
     """Colour strength of the 75 % bars as a share of their correct Cb/Cr, and the largest hue
     error (degrees), with the burst and the chroma both at burst_scale x nominal."""
     import math
@@ -303,7 +327,7 @@ def _bar_colour(exe, tmp_path, pal, burst_scale, acc=1):
     src.write_bytes(nr.to_fm_s8(nr.composite(pal, 8, burst_ire=20.0, cscale=burst_scale)).tobytes())
     dump = tmp_path / "bars.dump"
     subprocess.run([str(exe), f"in={src}", "color=1", "std=" + ("pal" if pal else "ntsc"), f"acc={acc}",
-                    f"dump={dump}"], check=True, capture_output=True)
+                    f"pq={pq}", f"dump={dump}"], check=True, capture_output=True)
     d = read_dump(dump.read_bytes())
     px = np.array([d[sorted(d)[5]][r] for r in range(30, 60)])
     share, hue = [], []
@@ -332,6 +356,18 @@ def test_colour_ntsc_bars_have_their_level_and_a_weak_burst_keeps_colour(tmp_pat
     assert share == 0.0
 
 
+def test_colour_pal_bars_have_their_hue_and_level(tmp_path):
+    """PAL V-switch: the burst swings +-45 deg about -U line to line and V flips with it. Locked
+    to each line's burst without the switch, the bars came out on one axis (hue off by up to
+    134 deg: red as green, white as purple) at 0.63 of their level. The level is set to 40 % of
+    the bars' (RK_ACC_CAL_PAL, what looked right from a real PAL camera on the goggles)."""
+    exe = nr.build_host(tmp_path)
+    for scale, lo, hi in ((1.0, 0.35, 0.45), (0.5, 0.3, 0.45)):
+        share, hue = _bar_colour(exe, tmp_path, True, scale)
+        assert lo <= share <= hi, (scale, share)
+        assert hue < 10.0, (scale, hue)
+
+
 def test_colour_noise_stays_grey(tmp_path):
     from raven_analog.fmrec import read_dump
     exe = nr.build_host(tmp_path)
@@ -343,3 +379,144 @@ def test_colour_noise_stays_grey(tmp_path):
     px = np.array([d[f][r] for f in d for r in d[f]])
     coloured = np.mean(np.any((((px >> 8) & 255) != 128) | (((px >> 16) & 255) != 128), axis=1))
     assert coloured < 0.02, coloured
+
+
+def test_colour_bars_keep_their_hue_and_level_in_picture_auto(tmp_path):
+    """Picture Auto (docs/PICTURE-PLAN.md) filters the chroma with its own zero-phase and
+    vertical filters: on clean bars (level 0) the PAL V-switch and the NTSC level must hold
+    there too, within the same bounds as Sharp."""
+    exe = nr.build_host(tmp_path)
+    for pal, lo, hi in ((False, 0.85, 1.1), (True, 0.33, 0.47)):
+        share, hue = _bar_colour(exe, tmp_path, pal, 1.0, pq=1)
+        assert lo <= share <= hi, (pal, share)
+        assert hue < 10.0, (pal, hue)
+
+
+def _burst_hits(exe, tmp_path, pal):
+    """Colour bars with a 1 us noise burst (sigma 40 codes) on the burst of 10 % of the lines, as a
+    fade or a near-click does: (share of grey lines, share with a hue > 20 deg off) in the bars."""
+    rng = np.random.default_rng(3)
+    bb = nr.composite(pal, 30, color=True, box=False)
+    fm = nr.to_fm_s8(bb).astype(np.int16)
+    us = nr.FS * 1e-6
+    for s in nr.line_starts(pal, 30):
+        if rng.random() < 0.10:
+            p = s + int(5.3 * us) + rng.integers(0, int(1.5 * us))
+            fm[p:p + int(us)] += rng.normal(0, 40, int(us)).astype(np.int16)
+    src, dump = tmp_path / "hits.fm8", tmp_path / "hits.bin"
+    np.clip(fm, -127, 127).astype(np.int8).view(np.uint8).tofile(src)
+    subprocess.run([str(exe), f"in={src}", "std=" + ("pal" if pal else "ntsc"), f"dump={dump}"],
+                   check=True, capture_output=True)
+    raw = np.fromfile(dump, dtype=np.uint32).reshape(-1, 642)
+    rows = [rec[2:] for rec in raw if rec[0] >= 6 and 30 <= rec[1] < 200]
+    cb = np.array([(p >> 8 & 255).astype(float) for p in rows]) - 128
+    cr = np.array([(p >> 16 & 255).astype(float) for p in rows]) - 128
+    a0, a1 = (10.5, 62.5) if pal else (9.4, 62.0)
+    cols = np.array([int(((a0 + (i + 0.5) * (a1 - a0) / 8) - 9.75) / 52.4 * 640) + d
+                     for i in range(8) for d in (-8, 0, 8)])
+    ref = np.median(cb[:, cols], 0) + 1j * np.median(cr[:, cols], 0)
+    cols, ref = cols[np.abs(ref) > 20], ref[np.abs(ref) > 20]
+    z = cb[:, cols] + 1j * cr[:, cols]
+    grey = np.abs(z).mean(1) < 0.25 * np.abs(ref).mean()
+    off = np.median(np.abs(np.degrees(np.angle(z * np.conj(ref)))), 1) > 20
+    return grey.mean(), (off & ~grey).mean()
+
+
+@pytest.mark.parametrize("pal", [False, True])
+def test_a_bad_burst_neither_greys_a_line_nor_turns_its_hue(tmp_path, pal):
+    """docs/PICTURE-PLAN.md, colour killer: v0.1.05 turned 1.8 % (NTSC) / 1.5 % (PAL) of these
+    lines grey and gave 4.5 % / 4.1 % a wrong hue; the burst flywheel neither."""
+    exe = nr.build_host(tmp_path)
+    grey, off = _burst_hits(exe, tmp_path, pal)
+    assert grey == 0.0, grey
+    assert off < 0.01, off
+
+
+def _shed_run(exe, src, *args):
+    r = subprocess.run([str(exe), f"in={src}", "std=ntsc", "async=2", "workers=2", "fieldend=1", "rt=1",
+                        "blk=16368", *args], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    sm = nr.parse(r.stdout)["summary"]
+    return int(sm["shed"]), int(sm["lat_p99"]) / 1000.0
+
+
+@pytest.mark.skipif((os.cpu_count() or 1) < 4, reason="real time with two workers and a feeder")
+def test_shedding_on_backlog_time(tmp_path):
+    """docs/NEON-AUDIT.md, "Shedding on backlog time": 2 s of bars fed in real time with two decode
+    workers at ~30 us a line (slow=25). A 20 ms USB hiccup every 100 ms: shedding on 12 ms of
+    backlog drops far fewer fields than on 160 lines (whose samples arrive late anyway). An
+    overloaded decoder (90 us a line): both shed, and the 12 ms rule keeps the delay bounded."""
+    exe = nr.build_host(tmp_path)
+    src = tmp_path / "bars.fm8"
+    nr.to_fm_s8(nr.composite(False, 120, color=True, box=False)).view(np.uint8).tofile(src)
+    shed, _ = _shed_run(exe, src, "slow=25", "shed_us=12000")
+    assert shed == 0                                   # keeps up: never sheds
+    by_lines, _ = _shed_run(exe, src, "slow=25", "hiccup=20:100", "shed_lines=160")
+    by_time, _ = _shed_run(exe, src, "slow=25", "hiccup=20:100", "shed_us=12000")
+    assert by_time * 2 <= by_lines, (by_time, by_lines)
+    shed, p99 = _shed_run(exe, src, "slow=90", "shed_us=12000")
+    assert shed > 20 and p99 < 25.0, (shed, p99)
+
+
+def test_worker_cannot_claim_unpublished_record(tmp_path):
+    """Advance the producer and a peer between the worker's two queue loads."""
+    src = tmp_path / "claim.c"
+    src.write_text(r'''
+#include <assert.h>
+static void after_load(const void *p);
+#define __atomic_load_n(p, order) ({ __auto_type snapshot = __atomic_load_n(p, order); after_load(p); snapshot; })
+#include "rk_cvbs_demod.c"
+#undef __atomic_load_n
+
+static volatile int quit;
+static void after_load(const void *p)
+{
+    if (!g_lq.w && (p == &g_lq.w || p == &g_lq.claim))
+        g_lq.w = g_lq.claim = g_lq.r = 1;
+}
+static void idle(uint32_t *p, uint32_t seen)
+{
+    assert(p == &g_lq.w && seen == 1);
+    quit = 1;
+}
+static void stale_marker(const struct rk_cvbs_field_end *f)
+{
+    quit = 1;
+}
+int main(void)
+{
+    g_lq.mode = 2;
+    g_lq.wait = idle;
+    rk_cvbs_set_field_end(stale_marker);
+    g_lq.rec[1].marker = 1; /* stale slot, never published */
+    rk_cvbs_decode_worker(&quit);
+    return g_lq.claim != 1 || g_lq.r != 1;
+}
+''', encoding="utf-8")
+    exe = tmp_path / ("claim.exe" if os.name == "nt" else "claim")
+    subprocess.run([sys.executable, "-m", "ziglang", "cc", "-O2", "-UNDEBUG",
+                    f"-I{nr.OPENDJI}", f"-I{nr.DEVICE}", src, "-o", exe], check=True)
+    subprocess.run([exe], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("pal,setup", [(True, 0), (False, 0), (False, 7.5)])
+def test_auto_shadow_steps(tmp_path, monkeypatch, pal, setup):
+    """Keep the same shadow steps when the brightest patch changes."""
+    exe = nr.build_host(tmp_path)
+    src, dump = tmp_path / "grey.fm8", tmp_path / "grey.bin"
+    levels = []
+    for peak in (30, 95):
+        bars = [(setup + y, 0, 0) for y in (0, 3, 6, 9, 12, 16)] + [(peak, 0, 0)]
+        monkeypatch.setattr(nr, "BARS", bars)
+        bb = nr.composite(pal, 7, box=False)
+        nr.through_channel(bb, 24, seed=7).tofile(src)
+        subprocess.run([exe, f"in={src}", f"dump={dump}", "pq=1", "color=1",
+                        "std=pal" if pal else "std=ntsc"], check=True, capture_output=True)
+        a = np.fromfile(dump, dtype="<u4").reshape(-1, 642)
+        y = a[(a[:, 0] >= 4) & (a[:, 1] > 15) & (a[:, 1] < 220), 2:] & 255
+        assert len(y) >= 600
+        steps = np.array([y[:, x-20:x+20].mean() for x in range(45, 540, 91)])
+        assert 16 <= steps[0] < 20
+        assert np.min(np.diff(steps)) > 3
+        levels.append(steps)
+    assert np.max(abs(levels[0] - levels[1])) < 8, levels

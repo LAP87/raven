@@ -98,7 +98,7 @@ static struct {
     uint32_t pushed;
     int lease;
     int active;
-    int return_fd;
+    int return_fd, waiting_for_buffer;
     uint32_t saved_mode;
     int timing_ready;
     int timing_modified;
@@ -127,6 +127,7 @@ static void v0_observe_returns(int fd, struct rk_canvas_shared *bench)
 {
     pthread_mutex_lock(&V0.mu);
     V0.return_fd = fd;
+    V0.waiting_for_buffer = 0;
     V0.bench = bench;
     pthread_mutex_unlock(&V0.mu);
 }
@@ -146,7 +147,8 @@ static int v0_on_pop(void *inst, int8_t plane, void *fb, void *user)
             if (V0.buf[k].state == V0_QUEUED && (int32_t)(V0.buf[k].seq - seq) < 0)
                 V0.buf[k].state = V0_FREE;
         }
-        if (V0.return_fd >= 0) {
+        if (V0.waiting_for_buffer && V0.return_fd >= 0) {
+            V0.waiting_for_buffer = 0;
             uint64_t wake = 1u;
             (void)write(V0.return_fd, &wake, sizeof(wake));
         }
@@ -570,21 +572,104 @@ static void v0_blend(void *ctx, unsigned y, unsigned uv, uint8_t *row)
 
 static unsigned v0_width = V0_PANEL_W;
 
+/* The cubic scaler costs ~5 ms of A53 time per whole field (measured 2026-12-13, 1620 output
+ * rows of 1920 bytes), all of it delay before the field reaches the screen. Whole fields are
+ * therefore split by output row over this thread and one helper thread: the helper takes the
+ * chroma plane and the top luma rows, half the rows in all. Every output row is computed by
+ * the same code from the same inputs, so the picture is bit-identical to one thread. Small
+ * spans (beam stripes) stay on the calling thread. */
+static struct v0_filter v0_filter_g;
+
+struct v0_scale_job {
+    const uint8_t *src_y, *src_uv;
+    unsigned height, first, end;
+    unsigned top[2], bottom[2];   /* output rows per plane */
+    unsigned split;               /* luma rows [top[0], split) go to the helper */
+    uint8_t *y_plane, *uv_plane;
+    uint32_t stride;
+    struct v0_layers *layers;
+};
+
+static void v0_scale_plane(const struct v0_scale_job *j, unsigned uv, unsigned from, unsigned to)
+{
+    if (from >= to) return;
+    v0_resample(&v0_filter_g, uv ? j->src_uv : j->src_y, j->height >> uv, j->first >> uv, j->end >> uv,
+                from, to, uv, uv ? j->uv_plane : j->y_plane, j->stride, j->layers, v0_active, v0_blend);
+}
+
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int state;                    /* 0 none, 1 idle, 2 job posted, 3 job done, -1 failed */
+    const struct v0_scale_job *job;
+} v0_helper = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, NULL };
+
+static void *v0_helper_main(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&v0_helper.mu);
+    for (;;) {
+        while (v0_helper.state != 2) pthread_cond_wait(&v0_helper.cv, &v0_helper.mu);
+        const struct v0_scale_job *j = v0_helper.job;
+        pthread_mutex_unlock(&v0_helper.mu);
+        v0_scale_plane(j, 1u, j->top[1], j->bottom[1]);
+        v0_scale_plane(j, 0u, j->top[0], j->split);
+        pthread_mutex_lock(&v0_helper.mu);
+        v0_helper.state = 3;
+        pthread_cond_broadcast(&v0_helper.cv);
+    }
+    return NULL;
+}
+
+static int v0_helper_ready(void)
+{
+    if (v0_helper.state == 0) {
+        pthread_t th;
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        v0_helper.state = pthread_create(&th, &a, v0_helper_main, NULL) == 0 ? 1 : -1;
+        pthread_attr_destroy(&a);
+    }
+    return v0_helper.state == 1;
+}
+
+/* <ipc>/scale_threads = 1 keeps the whole scale on one thread (A/B). */
+static int v0_scale_one_thread;
+
 static void v0_scale_nv12_rows(const uint8_t *src_y, const uint8_t *src_uv,
                                unsigned height, unsigned first, unsigned end, unsigned top_mask,
                                uint8_t *y_plane, uint8_t *uv_plane, uint32_t stride)
 {
-    static struct v0_filter filter;
-    v0_filter_init(&filter, v0_width);
+    v0_filter_init(&v0_filter_g, v0_width);
     struct v0_layers layers = {v0_osd, v0_menu_take()};
+    struct v0_scale_job j = { src_y, src_uv, height, first, end, {0, 0}, {0, 0}, 0,
+                              y_plane, uv_plane, stride, &layers };
     for (unsigned uv = 0; uv <= 1; ++uv) {
         unsigned h = height >> uv, panel = V0_PANEL_H >> uv;
         unsigned top = rk_scale_row_start(first >> uv, h, panel);
         unsigned bottom = rk_scale_row_start(end >> uv, h, panel);
         if (top < (top_mask >> uv)) top = top_mask >> uv;
-        v0_resample(&filter, uv ? src_uv : src_y, h, first >> uv, end >> uv,
-                    top, bottom, uv, uv ? uv_plane : y_plane, stride,
-                    &layers, v0_active, v0_blend);
+        j.top[uv] = top;
+        j.bottom[uv] = bottom > top ? bottom : top;
+    }
+    unsigned luma = j.bottom[0] - j.top[0], chroma = j.bottom[1] - j.top[1];
+    unsigned half = (luma + chroma) / 2u;
+    j.split = j.top[0] + (half > chroma ? half - chroma : 0u);
+    if (v0_scale_one_thread || luma < 256u || !v0_helper_ready()) {
+        v0_scale_plane(&j, 0u, j.top[0], j.bottom[0]);
+        v0_scale_plane(&j, 1u, j.top[1], j.bottom[1]);
+    } else {
+        pthread_mutex_lock(&v0_helper.mu);
+        v0_helper.job = &j;
+        v0_helper.state = 2;
+        pthread_cond_broadcast(&v0_helper.cv);
+        pthread_mutex_unlock(&v0_helper.mu);
+        v0_scale_plane(&j, 0u, j.split, j.bottom[0]);
+        pthread_mutex_lock(&v0_helper.mu);
+        while (v0_helper.state != 3) pthread_cond_wait(&v0_helper.cv, &v0_helper.mu);
+        v0_helper.state = 1;
+        pthread_mutex_unlock(&v0_helper.mu);
     }
     v0_menu_drop();
 }
@@ -605,6 +690,9 @@ static int v0_present_frame(const uint32_t *argb, const struct rk_nv12_pixels *n
     for (int i = 0; i < V0_BUFS && !b; i++) {
         if (V0.buf[i].state == V0_FREE) { V0.buf[i].state = V0_OURS; b = &V0.buf[i]; }
     }
+    /* Arm under the same lock as the return callback. No eventfd traffic
+     * on the usual path where a free buffer is already available. */
+    V0.waiting_for_buffer = !b;
     pthread_mutex_unlock(&V0.mu);
     if (!b) return 1; /* plane busy; skip without blocking */
     uint64_t started = measure ? v0_now_us() : 0u;

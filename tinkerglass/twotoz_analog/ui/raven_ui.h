@@ -17,7 +17,11 @@
 #include "tg_ui.h"
 
 /* ---- tokens (RAVEN) --------------------------------------------------------- */
-#define RAVEN_VERSION "v0.1.01"
+/* The package build passes the version it derives from git (standalone.py build_version: the
+ * release tag or the v<x.y.z> branch). Other builds (the try-out, the PC preview) show this one. */
+#ifndef RAVEN_VERSION
+#define RAVEN_VERSION "v0.1.06"
+#endif
 
 #define RV_RED        0xffed0101u  /* the "RA" of the wordmark */
 #define RV_INK        0xff13181eu  /* the "VEN" of the wordmark */
@@ -49,7 +53,9 @@ typedef struct {
     /* frames per second: fields in from the receiver, frames on the panel (0 = no reading) */
     int fps_feed, fps_out;
     /* settings (analog.conf) */
-    int aspect, topbar, rf_race, scan_all, std_setting; /* std_setting 0 auto */
+    int aspect, topbar, scan_all, std_setting; /* std_setting 0 auto */
+    int beam, beam_state;                     /* session only, see raven_beam_state */
+    int picture;                               /* 0 auto, 1 sharp, 2 rescue */
     /* band tables (analog_conf.h RK_BAND_*) */
     int nbands;
     const char *band_letters;
@@ -70,14 +76,16 @@ typedef struct {
     int freq, dbm, link, fields, shown, blocks, gain_db, gain_auto, demod_pct, decode_pct;
     int req_err, drops, shed, uptime_s, std, s2_usb;
     char demod[16];
+    int workers, worker_pct[4];                     /* per decode worker, 100 = one core full */
 } raven_diag;
 
 enum raven_row {
     RAVEN_ROW_CHANNEL, RAVEN_ROW_BAND, RAVEN_ROW_SCAN, RAVEN_ROW_BEST, RAVEN_ROW_TOPBAR,
-    RAVEN_ROW_RECEIVER, RAVEN_ROW_GOGGLES, RAVEN_ROW_EXIT, RAVEN_ROW_COUNT
+    RAVEN_ROW_RECEIVER, RAVEN_ROW_EXIT, RAVEN_ROW_COUNT
 };
+enum raven_beam_state { RAVEN_SYNCING, RAVEN_ACTIVE, RAVEN_FALLBACK, RAVEN_CROPPED };
 enum raven_rx_row {
-    RAVEN_RX_RF, RAVEN_RX_STD, RAVEN_RX_ASPECT, RAVEN_RX_DIAG, RAVEN_RX_ABOUT, RAVEN_RX_COUNT
+    RAVEN_RX_STD, RAVEN_RX_PICTURE, RAVEN_RX_LATENCY, RAVEN_RX_ASPECT, RAVEN_RX_DIAG, RAVEN_RX_ABOUT, RAVEN_RX_COUNT
 };
 
 /* Load mod/assets/raven_logo.rgba (NC01). 0 ok; without it the header draws the name as text. */

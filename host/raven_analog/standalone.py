@@ -43,7 +43,7 @@ FIRMWARE = ["01.00.1600"]
 
 API = 28
 ALLOWED_NEEDED = {"libc.so", "libdl.so", "libm.so", "liblog.so"}
-CORE_ORDER = ["core.display", "core.menu", "core.background"]
+CORE_ORDER = ["core.display", "core.menu", "core.background", "core.sounds"]
 # what a RAM try may hold (tgd refuses more than a third of the contract's ram_bytes)
 RAM_LIMIT_DIV = 3
 
@@ -278,7 +278,8 @@ class Builder:
     def common(self) -> list[str]:
         return ["-O2", "-g0", "-Wall", "-Wextra", "-Wno-unused-parameter", "-std=gnu11", "-ffunction-sections",
                 "-fdata-sections", "-fstack-protector-strong", "-D_FORTIFY_SOURCE=2",
-                f'-DTG_BUILD_VERSION="{self.version}"', "-I", RT / "sdk", "-I", RT / "common"]
+                f'-DTG_BUILD_VERSION="{self.version}"', f'-DRAVEN_VERSION="v{self.version}"',
+                "-I", RT / "sdk", "-I", RT / "common"]
 
     LD = ["-Wl,--gc-sections", "-Wl,-z,max-page-size=4096", "-Wl,--build-id=none", "-Wl,-z,relro,-z,now"]
 
@@ -330,6 +331,30 @@ def _git(*args: str) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+_VERSION_REF = re.compile(r"v(\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.]+)?)")
+
+
+def build_version(fallback: str, env=None) -> str:
+    """The version the package, the index and RAVEN's About carry, taken from git so nobody has to
+    bump it by hand. First match wins:
+      RAVEN_VERSION (env, an explicit override, with or without the v)
+      TAG (env: the release workflow's tag, e.g. v0.1.06)
+      a v<x.y.z> tag on HEAD
+      a v<x.y.z> branch: GITHUB_HEAD_REF (a pull request's branch), GITHUB_REF_NAME, the local branch
+      the version in mod.json (any other branch)"""
+    env = os.environ if env is None else env
+    if env.get("RAVEN_VERSION"):
+        return env["RAVEN_VERSION"].removeprefix("v")
+    refs = [env.get("TAG", ""), *_git("tag", "--points-at", "HEAD").split(),
+            env.get("GITHUB_HEAD_REF", ""), env.get("GITHUB_REF_NAME", ""),
+            _git("rev-parse", "--abbrev-ref", "HEAD")]
+    for ref in refs:
+        m = _VERSION_REF.fullmatch(ref.strip())
+        if m:
+            return m.group(1)
+    return fallback
+
+
 def prepare_mod(tmp: Path) -> Path:
     """The mod tree as tinkerglass' tryout `sync` lays it out (shell + receiver + S2 images)."""
     from .tryout import HOOK_ASSET, HOOK_LIMIT, sync_plan
@@ -355,6 +380,7 @@ def runtime_manifests() -> list[dict]:
         {"id": "core.display", "version": "1.0.0", "build": {"preload": {"src": ["display.c"], "cflags": ["-U_FORTIFY_SOURCE"]}}},
         {"id": "core.menu", "version": "1.0.0-launch", "build": {"preload": {"src": ["menu.c"]}}},
         {"id": "core.background", "version": "1.0.0", "build": {"preload": {"src": ["background.c"], "cflags": ["-U_FORTIFY_SOURCE"]}}},
+        {"id": "core.sounds", "version": "1.0.0-bubble", "build": {"preload": {"src": ["sounds.c"], "libs": ["m"]}}},
     ]
 
 
@@ -374,7 +400,7 @@ def build(out: Path, channel: str | None = None, log=print) -> Package:
     tc = Toolchain.find()
     d = device()
     manifest = json.loads((MOD_SHELL / "mod.json").read_text(encoding="utf-8"))
-    version = manifest["version"]
+    version = manifest["version"] = build_version(manifest["version"])
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,40}", version):
         raise BuildError(f"mod version {version!r} is not a valid index token")
     git = _git("rev-parse", "--short=7", "HEAD") or "nogit"
@@ -389,6 +415,9 @@ def build(out: Path, channel: str | None = None, log=print) -> Package:
     log("runtime")
     b.compile("exe", d["files"]["tgd"], [*sorted((RT / "tgd").glob("*.c")), common / "tgc.c"], libs=["dl"])
     b.compile("lib", d["files"]["loader"], [RT / "loader" / "loader.c", common / "tgc.c"], libs=["dl"])
+    # RAVEN's start screen on VIDEO0 while tgd swaps the stock UI for RAVEN's (tools/gen_splash.py)
+    b.compile("exe", d["files"]["splash"], [RT / "splash" / "splash.c"], libs=["dl"])
+    b.copy(RT / "core" / "assets" / "raven_splash.nv12", d["files"]["splash_image"])
     b.copy(RT / "boot" / "boot.rc", d["files"]["boot_rc"])
     for f in sorted(p for p in (ui / "font").iterdir() if p.suffix == ".tgf" or p.name == "OFL.txt"):
         b.copy(f, f"{d['files']['ui_fonts']}/{f.name}")
@@ -403,7 +432,7 @@ def build(out: Path, channel: str | None = None, log=print) -> Package:
         log(m["id"])
         unit = m["build"]["preload"]
         b.compile("lib", preload_path(m["id"]), _glob(RT / "core" / dir_name(m["id"]), unit["src"]),
-                  cflags=unit.get("cflags", []), libs=["dl"])
+                  cflags=unit.get("cflags", []), libs=["dl", *unit.get("libs", [])])
 
     log(MOD)
     mod_dir = prepare_mod(work / "mod")

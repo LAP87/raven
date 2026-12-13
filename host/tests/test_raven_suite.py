@@ -955,7 +955,7 @@ def test_analog_conf_and_scan_results_parsing():
             "  *out_freq1 = sc.e[1].freq;\n"
             "  rk_conf_t c;\n"
             "  rk_conf_parse(&c, \"band=F\\nchannel=3\\nfreq_mhz=5800\\nlocked=1\\nrf_assist=0\\nstd=pal\\nscan_all=1\\n\");\n"
-            "  if (c.band != 3 || c.channel != 3 || c.freq != 5800 || !c.locked || c.rf_assist || c.std != 2 || !c.scan_all) return -2;\n"
+            "  if (c.band != 3 || c.channel != 3 || c.freq != 5800 || !c.locked || !c.rf_assist /* RF mode is gone: always on */ || c.std != 2 || !c.scan_all) return -2;\n"
             "  if (c.aspect != 0) return -10;\n"
             "  rk_conf_parse(&c, \"aspect=4:3\\r\\n\");\n"
             "  if (c.aspect != 1) return -11;\n"
@@ -1009,6 +1009,11 @@ def test_s2_dma_halves_and_async_usb_framing(tmp_path):
 
 int main(void)
 {
+    assert(!rk_fm_block_mode(0x7fffu, 1));
+    assert(!rk_fm_block_mode(RK_FM_CAP_SHORT_BLOCK, 0));
+    assert(rk_fm_block_bytes(RK_FM_ASYNC_USB_FLAG) - 32u == 32736u);
+    uint32_t mode = rk_fm_block_mode(RK_FM_CAP_SHORT_BLOCK, 1);
+    assert(rk_fm_block_bytes(mode | RK_FM_IQ8X4_FLAG | RK_FM_DMA_HALVES_FLAG) - 32u == 16352u);
     uint32_t seq = rk_bench_meter_seq(131070u, 3u, 1u, 190u, 1, 0);
     assert((seq & RK_BENCH_SEQ_MASK) == 131070u);
     assert((seq & RK_BENCH_METER_TAG) && ((seq >> 17) & 255u) == 190u);
@@ -1257,12 +1262,13 @@ int main(void)
                         assert(rk_aircraft_stock_row(&order, row) == row);
                     continue;
                 }
-                assert(rk_aircraft_analog_row(&order) == 0);
-                assert(rk_aircraft_stock_row(&order, 0) == -1);
+                assert(rk_aircraft_analog_row(&order) == 2);
+                assert(rk_aircraft_stock_row(&order, 0) == pro);
                 assert(rk_aircraft_stock_row(&order, 1) == o4);
-                assert(rk_aircraft_stock_row(&order, 2) == pro);
+                assert(rk_aircraft_stock_row(&order, 2) == -1);
                 int previous = -1;
-                for (int row = 1; row <= n; row++) {
+                for (int row = 0; row <= n; row++) {
+                    if (row == 2) continue;
                     int stock = rk_aircraft_stock_row(&order, row);
                     assert(stock >= 0 && stock < n);
                     assert(rk_aircraft_view_row(&order, stock) == row);

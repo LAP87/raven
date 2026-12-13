@@ -13,7 +13,6 @@
 #include <sys/system_properties.h>
 #include <sys/wait.h>
 
-#define V0_BEAM_TOP 80u
 
 /* Measured Goggles 3 01.00.1600 output_ctrl(1) -> first VSync bimodal latencies (us) */
 #define V0_SCREEN_START_US      7870
@@ -34,7 +33,7 @@ struct v0_beam_cmd {
 
 struct v0_beam_clock_msg {
     struct rk_beam_clock clock;
-    uint32_t ack_gen;
+    uint32_t ack_gen, ack_ok;
     uint32_t cur_h, cur_v;
 };
 
@@ -72,12 +71,12 @@ static int v0_child_same_mod(int64_t a, int64_t b, int64_t T)
 }
 
 /* Execute V0_BEAM_CMD_RATE or V0_BEAM_CMD_PHASE inside the isolated display child process. */
-static void v0_child_exec_cmd(const struct v0_beam_cmd *cmd, void *display,
+static int v0_child_exec_cmd(const struct v0_beam_cmd *cmd, void *display,
                               int (*wait_sync)(void *), int (*output_ctrl)(void *, uint8_t),
                               int (*timing_get)(void *, void *), int (*timing_set)(void *, void *),
                               uint64_t *io_previous, unsigned *io_stable)
 {
-    if (!output_ctrl || !timing_set || !cmd->h || !cmd->v) return;
+    if (!output_ctrl || !timing_set || !cmd->h || !cmd->v) return 0;
     uint32_t w0[64] = {0};
     uint32_t h0 = RK_BEAM_NTSC_H_NOM, v0 = RK_BEAM_NTSC_V_NOM;
     if (timing_get(display, w0) == 0 && w0[V0_T_H] && w0[V0_T_V]) {
@@ -87,17 +86,17 @@ static void v0_child_exec_cmd(const struct v0_beam_cmd *cmd, void *display,
 
     if (cmd->op == V0_BEAM_CMD_RATE || !cmd->target_at_us) {
         (void)wait_sync(display);
-        if (output_ctrl(display, 0) == 0)
-            (void)v0_child_set_timing(timing_set, display, cmd->h, cmd->v);
-        (void)v0_child_panel_start(output_ctrl, display);
+        int ok = output_ctrl(display, 0) == 0 &&
+                 v0_child_set_timing(timing_set, display, cmd->h, cmd->v) == 0;
+        int started = v0_child_panel_start(output_ctrl, display) == 0;
         *io_previous = 0;
         *io_stable = 0;
-        return;
+        return started && ok;
     }
 
     /* V0_BEAM_CMD_PHASE: align VSync phase to cmd->target_at_us (mod T_new) */
     int64_t T_new = (int64_t)((uint64_t)cmd->h * cmd->v * 1000u / RK_BEAM_PIXEL_KHZ);
-    if (T_new <= 0) return;
+    if (T_new <= 0) return 0;
     int fast = 0;
     for (int tries = 0; tries < 4; tries++) {
         int64_t T_old = (int64_t)((uint64_t)h0 * v0 * 1000u / RK_BEAM_PIXEL_KHZ);
@@ -151,8 +150,9 @@ static void v0_child_exec_cmd(const struct v0_beam_cmd *cmd, void *display,
         int64_t missed = errs[n / 2];
         fast = v0_child_same_mod(after + missed, V0_SCREEN_START_FAST_US, T_new);
         int retry = (missed < -400) || (missed > 1000 && tries == 0) || (missed > 2500 && tries < 3);
-        if (!retry) break;
+        if (!retry && missed <= 2500) return 1;
     }
+    return 0;
 }
 
 /* Run in a separate process with its own display session. A stuck HAL wait must
@@ -189,7 +189,7 @@ static int v0_beam_clock_child(int pipe_fd, int cmd_fd)
 
     uint64_t previous = 0;
     unsigned stable = 0;
-    uint32_t ack_gen = 0;
+    uint32_t ack_gen = 0, ack_ok = 0;
     unsigned bad_syncs = 0;
     for (;;) {
         if (getppid() == 1) return 0;
@@ -200,7 +200,7 @@ static int v0_beam_clock_child(int pipe_fd, int cmd_fd)
                 latest = pending;
             if (r == 0) return 0;
             if (latest.op != V0_BEAM_CMD_NONE) {
-                v0_child_exec_cmd(&latest, display, wait_sync, output_ctrl,
+                ack_ok = v0_child_exec_cmd(&latest, display, wait_sync, output_ctrl,
                                   get_timing, set_timing, &previous, &stable);
                 ack_gen = latest.gen;
             }
@@ -232,6 +232,7 @@ static int v0_beam_clock_child(int pipe_fd, int cmd_fd)
         struct v0_beam_clock_msg msg = {
             .clock = { stable >= 4u ? now : 0u, period, w[9], blank },
             .ack_gen = ack_gen,
+            .ack_ok = ack_ok,
             .cur_h = w[4],
             .cur_v = w[9],
         };
@@ -247,8 +248,9 @@ struct v0_beam_state {
     struct rk_beam_pacer pacer;
     v0_buf_t *front;
     uint64_t ready_after, last_progress, target, last_cmd_us;
+    uint64_t completed_us, syncing_since;
     uint32_t field, aborted_field, reset, period;
-    uint32_t cmd_gen, ack_gen, set_h, set_v;
+    uint32_t cmd_gen, set_h, set_v, pending_op;
     unsigned next_row, height;
     int seed, failed, tracing, panel_sync_allowed;
 };
@@ -299,6 +301,7 @@ static void v0_beam_release_front(struct v0_beam_state *beam)
         beam->front = NULL;
     }
     beam->seed = 0;
+    beam->completed_us = 0;
     beam->target = 0;
 }
 
@@ -354,6 +357,7 @@ static int v0_beam_send_panel_cmd(struct v0_beam_state *beam, struct rk_beam_rin
         return 0;
     }
     V0.timing_modified = 1;
+    beam->pending_op = op;
     beam->set_h = h;
     beam->set_v = v;
     beam->last_cmd_us = v0_now_us();
@@ -382,6 +386,7 @@ static void v0_beam_handle_window_decision(struct v0_beam_state *beam, struct rk
         /* Budget of 3 panel re-syncs + 3 consecutive 30-field bad windows exhausted:
          * fall back to stable whole-field presentation until signal/standard resets. */
         v0_beam_disarm(beam, ring, 1, 0);
+        v0_restore_panel_mode();
         return;
     }
     if (beam->pacer.need_phase_sync) {
@@ -390,7 +395,8 @@ static void v0_beam_handle_window_decision(struct v0_beam_state *beam, struct rk
         v0_beam_release_front(beam);
         uint64_t target_at = beam->clock.edge_us + beam->pacer.phase_shift_us;
         if (v0_beam_send_panel_cmd(beam, ring, V0_BEAM_CMD_PHASE, height, target_at)) {
-            rk_beam_pacer_mark_synced(&beam->pacer);
+            /* Ignore stripes produced while the child is changing timing. */
+            v0_beam_disarm(beam, ring, 0, 0);
         } else {
             /* Passive mode without panel_sync permission: keep measuring until phase fits */
             beam->pacer.need_phase_sync = 0u;
@@ -402,11 +408,10 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
 {
     if (beam->clock_fd < 0 || !ring || beam->failed) return;
 
-    struct v0_beam_clock_msg sample;
+    struct v0_beam_clock_msg sample = {0};
     ssize_t n;
     while ((n = read(beam->clock_fd, &sample, sizeof(sample))) == sizeof(sample)) {
         beam->clock = sample.clock;
-        beam->ack_gen = sample.ack_gen;
         if (sample.clock.period_us) {
             uint32_t mhz = (uint32_t)(1000000000ull / sample.clock.period_us);
             __atomic_store_n(&ring->panel_hz_milli, mhz, __ATOMIC_RELAXED);
@@ -423,27 +428,46 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
     uint32_t reset = __atomic_load_n(&ring->reset, __ATOMIC_ACQUIRE);
     if (reset != beam->reset || (height && beam->height && height != beam->height)) {
         beam->reset = reset;
+        beam->syncing_since = now;
         v0_beam_release_front(beam);
         rk_beam_pacer_reset_signal(&beam->pacer);
         beam->height = height;
         beam->aborted_field = 0;
     }
+    /* A pipe write only queues a request. Require a successful child result,
+     * matching timing readback and stable sync before arming the front buffer. */
+    if (beam->pending_op) {
+        if (now - beam->last_cmd_us > 1500000u) {
+            v0_beam_stop(beam, ring);
+            beam->failed = 1;
+            return;
+        }
+        if (beam->cmd_gen != sample.ack_gen) return;
+        if (sample.ack_ok && !beam->clock.edge_us) return;
+        if (!sample.ack_ok || sample.cur_h != beam->set_h || sample.cur_v != beam->set_v) {
+            v0_beam_disarm(beam, ring, 1, 1);
+            return;
+        }
+        if (beam->pending_op == V0_BEAM_CMD_PHASE && beam->pacer.need_phase_sync)
+            rk_beam_pacer_mark_synced(&beam->pacer);
+        beam->pending_op = V0_BEAM_CMD_NONE;
+    }
     if (height != 240u && height != 288u) {
+        beam->syncing_since = 0;
         if (beam->front) v0_beam_release_front(beam);
         return;
     }
+    if (!beam->syncing_since || beam->height != height) beam->syncing_since = now;
     beam->height = height;
-
-    if (beam->pacer.fallback_whole)
+    /* Partial stripes cannot keep a stale front buffer alive indefinitely. */
+    if ((beam->front && now > (beam->completed_us ? beam->completed_us : beam->ready_after) + 200000u) ||
+        (!beam->front && now - beam->syncing_since > 3000000u)) {
+        v0_beam_stop(beam, ring);
+        beam->failed = 1;
         return;
-
-    /* Wait for an in-flight panel rate/phase command to settle in the clock child. */
-    if (beam->cmd_gen != beam->ack_gen) {
-        if (now - beam->last_cmd_us > 1500000u)
-            beam->ack_gen = beam->cmd_gen;
-        else
-            return;
     }
+
+    if (beam->pacer.fallback_whole) return;
 
     /* Switch panel from stock 100 Hz (or wrong standard) to matched 59.94 / 50.00 Hz rate! */
     if (!rk_beam_clock_matches(&beam->clock, height)) {
@@ -575,14 +599,12 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             continue;
         }
 
-        if (bottom > V0_BEAM_TOP) {
+        {
             v0_buf_t *b = beam->front;
-            v0_scale_nv12_rows(s->y, s->uv, height, row, end, V0_BEAM_TOP, b->y, b->uv, b->stride);
-            unsigned luma_start = rk_scale_row_start(row, height, V0_PANEL_H);
+            v0_vshift = s->vshift;
+            v0_scale_nv12_rows(s->y, s->uv, height, row, end, 0u, b->y, b->uv, b->stride);
             unsigned luma_end = rk_scale_row_start(end, height, V0_PANEL_H);
-            if (luma_start < V0_BEAM_TOP) luma_start = V0_BEAM_TOP;
-            if (uv_top < V0_BEAM_TOP) uv_top = V0_BEAM_TOP;
-            v0_beam_flush(b->y, b->stride, luma_start, luma_end);
+            v0_beam_flush(b->y, b->stride, top, luma_end);
             v0_beam_flush(b->uv, b->stride, uv_top / 2u, bottom / 2u);
             if (v0_now_us() + RK_BEAM_POST_FLUSH_LEAD_US >=
                 rk_beam_row_time(&beam->clock, beam->target, top)) {
@@ -606,6 +628,7 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         beam->last_progress = v0_now_us();
         if (end == height) {
             beam->target = 0;
+            beam->completed_us = beam->syncing_since = beam->last_progress;
             __atomic_add_fetch(&ring->shown, 1u, __ATOMIC_RELAXED);
             if (rk_beam_pacer_finish_field(&beam->pacer, beam->clock.period_us)) {
                 v0_beam_handle_window_decision(beam, ring, height);

@@ -77,7 +77,7 @@ python -m raven_analog.tryout scan --all       # also bands L and H
 - **TV standard:** `--std ntsc|pal|auto` on `start` or `channel` forces it. The default is `auto`.
 
 On the goggles themselves the RAVEN menu does the same: press the 5D button in the analog view
-for the quick menu (Channel, Band, Scan, Best signal, Top bar, Receiver, Goggles menu, Exit to
+for the quick menu (Channel, Band, Scan, Best signal, Top bar, Receiver, Exit to
 digital), or open the mod's entries in DJI's menu, which show the same RAVEN menu.
 
 ### Picture shape

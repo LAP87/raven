@@ -15,7 +15,7 @@
  * runs and compares it.
  *
  *   rk_cvbs_regress in=FILE [color=0|1] [std=auto|ntsc|pal] [blk=N] [ring=K] [split=SEED]
- *                   [gaps=OFF:LEN,...] [repeat=N] [async=0|1|2] [out=packed|nv12] [edges=FILE]
+ *                   [gaps=OFF:LEN,...] [repeat=N] [async=0|1|2] [workers=N] [out=packed|nv12] [edges=FILE]
  *                   [dump=FILE] [lead=N] [gapsfile=FILE]
  *
  * blk=N: samples per block (default 32736, one hook block); split=S: block sizes 1..blk drawn
@@ -48,6 +48,7 @@ static fm_cvbs_demod_t g_d;
 /* per-field FNV-1a 64 over (row index, row pixels) in decode order */
 static uint64_t g_hash = 1469598103934665603ull;
 static unsigned g_rows, g_fields, g_field_color, g_last_field = ~0u;
+static int g_field_vshift;
 
 static uint64_t fnv(uint64_t h, const void *p, size_t n)
 {
@@ -91,8 +92,10 @@ static uint64_t nv12_hash(void)
 static void emit_field(void)
 {
     if (!g_rows) return;
-    printf("field n=%u rows=%u color=%u hash=%016llx nv12=%016llx\n", g_fields++, g_rows, g_field_color,
-           (unsigned long long)(g_out_nv12 ? 0 : g_hash), (unsigned long long)nv12_hash());
+    printf("field n=%u rows=%u color=%u hash=%016llx nv12=%016llx pq_level=%d pq_snr_cdb=%d pq_clicks=%u vshift=%d\n",
+           g_fields++, g_rows, g_field_color,
+           (unsigned long long)(g_out_nv12 ? 0 : g_hash), (unsigned long long)nv12_hash(),
+           rk_cvbs_pq_level(), rk_cvbs_pq_snr_cdb(), rk_cvbs_pq_clicks(), g_field_vshift);
     g_hash = 1469598103934665603ull;
     g_rows = g_field_color = 0;
     memset(g_have, 0, sizeof g_have);
@@ -104,6 +107,18 @@ static void field_check(const struct rk_cvbs_line *l)
         emit_field();
         g_last_field = l->frames_completed;
     }
+    g_field_vshift = l->vshift;
+}
+
+/* fieldend=1 (with async=2): field ends come through rk_cvbs_set_field_end, on the decode
+ * workers, instead of the drain. Each must come after every line of its field and before any line
+ * of the next (else exit 3); the field is emitted there, so the output equals the drain's. */
+static unsigned g_fe_bad, g_fe_count;
+static void field_end_cb(const struct rk_cvbs_field_end *f)
+{
+    g_fe_count++;
+    if (g_last_field != ~0u && (int32_t)(g_last_field - f->frames_completed) >= 0) g_fe_bad++;
+    emit_field();
 }
 
 /* out=nv12: the decoder writes into this field's rows (runs before line_sink for the line) */
@@ -116,12 +131,45 @@ static int nv12_target(const struct rk_cvbs_line *l, uint8_t **y, uint8_t **uv)
     return 1;
 }
 
+static unsigned g_slow_us;   /* slow=US: the sink takes this long a line (an overloaded decoder) */
+/* rt=1: per decoded line the time from its samples' arrival to its sink, in us (lat_* in summary) */
+static int g_rt;
+static uint64_t g_rt_t0;
+static double g_hiccup_ms, g_hiccup_every_ms;
+#define MAX_LAT (1u << 18)
+static uint32_t g_lat[MAX_LAT];
+static unsigned g_nlat;
+static double arrival_ms(double at)
+{
+    if (g_hiccup_every_ms > 0.0) {
+        double m = at - g_hiccup_every_ms * (double)(uint64_t)(at / g_hiccup_every_ms);
+        if (m < g_hiccup_ms) at += g_hiccup_ms - m;
+    }
+    return at;
+}
+static int cmp_u32(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return x < y ? -1 : x > y;
+}
+static uint64_t now_ns(void);
+static uint64_t harness_now_us(void) { return now_ns() / 1000u; }
+
 static FILE *g_dump;   /* dump=FILE: every row as (field, row, CVBS_OUT_W packed YUV words) */
 static FILE *g_edges;  /* edges=FILE: "field row edge_valid edge_samp" per decoded line */
 static void line_sink(const struct rk_cvbs_line *l)
 {
     unsigned row = l->row;
     field_check(l);
+    if (g_slow_us) {
+        const uint64_t until = now_ns() + (uint64_t)g_slow_us * 1000u;
+        while (now_ns() < until) {}
+    }
+    if (g_rt && l->edge_valid && g_nlat < MAX_LAT) {
+        const double due = arrival_ms((double)(l->edge_samp + 976u) / 15.36e6 * 1000.0);
+        const double now = (double)(now_ns() - g_rt_t0) / 1e6;
+        g_lat[g_nlat++] = now > due ? (uint32_t)((now - due) * 1000.0) : 0u;
+    }
     if (g_edges)
         fprintf(g_edges, "%u %u %d %llu\n", l->frames_completed, row, l->edge_valid,
                 (unsigned long long)l->edge_samp);
@@ -146,7 +194,7 @@ static void line_sink(const struct rk_cvbs_line *l)
     g_field_color += l->color_locked != 0;
 }
 
-/* async=2: a real decode thread (Linux/Android only: pthread + futex) */
+/* async=2: real decode threads (workers=N of them; pthread + futex, elsewhere a short sleep) */
 #if defined(__linux__)
 #include <pthread.h>
 #include <linux/futex.h>
@@ -158,11 +206,23 @@ static void lq_wait(uint32_t *word, uint32_t seen)
     syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, seen, &to, 0, 0);
 }
 static void lq_wake(uint32_t *word) { syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0); }
-static volatile int g_worker_quit;
-static void *lq_worker(void *arg) { (void)arg; rk_cvbs_decode_worker(&g_worker_quit); return 0; }
+#define HAVE_DECODE_THREAD 1
+#elif defined(_WIN32)
+#include <pthread.h>
+#include <windows.h>
+static void lq_wait(uint32_t *word, uint32_t seen)
+{
+    if (__atomic_load_n(word, __ATOMIC_SEQ_CST) == seen) Sleep(0);
+}
+static void lq_wake(uint32_t *word) { (void)word; }
 #define HAVE_DECODE_THREAD 1
 #else
 #define HAVE_DECODE_THREAD 0
+#endif
+#if HAVE_DECODE_THREAD
+static volatile int g_worker_quit;
+static void *lq_worker(void *arg) { (void)arg; rk_cvbs_decode_worker(&g_worker_quit); return 0; }
+#define MAX_WORKERS 4
 #endif
 
 static uint64_t now_ns(void)
@@ -192,18 +252,31 @@ static void pct(const char *name, uint64_t *v, unsigned n)
 
 static uint64_t g_run_ns[MAX_JOBS];
 
+/* the q-th percentile of the line latencies (us), 0 without rt=1 */
+static unsigned lat(unsigned q)
+{
+    static int sorted;
+    if (!g_nlat) return 0;
+    if (!sorted) { qsort(g_lat, g_nlat, sizeof g_lat[0], cmp_u32); sorted = 1; }
+    unsigned i = (unsigned)((uint64_t)(g_nlat - 1u) * q / 100u);
+    return g_lat[i];
+}
+
 int main(int argc, char **argv)
 {
     const char *in = NULL, *std = "auto";
-    int color = 1, repeat = 1, async = 0;
+    int color = 1, repeat = 1, async = 0, workers = 1, fieldend = 0, rt = 0;
+    double hiccup_ms = 0.0, hiccup_every_ms = 0.0;
+    unsigned shed_us = 0, shed_lines = 0;
     uint32_t blk = 32736u, ring = 48u, split = 0;
 #if HAVE_DECODE_THREAD
-    pthread_t worker;
+    pthread_t worker[MAX_WORKERS];
     int worker_up = 0;
 #endif
     static uint64_t gap_off[MAX_GAPS], gap_len[MAX_GAPS];
     unsigned ngaps = 0;
     int acc = 1;
+    int pq = 0, pql = -1;   /* picture: 0 sharp (the goldens), 1 auto, 2 rescue; pql pins the level */
     uint32_t lead = 0;   /* a known gap of N samples after the first block: a long-running stream */
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
@@ -213,11 +286,24 @@ int main(int argc, char **argv)
         else if (!strncmp(a, "split=", 6)) split = (uint32_t)strtoul(a + 6, NULL, 10);
         else if (!strncmp(a, "repeat=", 7)) repeat = atoi(a + 7);
         else if (!strncmp(a, "async=", 6)) async = atoi(a + 6);  /* decode: 0 inline, 1 queued, 2 thread */
+        else if (!strncmp(a, "workers=", 8)) workers = atoi(a + 8);   /* async=2: decode threads */
+        else if (!strncmp(a, "fieldend=", 9)) fieldend = atoi(a + 9);  /* async=2: field-end records */
+        /* the daemon's timing: rt=1 feeds each block when its last sample has arrived at
+         * 15.36 MS/s; hiccup=MS:EVERY holds the samples of the first MS of every EVERY ms back
+         * until its end (a USB hiccup: they then arrive at once); shed_us=N / shed_lines=N shed
+         * the next field as the daemon does (rk_cvbs_set_load); slow=US: the sink's time a line */
+        else if (!strncmp(a, "rt=", 3)) rt = atoi(a + 3);
+        else if (!strncmp(a, "hiccup=", 7)) sscanf(a + 7, "%lf:%lf", &hiccup_ms, &hiccup_every_ms);
+        else if (!strncmp(a, "shed_us=", 8)) shed_us = (unsigned)atoi(a + 8);
+        else if (!strncmp(a, "shed_lines=", 11)) shed_lines = (unsigned)atoi(a + 11);
+        else if (!strncmp(a, "slow=", 5)) g_slow_us = (unsigned)atoi(a + 5);
         else if (!strncmp(a, "out=", 4)) g_out_nv12 = !strcmp(a + 4, "nv12");
         else if (!strncmp(a, "blk=", 4)) blk = (uint32_t)strtoul(a + 4, NULL, 10);
         else if (!strncmp(a, "ring=", 5)) ring = (uint32_t)strtoul(a + 5, NULL, 10);
         else if (!strncmp(a, "lead=", 5)) lead = (uint32_t)strtoul(a + 5, NULL, 10);
         else if (!strncmp(a, "acc=", 4)) acc = atoi(a + 4);   /* colour: 1 ACC + phase killer, 0 old */
+        else if (!strncmp(a, "pq=", 3)) pq = atoi(a + 3);
+        else if (!strncmp(a, "pql=", 4)) pql = atoi(a + 4);
         else if (!strncmp(a, "edges=", 6)) {
             g_edges = fopen(a + 6, "wb");  /* hash identical LF bytes on Windows and Linux */
             if (!g_edges) { perror(a + 6); return 1; }
@@ -273,20 +359,26 @@ int main(int argc, char **argv)
     for (int r = 0; r < repeat; r++) {
         fm_cvbs_init(&g_d, 15360000, color);
         rk_cvbs_set_acc(acc);
+        rk_cvbs_set_picture(pq);
+        rk_cvbs_force_level(pql);
         if (!strcmp(std, "pal")) g_d.force_std = g_d.detected_std = CVBS_STD_PAL;
         else if (!strcmp(std, "ntsc")) g_d.force_std = g_d.detected_std = CVBS_STD_NTSC;
         if (g_d.detected_std == CVBS_STD_PAL) g_d.nom_line_samples = 983.04f;
         rk_cvbs_set_line_sink(line_sink);
+        rk_cvbs_set_clock(harness_now_us);
         rk_cvbs_set_nv12_target(g_out_nv12 ? nv12_target : 0);
         if (async == 2) {
 #if HAVE_DECODE_THREAD
             if (!worker_up) {
+                if (workers < 1) workers = 1;
+                if (workers > MAX_WORKERS) workers = MAX_WORKERS;
                 rk_cvbs_decode_async(2, lq_wait, lq_wake);
-                pthread_create(&worker, 0, lq_worker, 0);
-                worker_up = 1;
+                if (fieldend) rk_cvbs_set_field_end(field_end_cb);
+                for (int k = 0; k < workers; k++) pthread_create(&worker[k], 0, lq_worker, 0);
+                worker_up = workers;
             }
 #else
-            fprintf(stderr, "async=2 needs Linux\n");
+            fprintf(stderr, "async=2 needs threads\n");
             return 2;
 #endif
         } else {
@@ -320,6 +412,18 @@ int main(int argc, char **argv)
                 else if (async == 2) { struct timespec t = { 0, 50000 }; nanosleep(&t, 0); }
                 else { fprintf(stderr, "ring too small for one line\n"); return 1; }
             }
+            if (rt) {
+                g_rt = 1;
+                g_rt_t0 = t_all;
+                g_hiccup_ms = hiccup_ms;
+                g_hiccup_every_ms = hiccup_every_ms;
+                const double at = arrival_ms((double)(pos + n) / 15.36e6 * 1000.0);   /* ms */
+                const uint64_t due = t_all + (uint64_t)(at * 1e6);
+                while (now_ns() < due) {}
+            }
+            if (shed_us || shed_lines)
+                rk_cvbs_set_load(shed_lines ? rk_cvbs_decode_pending() > shed_lines
+                                            : rk_cvbs_decode_backlog_us() > shed_us);
             uint32_t k = (fed - fed0) % ring;
             memcpy(slots[k], buf + pos, n);
             slot_n[k] = (uint32_t)n;
@@ -347,7 +451,7 @@ int main(int argc, char **argv)
            (unsigned long long)prof[RK_CVBS_PROF_SYNC], (unsigned long long)prof[RK_CVBS_PROF_DECODE],
            (unsigned long long)prof[RK_CVBS_PROF_SCALE], (unsigned long long)prof[RK_CVBS_PROF_WAIT]);
     printf("summary neon=%d fields=%u jobs=%u samples=%llu hsync=%u vsync=%u frames=%u synced=%d "
-           "std=%s burst_amp2=%.4f wall_ns=%llu msps=%.2f\n",
+           "std=%s burst_amp2=%.4f wall_ns=%llu msps=%.2f shed=%u line_ns=%u lat_p50=%u lat_p95=%u lat_p99=%u lat_max=%u\n",
 #if defined(__aarch64__) && !defined(RK_NO_NEON)
            1,
 #else
@@ -356,17 +460,22 @@ int main(int argc, char **argv)
            g_fields, jobs, (unsigned long long)samples, g_d.hsync_count, g_d.vsync_count,
            g_d.frames_completed, rk_cvbs_stream_synced(), g_d.detected_std == CVBS_STD_PAL ? "pal" : "ntsc",
            (double)g_d.last_burst_amp, (unsigned long long)wall,
-           wall ? (double)samples * 1000.0 / (double)wall : 0.0);
+           wall ? (double)samples * 1000.0 / (double)wall : 0.0, rk_cvbs_fields_skipped(),
+           rk_cvbs_decode_line_ns(), lat(50), lat(95), lat(99), lat(100));
 #if HAVE_DECODE_THREAD
     if (worker_up) {
         g_worker_quit = 1;
-        lq_wake((uint32_t *)&g_worker_quit);   /* not the word it sleeps on: it times out */
-        pthread_join(worker, 0);
+        lq_wake((uint32_t *)&g_worker_quit);   /* not the word they sleep on: they time out */
+        for (int k = 0; k < worker_up; k++) pthread_join(worker[k], 0);
     }
 #endif
     for (uint32_t i = 0; i < ring; i++) free(slots[i]);
     free(buf);
     if (g_dump) fclose(g_dump);
     if (g_edges) fclose(g_edges);
+    if (fieldend && async == 2 && (g_fe_bad || !g_fe_count)) {
+        fprintf(stderr, "field ends: %u, out of order: %u\n", g_fe_count, g_fe_bad);
+        return 3;
+    }
     return 0;
 }

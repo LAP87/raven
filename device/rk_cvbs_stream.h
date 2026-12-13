@@ -34,6 +34,19 @@ void rk_cvbs_set_load(int behind);
 /* Colour: ACC, phase colour killer, NTSC setup (1, default) or the old colour path (0). */
 void rk_cvbs_set_acc(int on);
 int rk_cvbs_acc(void);
+void rk_cvbs_set_chroma_pct(unsigned pct);
+unsigned rk_cvbs_chroma_pct(void);
+/* Picture: noise-adaptive filtering (docs/PICTURE-PLAN.md). Mode 0 sharp (the old pixels, bit for
+ * bit), 1 auto (the level follows the measured noise), 2 rescue (the strongest level, no colour).
+ * The level runs 0 (clean: nothing extra is computed) to RK_PQ_ONE (rescue). force >= 0 pins the
+ * level in auto (tests and calibration); -1 lets the meter drive it. */
+#define RK_PQ_ONE 256
+void rk_cvbs_set_picture(int mode);
+int rk_cvbs_picture(void);
+void rk_cvbs_force_level(int level);
+int rk_cvbs_pq_level(void);          /* the level the current field is decoded with */
+int rk_cvbs_pq_snr_cdb(void);        /* the last field's measured picture SNR, centi-dB */
+unsigned rk_cvbs_pq_clicks(void);    /* FM clicks repaired in the last field */
 /* 1 if the field that just completed was decoded (the caller should commit it to the display). */
 int rk_cvbs_last_rendered(void);
 /* Total fields skipped by the load shed. */
@@ -51,6 +64,8 @@ struct rk_cvbs_line {
     int edge_valid;                 /* edge_samp: H-sync edge that ended the line (else flywheel) */
     uint64_t edge_samp;
     int color_locked;               /* after this line's burst */
+    int vshift;                     /* field parity: this field's vertical offset in quarter
+                                     * field lines, +1 lower / -1 higher, 0 progressive or unsure */
 };
 void rk_cvbs_set_line_sink(void (*sink)(const struct rk_cvbs_line *l));
 /* Phase B: native NV12 output. With a target set, the decoder asks target(l, &y, &uv) for each
@@ -69,8 +84,30 @@ void rk_cvbs_set_nv12_target(int (*target)(const struct rk_cvbs_line *l, uint8_t
  * a field (rk_cvbs_feed returns > 0) drains first, so fb and the sink are complete for it;
  * otherwise call rk_cvbs_decode_drain before touching what the sink writes. */
 int rk_cvbs_decode_async(int mode, void (*wait)(uint32_t *word, uint32_t seen), void (*wake)(uint32_t *word));
+/* Latency (2026-12-13): with mode 2 and a field-end callback set, a completed field no longer
+ * drains the decode thread (the sync thread stalled up to a field there, and the blocks it did
+ * not take meanwhile were skipped). The sync stage queues a field-end record right where the
+ * field ends instead; the decode thread calls field_end(f) when it gets there, after the field's
+ * last line, on its own thread. tag is the value rk_cvbs_set_field_tag gave before the feed
+ * that ended the field. rendered = 0: the field was shed. Other modes: the drain, as before. */
+struct rk_cvbs_field_end {
+    uint32_t frames_completed;
+    unsigned out_h;
+    int rendered;
+    uint64_t tag;
+};
+void rk_cvbs_set_field_end(void (*field_end)(const struct rk_cvbs_field_end *f));
+void rk_cvbs_set_field_tag(uint64_t tag);
+int rk_cvbs_field_async(void);   /* 1 when field ends go to the callback (no drain) */
 void rk_cvbs_decode_drain(void);
 unsigned rk_cvbs_decode_pending(void);
+/* The queued lines as time on the screen: pending lines x the workers' measured time per line
+ * (rk_cvbs_set_clock gives the clock; without one, or before a measurement, a line period).
+ * A burst of blocks after a USB hiccup queues many lines that the workers clear in a few ms;
+ * shedding on this instead of the line count drops a field only when the backlog is real. */
+void rk_cvbs_set_clock(uint64_t (*now_us)(void));
+unsigned rk_cvbs_decode_backlog_us(void);
+unsigned rk_cvbs_decode_line_ns(void);   /* the measured time per line (0: not yet) */
 void rk_cvbs_decode_worker(volatile int *quit);
 /* Monotonic stream sample index of the H-sync falling edge that terminated the most recently
  * decoded scanline (returns 1 when driven by a real H-sync pulse, 0 on flywheel free-run). */
@@ -103,6 +140,12 @@ enum rk_cvbs_prof_stage {
 
 /* One status reader samples work completed since its last call. Tick rate is 0 when unknown. */
 void rk_cvbs_prof_take(uint64_t out[RK_CVBS_PROF_COUNT], uint64_t *hz);
+
+/* Work per decode worker since the last call (fronts, backs, sink, field ends; not the waits for
+ * a turn or for lines), in the same ticks. Returns the number of workers (0: the lines are decoded on
+ * the sync thread). One status reader. */
+#define RK_CVBS_WORKERS_MAX 4
+int rk_cvbs_worker_take(uint64_t out[RK_CVBS_WORKERS_MAX]);
 
 #ifdef __cplusplus
 }

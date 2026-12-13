@@ -233,7 +233,7 @@ void raven_draw_menu(tg_ui *ui, const raven_model *m, int sel)
     tg_ui_rect(ui, MENU_X + 32, y - 2, MENU_W - 64, 2, 0, RV_LINE);
     char v[48], name[4];
     static const char *const names[RAVEN_ROW_COUNT] = {
-        "Channel", "Band", "Scan", "Best signal", "Top bar", "Receiver", "Goggles menu", "Exit to digital",
+        "Channel", "Band", "Scan", "Best signal", "Top bar", "Receiver", "Exit to digital",
     };
     for (int r = 0; r < RAVEN_ROW_COUNT; r++, y += ROW_H) {
         int s = r == sel;
@@ -276,9 +276,6 @@ void raven_draw_menu(tg_ui *ui, const raven_model *m, int sel)
         case RAVEN_ROW_RECEIVER:
             row(ui, MENU_X, y, MENU_W, ROW_H, "Receiver", NULL, ROW_LINK, s, RV_MUTED);
             break;
-        case RAVEN_ROW_GOGGLES:
-            row(ui, MENU_X, y, MENU_W, ROW_H, "Goggles menu", NULL, ROW_LINK, s, RV_MUTED);
-            break;
         case RAVEN_ROW_EXIT:
             row(ui, MENU_X, y, MENU_W, ROW_H, "Exit to digital", NULL, ROW_LINK, s, RV_MUTED);
             break;
@@ -306,9 +303,14 @@ void raven_draw_receiver(tg_ui *ui, const raven_model *m, int sel)
     int y = MENU_Y + 132;
     tg_ui_rect(ui, MENU_X + 32, y - 2, MENU_W - 64, 2, 0, RV_LINE);
     const char *std = m->std_setting == 1 ? "NTSC" : m->std_setting == 2 ? "PAL" : "Auto";
-    row(ui, MENU_X, y, MENU_W, ROW_H, "RF mode", m->rf_race ? "Race" : "Stock", ROW_CHOICE,
-        sel == RAVEN_RX_RF, RV_TEXT); y += ROW_H;
     row(ui, MENU_X, y, MENU_W, ROW_H, "Video standard", std, ROW_CHOICE, sel == RAVEN_RX_STD, RV_TEXT); y += ROW_H;
+    row(ui, MENU_X, y, MENU_W, ROW_H, "Picture",
+        m->picture == 1 ? "Sharp" : m->picture == 2 ? "Rescue" : "Auto",
+        ROW_CHOICE, sel == RAVEN_RX_PICTURE, RV_TEXT); y += ROW_H;
+    row(ui, MENU_X, y, MENU_W, ROW_H, "Low latency (beta)",
+        !m->beam ? "Off" : m->beam_state == RAVEN_ACTIVE ? "Active" :
+        m->beam_state == RAVEN_FALLBACK ? "Fallback" : m->beam_state == RAVEN_CROPPED ? "Cropped" : "Syncing",
+        ROW_CHOICE, sel == RAVEN_RX_LATENCY, RV_TEXT); y += ROW_H;
     row(ui, MENU_X, y, MENU_W, ROW_H, "Aspect ratio",
         m->aspect == 1 ? "4:3" : m->aspect == 2 ? "16:9" : "Auto",
         ROW_CHOICE, sel == RAVEN_RX_ASPECT, RV_TEXT); y += ROW_H;
@@ -331,7 +333,7 @@ void raven_draw_diag(tg_ui *ui, const raven_model *m, const raven_diag *d)
     text_r(ui, TG_FONT_STRONG, MENU_X + MENU_W - 44, MENU_Y + 66, "Diagnostics", RV_MUTED);
     int y = MENU_Y + 132;
     tg_ui_rect(ui, MENU_X + 32, y - 2, MENU_W - 64, 2, 0, RV_LINE);
-    char v[48], name[4];
+    char v[64], name[4];
     if (!d->valid) {
         diag_row(ui, y, "Receiver", "no status", RV_WARN);
     } else {
@@ -351,8 +353,20 @@ void raven_draw_diag(tg_ui *ui, const raven_model *m, const raven_diag *d)
         diag_row(ui, y, "Gain", v, RV_TEXT); y += 64;
         snprintf(v, sizeof v, "%s", d->demod);
         diag_row(ui, y, "Decoder", v, RV_TEXT); y += 64;
-        snprintf(v, sizeof v, "sync %d %% · picture %d %%", d->demod_pct, d->decode_pct);
-        diag_row(ui, y, "CPU", v, RV_TEXT); y += 64;
+        /* the picture per worker: st_dec_pct adds them up, so 2 workers read up to 200 % */
+        if (d->workers > 0) {
+            int n = snprintf(v, sizeof v, "sync %d · picture ", d->demod_pct), full = d->demod_pct >= 95;
+            for (int i = 0; i < d->workers && n < (int)sizeof v; i++) {
+                n += snprintf(v + n, sizeof v - (size_t)n, "%s%d", i ? "/" : "", d->worker_pct[i]);
+                if (d->worker_pct[i] >= 95) full = 1;
+            }
+            if (n < (int)sizeof v) snprintf(v + n, sizeof v - (size_t)n, " %%");
+            diag_row(ui, y, "CPU", v, full ? RV_WARN : RV_TEXT);
+        } else {
+            snprintf(v, sizeof v, "sync %d %% · picture %d %%", d->demod_pct, d->decode_pct);
+            diag_row(ui, y, "CPU", v, RV_TEXT);
+        }
+        y += 64;
         snprintf(v, sizeof v, "%d errors · %d dropped", d->req_err, d->drops + d->shed);
         diag_row(ui, y, "Stream", v, d->req_err || d->drops ? RV_WARN : RV_TEXT); y += 64;
         snprintf(v, sizeof v, "%d:%02d", d->uptime_s / 60, d->uptime_s % 60);
@@ -376,7 +390,7 @@ void raven_draw_about(tg_ui *ui, const char *version)
     int x = (TG_UI_W - ABOUT_W) / 2, y = (TG_UI_H - ABOUT_H) / 2;
     card(ui, x, y, ABOUT_W, ABOUT_H);
     draw_logo(ui, x + 40, y + 34, 64);
-    char v[48];
+    char v[64];
     if (version && *version) snprintf(v, sizeof v, "Analog G3 · %s", version);
     else snprintf(v, sizeof v, "Analog G3");
     text_r(ui, TG_FONT_STRONG, x + ABOUT_W - 44, y + 66, v, RV_MUTED);

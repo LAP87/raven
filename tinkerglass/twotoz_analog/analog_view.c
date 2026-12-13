@@ -528,11 +528,12 @@ static const char *waiting_message(int canvas, struct menu_start *start, time_t 
                             cfg.channel = channel;
                         }
             }
-            char tune_cmd[160];
+            char tune_cmd[192];
             snprintf(tune_cmd, sizeof tune_cmd,
-                     "set-search-hold %d\nset-dc-cal %d\nset-std %s\nset-mode analog band %c ch %d freq %d\n",
+                     "set-search-hold %d\nset-dc-cal %d\nset-std %s\nset-picture %s\n"
+                     "set-mode analog band %c ch %d freq %d\n",
                      cfg.rf_assist ? 1 : 0, cfg.rf_assist ? 1 : 0,
-                     cfg.std == 2 ? "pal" : (cfg.std == 1 ? "ntsc" : "auto"),
+                     cfg.std == 2 ? "pal" : (cfg.std == 1 ? "ntsc" : "auto"), rk_picture_name(cfg.picture),
                      RK_BAND_LETTERS[cfg.band], cfg.channel + 1, freq);
             int queued = request_receiver(tune_cmd);
             if (queued < 0)
@@ -821,7 +822,7 @@ static int stop_requested(void)
 /* Per-second viewer counters in <run>/view.stats: where VIDEO0 frames go (diagnostics). */
 struct view_stats {
     uint64_t since_us;
-    unsigned feed, presented, busy, ret_waits, loops;
+    unsigned feed, presented, busy, ret_waits, loops, busy_skipped;
     uint64_t present_us, present_max_us, ret_wait_us;
     struct rk_video0_timing last[RK_VIDEO0_BENCH_STAGES];
 };
@@ -842,6 +843,7 @@ static void view_stats_tick(struct view_stats *vs)
                 (unsigned long long)(el / 1000u), vs->feed, vs->presented, vs->busy, vs->loops,
                 (unsigned long long)(vs->presented ? vs->present_us / vs->presented : 0u),
                 (unsigned long long)vs->present_max_us, vs->ret_waits, (unsigned long long)vs->ret_wait_us);
+        dprintf(fd, "busy_skipped=%u\n", vs->busy_skipped);
         unsigned n = vs->presented ? vs->presented : 1u;
         dprintf(fd, "scale_avg_us=%llu\noverlay_avg_us=%llu\nsync_avg_us=%llu\nsubmit_avg_us=%llu\n",
                 (unsigned long long)(v0_t_scale / n), (unsigned long long)(v0_t_overlay / n),
@@ -877,6 +879,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     time_t last_check = 0;
     time_t last_push = 0;
     uint32_t last_field = 0;
+    uint32_t retried_seq = 0;
 
     struct v0_beam_state beam = {.clock_fd = -1, .cmd_fd = -1};
     unsigned beam_height = 0u;
@@ -884,11 +887,25 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     int beam_fd = open(RK_ANALOG_IPC "/beam_racing", O_RDONLY | O_CLOEXEC);
     char beam_setting = '0';
     struct v0_aspect aspect = {0};
-    int use_beam = beam_fd >= 0 && read(beam_fd, &beam_setting, 1) == 1 && beam_setting == '1';
+    /* <ipc>/beam_racing (a test override, 0 or 1) wins over the saved menu setting */
+    int use_beam;
+    if (beam_fd >= 0 && read(beam_fd, &beam_setting, 1) == 1 && (beam_setting == '0' || beam_setting == '1')) {
+        use_beam = beam_setting == '1';
+    } else {
+        rk_conf_t saved;
+        (void)rk_conf_load(&saved);
+        use_beam = saved.low_latency;
+    }
     if (beam_fd >= 0) close(beam_fd);
+    int threads_fd = open(RK_ANALOG_IPC "/scale_threads", O_RDONLY | O_CLOEXEC);
+    char threads_setting = '2';
+    if (threads_fd >= 0) {
+        v0_scale_one_thread = read(threads_fd, &threads_setting, 1) == 1 && threads_setting == '1';
+        close(threads_fd);
+    }
     int psync_fd = open(RK_ANALOG_IPC "/panel_sync", O_RDONLY | O_CLOEXEC);
     char psync_setting = '1';
-    int allow_panel_sync = use_beam &&
+    int allow_panel_sync =
         !(psync_fd >= 0 && read(psync_fd, &psync_setting, 1) == 1 && psync_setting == '0');
     if (psync_fd >= 0) close(psync_fd);
 
@@ -912,13 +929,12 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             logo[0] = 0;
         }
         vm_init(&vm, logo);
+        vm.m.beam = use_beam;
         vm_lease_ready(&vm);   /* the lease, once taken, claims the 5D press */
     }
 #endif
 
-    int return_fd = -1;
-    if (access(RK_ANALOG_IPC "/video0_wake", F_OK) == 0)
-        return_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    int return_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     v0_observe_returns(return_fd, NULL);
     while (!stop_requested()) {
         receiver_running(start);
@@ -930,6 +946,16 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             fprintf(stderr, "menu: exit to digital\n");
             break;
         }
+        if (use_beam != vm.m.beam) {
+            use_beam = vm.m.beam;
+            if (!use_beam) v0_beam_stop(&beam, shared_canvas ? &shared_canvas->beam : NULL);
+            else if (V0.active && shared_canvas && !aspect.crop) v0_beam_start(&beam, allow_panel_sync);
+        }
+        int state = aspect.crop ? RAVEN_CROPPED :
+            (!shared_canvas || beam.failed || beam.pacer.fallback_whole || (V0.active && beam.clock_fd < 0))
+                ? RAVEN_FALLBACK : beam.front && beam.completed_us &&
+                  v0_now_us() - beam.completed_us < 100000u ? RAVEN_ACTIVE : RAVEN_SYNCING;
+        if (vm.m.beam_state != state) { vm.m.beam_state = state; vm.dirty = 1; }
         vm_render(&vm);
 #endif
         if (start->demod_ready && list_paused()) {
@@ -965,11 +991,16 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
 #endif
             unsigned h = native_frame->hdr.mode == MODE_ANALOG && canvas_sequence()
                 ? native_frame->hdr.h : 0;
+            unsigned was_cropped = aspect.crop;
             v0_aspect_update(&aspect, mode, native_frame->hdr.freq_mhz, h, native_frame->pixels.y);
             v0_width = aspect.width;
+            v0_pq_level = rk_canvas_pq_level(native_frame->hdr.reserved[RK_CANVAS_PQ]);
+            v0_vshift = rk_canvas_pq_vshift(native_frame->hdr.reserved[RK_CANVAS_PQ]);
             /* Beam deadlines refer to uncropped panel rows. Zoom needs full fields. */
-            if (aspect.crop && (beam.front || beam.tracing || beam.seed))
-                v0_beam_disarm(&beam, &shared_canvas->beam, 0, 0);
+            if (use_beam && shared_canvas && V0.active && !!was_cropped != !!aspect.crop) {
+                if (aspect.crop) v0_beam_stop(&beam, &shared_canvas->beam);
+                else v0_beam_start(&beam, allow_panel_sync);
+            }
         }
         if (use_beam && !aspect.crop && V0.active && shared_canvas && start->demod_ready) {
             /* read_canvas drains the eventfd. Consume stripes afterwards so
@@ -989,7 +1020,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     if (!stop_peek()) snprintf(failure, sizeof failure, "%s", v0_error);
                     break;
                 }
-                if (use_beam && shared_canvas) v0_beam_start(&beam, allow_panel_sync);
+                if (use_beam && shared_canvas && !aspect.crop) v0_beam_start(&beam, allow_panel_sync);
             }
             struct timespec now = {0};
             clock_gettime(CLOCK_MONOTONIC, &now);
@@ -1036,22 +1067,31 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     snprintf(failure, sizeof failure, "VIDEO0 buffers did not return (%d).", ETIMEDOUT);
                     break;
                 }
-                if (return_fd >= 0 && native_frame) {
-                    shared_sequence = previous_sequence;
+                /* Retry a shared field at most once, only on a prompt return.
+                 * Otherwise leave it consumed and pick up the next publication. */
+                int retry = native_frame && shared_sequence != retried_seq && return_fd >= 0;
+                if (native_frame) {
                     native_frame = NULL;
                     rk_canvas_unpin(shared_canvas);
+                }
+                if (retry) {
                     struct pollfd wake = { .fd = return_fd, .events = POLLIN };
                     uint64_t wait_t0 = v0_now_us();
                     vstats.ret_waits++;
-                    int woke = poll(&wake, 1, 50);
-                    vstats.ret_wait_us += v0_now_us() - wait_t0;
-                    if (woke > 0) {
+                    int woke = poll(&wake, 1, 2);
+                    uint64_t waited = v0_now_us() - wait_t0;
+                    vstats.ret_wait_us += waited;
+                    if (woke > 0 && (wake.revents & POLLIN)) {
                         uint64_t returned;
                         (void)read(return_fd, &returned, sizeof(returned));
+                        if (waited <= 2000u) {
+                            retried_seq = shared_sequence;
+                            shared_sequence = previous_sequence;
+                            continue;
+                        }
                     }
-                } else {
-                    usleep(8000);
                 }
+                vstats.busy_skipped++;
                 continue;
             }
             if (beam.front) {
@@ -1116,6 +1156,9 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                                   {.fd = VM_KEY_FD(0), .events = POLLIN},
                                   {.fd = VM_KEY_FD(1), .events = POLLIN}};
             poll(pfd, 4, 50);
+            /* Service a stripe before menu, process and file checks. */
+            if (beam.front && (pfd[0].revents & POLLIN) && rk_beam_peek(&shared_canvas->beam))
+                v0_beam_update(&beam, &shared_canvas->beam, beam_height);
         } else {
             struct pollfd pfd[] = {{.fd = VM_KEY_FD(0), .events = POLLIN}, {.fd = VM_KEY_FD(1), .events = POLLIN}};
             poll(pfd, 2, *message ? 100 : 8);

@@ -16,6 +16,19 @@
  * rk_fast_gain.h). Each block header then reports the gain in cvr bits 24-31 (bit 31 on,
  * bits 24-30 gain dB + 64); 0 there means the hook left the gain alone. */
 #define RK_FM_FAST_GAIN_FLAG (1u << 21)
+/* Old readers always request the original 32 KiB framing. New readers may
+ * request 16 KiB only after CMD_INFO advertises RK_FM_CAP_SHORT_BLOCK. */
+#define RK_FM_SHORT_BLOCK_FLAG (1u << 22)
+#define RK_FM_CAP_SHORT_BLOCK 32768u
+#define RK_FM_BLOCK_MAX 32768u
+static inline uint32_t rk_fm_block_mode(uint32_t caps, int short_blocks)
+{
+    return short_blocks && (caps & RK_FM_CAP_SHORT_BLOCK) ? RK_FM_SHORT_BLOCK_FLAG : 0u;
+}
+static inline uint32_t rk_fm_block_bytes(uint32_t modes)
+{
+    return (modes & RK_FM_SHORT_BLOCK_FLAG) ? 16384u : RK_FM_BLOCK_MAX;
+}
 #define RK_FM_CMD_PARK_STREAM 25u
 /* 27 was RK_FM_CMD_IQ8X4_CFG (a dump format word for IQ8X4). Retired: IQ8X4 uses the stock
  * word 0x00103100 with mask 0x0f plus path-mode alignment (rk_s2_hook.c rk_cal_align). A hook
@@ -27,7 +40,7 @@
 #define RK_FM_CAP_QUAD 2u
 #define RK_FM_CAP_CACHE 128u
 #define RK_FM_CAP_FAST_GAIN 1024u  /* RK_FM_FAST_GAIN_FLAG is honoured (G3 layout) */
-#define RK_FM_CAP_BW20 2048u       /* bw 5 (20 MHz): the hook averages each pair of IQ8X4 records */
+/* Capability bit 2048 is reserved for older hooks with experimental 20 MHz support. */
 #define RK_FM_CAP_SEARCH_HOLD (1u << 18) /* CMD_SEARCH_HOLD is honoured (profile has a site) */
 #define RK_FM_CAP_CP_FUSION 16384u /* QuadFusion: the combine runs on the Sparrow2 CP */
 #define RK_FM_STATUS_LAYOUT 0xe0000012u

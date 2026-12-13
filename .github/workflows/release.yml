@@ -5,6 +5,8 @@
 # standalone {size, sha256}) and raven-<version>-<git>-standalone.zip. A pre-release shows on the
 # flasher's test channel, a v* tag on stable.
 #
+# Then announces the release in Discord (DISCORD_WEBHOOK secret, .github/scripts/discord_release.py).
+#
 # Runs when a release is published, or by hand for an existing tag (Actions > release > Run). A tag
 # made before the standalone runtime existed (v0.1.00) cannot build it: give `ref` (e.g. main).
 name: release
@@ -39,7 +41,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld llvm qemu-user
-          python -m pip install -q numpy pytest ziglang
+          python -m pip install -q numpy pytest ziglang pillow
           echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
       - name: Host tests
         run: python -m pytest -q host/tests
@@ -52,3 +54,10 @@ jobs:
         run: |
           ls -l build/raven-*
           gh release upload "$TAG" build/raven-*-standalone.zip build/raven-*.json --clobber -R "$GITHUB_REPOSITORY"
+      - name: Announce in Discord
+        # after the files are attached, so the flasher already lists the build; does nothing
+        # without the DISCORD_WEBHOOK secret
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+        run: python .github/scripts/discord_release.py "$TAG"

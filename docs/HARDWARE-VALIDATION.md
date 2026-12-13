@@ -95,9 +95,15 @@ The collector reports intermediate full-field copy traffic, USB payload copy tra
 
 ### E3T worker wakeup and overload
 
-For a separate A/B run, set `/dev/raven-analog/low_latency_jobs` to `1`
-before starting the daemon. The reader then wakes the demod thread with a futex
-when it publishes a block, instead of the demod thread polling every 250 us.
+In v0.1.05 the reader wakes the demod thread with a futex on publication.
+Set `/dev/raven-analog/low_latency_jobs` to `0` before starting the daemon
+to compare with the 250 us polling loop. Independently, set
+`/dev/raven-analog/short_blocks` to `0` to compare with legacy 32 KiB transfers.
+Verify `usb_block_bytes` is 16384 with a matching hook and 32768 on legacy.
+At 15.36 MS/s the payload takes 1.065 ms vs 2.131 ms to collect. Measure CPU,
+gaps and CP overruns because the shorter transfers double the block rate.
+Check `busy_skipped` in view.stats while testing VIDEO0 contention. A busy
+field gets one retry only if a buffer returns within 2 ms.
 (Since C4 there is no job queue: the name is kept, and `jobs_evicted` and
 `gap_jobs` are gone. Under load the demod thread skips to the newest blocks as a
 known gap, counted in `st_skipped`, and sheds whole fields, counted in `st_shed`.)
@@ -107,15 +113,86 @@ option off. Test startup, idle, retune, stop and stock recovery as separate runs
 
 ### Select Aircraft order
 
-On Goggles 3 build 38460, set `aircraft_priority` to `1` in the
-`twotoz_analog` Mod Loader run directory before starting the DJI UI. With
-recognizable O4 and O4 Pro stock labels present, the expected top rows are
-ANALOG, O4 and O4 Pro. The rest retain their stock relative order. Without a
-unique match for both devices, the UI keeps its stock order and appends ANALOG.
+On Goggles 3 build 38460 the order is on by default. With recognizable O4
+and O4 Pro stock labels present, the expected top rows are O4 Pro, O4 and
+ANALOG. The rest retain their stock relative order. Without a unique match
+for both devices, the UI keeps its stock order and appends ANALOG. Writing
+`0` to `aircraft_priority` in the `twotoz_analog` run directory before the
+DJI UI starts turns it off.
 
 On the disarmed bench, confirm the highlighted row, actual device type, pairing
 and analog-to-digital recovery for O4 and O4 Pro. Repeat from digital mode and
 exercise a lower stock row. Toggle the option off for the baseline.
+
+### Goggles block queue (latency)
+
+Every 16 KiB block waiting in the daemon's ring before the sync stage takes it is
+about 1.07 ms of delay on the screen. `analog.status` reports, per second,
+`st_queue_age_avg_us` / `st_queue_age_max_us` (USB arrival to the sync stage)
+and `st_queue_blocks_max`; `bench.status` has the totals since start
+(`queue_age_*`, shown by `bench.py` under `pipeline_timings.queue_age`). When
+the decoder falls more than `backlog_skip` blocks behind (default 24, about
+26 ms) it jumps to the newest third of that as a known gap, counted in
+`st_skipped`. A skip throws samples away, so v0.1.06 keeps 24 as the last
+resort and makes the decoder keep up instead (two decode workers, no
+field-end drain). Set `/dev/raven-analog/backlog_skip` (2..40) before the
+analog start to compare 6 with 24: watch the queue age, `st_skipped` and
+whether lock or picture suffer.
+
+### Field end without the drain (latency)
+
+Measured 2026-12-13 (quad on R1): the decoder's skips were not USB bursts (`st_skip_burst`
+~0, skipped runs had arrived over 12-35 ms) but the sync thread stalling at each field end in
+`rk_cvbs_decode_drain`, waiting for the decode thread (73-92 % busy) to finish the field: 35-86
+steps a second over 2 ms, up to 15-40 ms. Now the sync stage queues a field-end record behind
+the field's last line and the decode thread publishes the field when it gets there
+(`rk_cvbs_set_field_end`, `field_done` in `rk_analogd.c`). The next field is shed when more
+than `shed_lines` (default 160, ~10 ms) lines wait for the decode thread, which bounds the
+delay that queue can add.
+
+`analog.status` per second: `st_skip_events`, `st_skip_burst` (skips after a burst of
+arrivals), `st_skip_span_max_us`, `st_iter_slow` (sync steps over 2 ms), `st_iter_max_us`,
+`st_rx_gap3` (USB arrival gaps over 3 ms), `st_rx_gap_max_us`. A/B: `<ipc>/sync_field_end`
+= 1 restores the drain, `<ipc>/shed_lines` = 0 turns the line-based shedding off.
+
+| 60 s bench, quad on R1 | USB -> VIDEO0 p50/p95/p99 | fields/s | skipped blocks/min |
+|---|---|---|---|
+| v0.1.05 | 9 / 19 / 25 ms | 59.7 | 3128 |
+| + scaler threads | 8 / 17 / 22 ms | 59.5 | 5093 |
+| + async field end, no line shedding | 6 / 18 / 36 ms | 59.0 | 822 |
+| + shed_lines 120 | 6 / 14 / 21 ms | 57.7 | 297 |
+| + shed_lines 160 (default) | 6 / 14 / 24 ms | 58.7 | 446 |
+| + shed_lines 200 | 6 / 16 / 26 ms | 59.1 | 436 |
+
+### Decode workers in batches (latency)
+
+Measured 2026-12-13 on the goggles (quad on R1): with one line per hand-off, two decode workers
+showed fewer fields than one (live 54.3 vs 59.2 fields/s, shed rules off, back to back). Each
+worker switched ~7,500 times a second with 11-13 % kernel time: every line waited for its turn
+and every finished line woke all sleepers. Now a worker takes up to `RK_DECODE_BATCH` (8) queued
+lines, runs their fronts, waits for its turn once, runs their backs and wakes once. Auto's level
+is taken at the same point as before (a field's first line flushes the backs before it). The
+front's scratch is per worker, its output per line of the batch (~10 KB).
+
+- Rows: identical to v0.1.06 with one worker in all 36 on-goggle cases (the `autogain1` quad
+  recording at every picture level, synthetic NTSC/PAL/noise), with 1, 2 and 3 workers.
+- Harness, `autogain1`, picture Auto, goggles idle: v0.1.06 1/2/3 workers 3.53/3.21/3.39 s,
+  batched 3.36/2.28/2.51 s.
+- Live, two workers: ~2,650 switches/s and 3-4 % kernel time a worker (user ~50 % each); 60 s
+  bench USB -> VIDEO0 p50/p95/p99 5 / 15 / 22 ms. ~3 fields/s are still shed, as with one
+  worker: that floor comes from uneven block arrival, not the decoder. (Runs with signal
+  dropouts, -67 dBm average or no carrier, are left out.)
+
+### Scaler threads (latency)
+
+The cubic scaler takes ~5 ms of A53 time per whole field (1620 output rows of 1920 bytes;
+measured 2026-12-13 into cached memory, ~7 ms live into VIDEO0). It is pure delay before
+the field reaches the screen, so whole fields are split by output row over the viewer and
+one helper thread (`video0_plane.h`, `v0_scale_nv12_rows`); beam stripes stay on one
+thread. The output is bit-identical to one thread (36 width, height, field-shift and
+sharpening combinations compared on the goggles). Measured: ~5.3 -> ~3.0 ms in the
+benchmark, ~7.0 -> ~4.5 ms live (`scale_avg_us` in `view.stats`). Write `1` to
+`/dev/raven-analog/scale_threads` before the analog start for the one-thread baseline.
 
 ### USB request spacing and VIDEO0 buffer returns
 
@@ -128,9 +205,9 @@ the time to stop or retune. The reader still drains at most the current and
 one prefetched response. It starts prefetch during the final 64 blocks,
 so a stop earlier in a longer window drains only the current response.
 
-Create `/dev/raven-analog/video0_wake` before starting the analog viewer to
-let the VIDEO0 return callback wake a viewer waiting for a free buffer.
-Remove the file for the polling comparison. If all buffers are occupied, the
+From v0.1.04 the VIDEO0 return callback wakes the viewer by default.
+Compare against v0.1.03 without `/dev/raven-analog/video0_wake` for the
+previous polling behavior. If all buffers are occupied, the
 viewer releases its shared canvas pin and retries the newest field when it
 wakes. Compare software preparation, push-call time and the return interval
 for buffers identified by the HAL callback. The return timing starts before
@@ -196,7 +273,20 @@ session.
 
 ### Experimental camera-synchronized beam racing and panel timing
 
-Set `/dev/raven-analog/beam_racing` to `1` before starting the analog viewer.
+Enable **Receiver → Low latency (beta)**; the choice is saved as `low_latency=` in
+`analog.conf` and applies at the next start too. `/dev/raven-analog/beam_racing`
+(`0` or `1`, written before the analog viewer starts) overrides the saved choice
+for a test. The default is off. Active indicates recent complete stripe output. Cropped
+means zoom needs whole fields. Fallback means whole fields are in use.
+Toggle off and on to retry. Check fallback after 3 s without acquisition or
+200 ms without a completed field on the armed buffer. Check moving detail
+across the top 80 panel rows with the menu and top bar hidden.
+
+For the 10 ms optical target compare 03, 04, 05 off and 05 active with the
+same camera, standard, screen row and brightness. Record at least 100
+randomly timed LED transitions at 1000 fps or faster, both source and display
+in frame. Report median, p95 and p99 separately at top, center and bottom
+with missed fields. USB and scanout timestamps exclude camera and panel delay.
 The option selects native-height direct NV12. On Goggles 3 build 38460, the
 viewer opens a separate display helper process for
 `duss_hal_display_wait_sync_signal` and panel timing / VSync phase alignment
@@ -221,15 +311,20 @@ viewer opens a separate display helper process for
   (`beam_late_stripes`) and resumes beam racing on `row == 0` of the very next
   field. One or two OS-delayed fields in a 30-field window are filtered out by
   the 3rd-worst (`least[2]`) window statistic; re-synchronization triggers only
-  after 3 consecutive out-of-window 30-field periods, and whole-field fallback
-  occurs only after exhausting all 3 re-syncs (recovering automatically on signal
-  or standard reset). Retired front buffers return to `V0_QUEUED` so the HAL
+  after 3 consecutive out-of-window 30-field periods. Sustained stalls can
+  force earlier fallback. Retired front buffers return to `V0_QUEUED` so the HAL
   callback reclaims them on the next whole-field VSync flip without leaking ION
   slots.
 - **Guaranteed `MODE_PANEL` restoration:** Custom panel timings set DJI's display
   mode to `MODE_OWN (1000)`. On viewer exit, stop, fallback, or Album pause,
   `v0_close_plane()` restores the saved display mode (`MODE_PANEL = 0`, stock
   100 Hz) and recovers if a prior crashed session left `w[4] == 0`.
+
+In v0.1.04 verify that a failed timing command, mismatched stable timing or
+1.5 s timeout leaves beam racing disabled and restores the saved panel mode.
+Check the same restoration on sustained drift fallback and automatic crop.
+When crop clears, check that the viewer acquires fresh timing before racing.
+Compare optical p50/p95/p99 against v0.1.03 at the same screen position.
 
 Start with stable PAL/NTSC inputs and check `beam_fields`, `beam_late_stripes`,
 `beam_misses`, `beam_panel_syncs`, `beam_panel_hz_milli`, `beam_lead_us`,

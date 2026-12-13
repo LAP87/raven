@@ -31,7 +31,6 @@
 
 #define VM_IDLE_CLOSE_MS   45000
 #define VM_REFRESH_MS      250
-#define VM_GOGGLES_MS      8000
 #define VM_KEYS_CLOSED     "28"                       /* OK */
 #define VM_KEYS_OPEN       "28,158,108,103,105,106"   /* OK BACK and the 5D directions */
 
@@ -69,9 +68,6 @@ struct view_menu {
     rk_conf_t conf;
     int dirty;
     uint64_t last_key_ms, last_refresh_ms;
-    int released;                    /* 5D handed to DJI's menu */
-    int saw_busy;
-    uint64_t released_ms;
     int want_exit;
     int want_close;         /* a tune from the grid or scan result: close after this key */
     uint64_t show_until;             /* top bar Auto: shown until then (and while not locked) */
@@ -162,11 +158,11 @@ static void vm_sync_conf(struct view_menu *vm)
     vm->m.band = vm->conf.band;
     vm->m.ch = vm->conf.channel;
     vm->m.freq = vm->conf.freq;
-    vm->m.rf_race = vm->conf.rf_assist;
     vm->m.scan_all = vm->conf.scan_all;
     vm->m.std_setting = vm->conf.std;
     vm->m.aspect = vm->conf.aspect;
     vm->m.topbar = vm->conf.topbar;
+    vm->m.picture = vm->conf.picture;
 }
 
 /* --- actions ---------------------------------------------------------------------------- */
@@ -448,6 +444,16 @@ static void vm_load_diag(struct view_menu *vm)
     d->gain_auto = gm && !strncmp(gm, "auto", 4);
     d->demod_pct = rk_kv_int(buf, "st_demod_pct", 0);
     d->decode_pct = rk_kv_int(buf, "st_dec_pct", 0);
+    d->workers = 0;
+    const char *wp = strstr(buf, "\nst_dec_worker_pct=");
+    if (wp && rk_kv_int(buf, "st_dec_workers", 0) > 0) {
+        wp += sizeof "\nst_dec_worker_pct=" - 1;
+        while (d->workers < 4 && *wp >= '0' && *wp <= '9') {
+            d->worker_pct[d->workers++] = (int)strtol(wp, (char **)&wp, 10);
+            if (*wp != ',') break;
+            wp++;
+        }
+    }
     d->req_err = rk_kv_int(buf, "st_req_err", 0);
     d->drops = rk_kv_int(buf, "st_drops", 0);
     d->shed = rk_kv_int(buf, "st_shed", 0);
@@ -470,14 +476,18 @@ static void vm_rx_change(struct view_menu *vm, int dir)
 {
     char cmd[64];
     switch (vm->rx_sel) {
-    case RAVEN_RX_RF:   /* Race: search held + slow DC estimate (steady gain); Stock: DJI's search runs */
-        vm->conf.rf_assist = !vm->conf.rf_assist;
-        vm->m.rf_race = vm->conf.rf_assist;
-        snprintf(cmd, sizeof cmd, "set-search-hold %d\nset-dc-cal %d\n", vm->conf.rf_assist, vm->conf.rf_assist);
-        vm_rx_send(cmd);
+    case RAVEN_RX_LATENCY:
+        vm->m.beam = !vm->m.beam;
+        vm->conf.low_latency = vm->m.beam;   /* kept in analog.conf for the next start */
         break;
     case RAVEN_RX_ASPECT:
         vm->m.aspect = vm->conf.aspect = (vm->conf.aspect + 3 + dir) % 3;
+        break;
+    case RAVEN_RX_PICTURE:
+        vm->conf.picture = (vm->conf.picture + 3 + dir) % 3;
+        vm->m.picture = vm->conf.picture;
+        snprintf(cmd, sizeof cmd, "set-picture %s\n", rk_picture_name(vm->conf.picture));
+        vm_rx_send(cmd);
         break;
     case RAVEN_RX_STD:
         vm->conf.std = (vm->conf.std + 3 + dir) % 3;
@@ -520,7 +530,7 @@ static void vm_close(struct view_menu *vm)
     vm->open = 0;
     vm->show_until = vm_ms() + VM_AUTO_SHOW_MS;
     vm->dirty = 1;
-    VM_LEASE_KEYS(vm->released ? "" : VM_KEYS_CLOSED);
+    VM_LEASE_KEYS(VM_KEYS_CLOSED);
 }
 
 static void vm_open(struct view_menu *vm)
@@ -581,7 +591,7 @@ static void vm_key(struct view_menu *vm, enum vm_key k)
             vm_scan_start(vm);
         } else if (vm->sel == RAVEN_ROW_RECEIVER) {
             vm->screen = VM_SCR_RX;
-            vm->rx_sel = RAVEN_RX_RF;
+            vm->rx_sel = RAVEN_RX_STD;
             vm->dirty = 1;
         } else if (vm->sel == RAVEN_ROW_CHANNEL) {
             vm->screen = VM_SCR_GRID;
@@ -594,12 +604,6 @@ static void vm_key(struct view_menu *vm, enum vm_key k)
         } else if (vm->sel == RAVEN_ROW_EXIT) {
             vm->want_exit = 1;
             vm_close(vm);
-        } else if (vm->sel == RAVEN_ROW_GOGGLES) {
-            vm->released = 1;
-            vm->saw_busy = 0;
-            vm->released_ms = vm_ms();
-            vm_close(vm);
-            vm_log("5D handed to the goggles menu");
         }
         break;
     default: break;

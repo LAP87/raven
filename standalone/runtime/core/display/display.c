@@ -74,7 +74,7 @@ TG_MOD("core.display");
 #define MAX_FRAMEBUFFERS 4
 
 static const tg_host *H;
-static char g_hide[256], g_hidden[256], g_req[256], g_cap[256], g_busy_path[256];
+static char g_hide[256], g_hidden[256], g_req[256], g_cap[256], g_busy_path[256], g_ready[256];
 
 typedef int (*push_frame_fn)(void *, int, void *);
 static push_frame_fn g_real_push_frame;
@@ -565,6 +565,9 @@ static void ui_find_layers(void *root) {
     }
     TG_LOG(H, TG_INFO, "UI layers: osd %s, dialogs %s, drawer %s, background %s", g_ul_osd ? "found" : "missing",
            g_ul_dialogs ? "found" : "missing", g_ul_drawer ? "found" : "missing", g_ul_bg ? "found" : "missing");
+    /* RAVEN: the UI is up; raven-splash (tgd's start screen on VIDEO0) may go */
+    int fd = open(g_ready, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (fd >= 0) close(fd);
 }
 
 /* A drawer is open when its container holds a Du* view besides the grippers (the Mx* gesture
@@ -892,6 +895,7 @@ int tg_mod_init(const tg_host *host) {
     snprintf(g_hide, sizeof g_hide, "%s/%s", run, strchr(TG_FILE_GUI_HIDE, '/') + 1);
     snprintf(g_hidden, sizeof g_hidden, "%s/%s", run, strchr(TG_FILE_GUI_HIDDEN, '/') + 1);
     snprintf(g_busy_path, sizeof g_busy_path, "%s/%s", run, strchr(TG_FILE_UI_BUSY, '/') + 1);
+    snprintf(g_ready, sizeof g_ready, "%s/%s", run, strchr(TG_FILE_UI_READY, '/') + 1);
     snprintf(g_req, sizeof g_req, "%s/%s", run, strchr(TG_FILE_SCREENCAP_REQ, '/') + 1);
     snprintf(g_cap, sizeof g_cap, "%s/%s", run, strchr(TG_FILE_SCREENCAP, '/') + 1);
     snprintf(g_pop, sizeof g_pop, "%s/%s", run, strchr(TG_FILE_POPUP, '/') + 1);
