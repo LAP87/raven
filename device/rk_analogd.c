@@ -3069,6 +3069,14 @@ static void load_config_files(void)
     scpy(path, g_ipc_dir); scat(path, "/chroma_pct");
     n = read_file(path, t, sizeof(t) - 1);
     if (n > 0) { t[n] = 0; rk_cvbs_set_chroma_pct(parse_u32(t, NULL)); }
+    /* Noisy-signal colour: ACC hold in lines and the PQ colour floor in tenths of a dB.
+     * Defaults 60 / 5.0 dB (G3); the N3 bench uses 240 / 2.0 dB. */
+    scpy(path, g_ipc_dir); scat(path, "/acc_hold");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; rk_cvbs_set_acc_hold((int)parse_u32(t, NULL)); }
+    scpy(path, g_ipc_dir); scat(path, "/pq_col_lo");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; rk_cvbs_set_pq_col_lo((float)parse_u32(t, NULL) / 10.0f); }
     /* RX-away fence threshold in level codes (0.376 dB each); 0 disables. Default g_fence_drop. */
     scpy(path, g_ipc_dir); scat(path, "/rx_fence");
     n = read_file(path, t, sizeof(t) - 1);

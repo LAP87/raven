@@ -92,6 +92,8 @@ static struct {
 #define RK_ACC_COHERENT  0.8f
 #define RK_ACC_VOTE_MAX  8
 #define RK_ACC_HOLD      60          /* 2 per bad line, -1 per usable one: the colour goes above */
+static int g_acc_hold = RK_ACC_HOLD; /* <ipc>/acc_hold: raise on a noisy but locked burst (N3) */
+void rk_cvbs_set_acc_hold(int v) { g_acc_hold = v > 0 ? v : (int)RK_ACC_HOLD; }
 #define RK_ACC_ALPHA     0.25f       /* the burst flywheel: phase, of the error per line */
 #define RK_ACC_BETA      0.03125f    /* ... and its turn per line (the subcarrier against our clock) */
 #define RK_ACC_SETUP     0.075f      /* NTSC black above blanking, of the span */
@@ -139,6 +141,8 @@ int rk_cvbs_acc(void)
  * ~8 dB measured). Full colour above RK_PQ_COL_HI, grey below RK_PQ_COL_LO. */
 #define RK_PQ_COL_HI    12.0f
 #define RK_PQ_COL_LO    5.0f
+static float g_pq_col_lo = RK_PQ_COL_LO; /* <ipc>/pq_col_lo: lower on a weak N3 signal */
+void rk_cvbs_set_pq_col_lo(float v) { g_pq_col_lo = v > 0.0f ? v : RK_PQ_COL_LO; }
 #define RK_PQ_CLICK_W   0.02f        /* noise power one click per line adds (span^2 units) */
 #define RK_PQ_MIN_LINES 16u          /* lines a field needs for an estimate */
 static int g_pq_mode = 1, g_pq_force = -1;
@@ -204,7 +208,7 @@ static void rk_pq_field(uint32_t field)
         const float snr = noise > 1e-12f ? -rk_pq_db(noise) : 99.0f;
         __atomic_store_n(&g_pq.snr_cdb, (int)(snr * 100.0f), __ATOMIC_RELAXED);
         __atomic_store_n(&g_pq.level, rk_pq_step(g_pq.level, snr, RK_PQ_SNR_HI, RK_PQ_SNR_LO), __ATOMIC_RELAXED);
-        __atomic_store_n(&g_pq.colour, rk_pq_step(g_pq.colour, snr, RK_PQ_COL_HI, RK_PQ_COL_LO), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_pq.colour, rk_pq_step(g_pq.colour, snr, RK_PQ_COL_HI, g_pq_col_lo), __ATOMIC_RELAXED);
         __atomic_store_n(&g_pq.last_clicks, g_pq.clicks, __ATOMIC_RELAXED);
         const unsigned h = g_pq.nhist;
         __atomic_store_n(&g_pq.hist[h % 8u].level, g_pq.level, __ATOMIC_RELAXED);
@@ -347,7 +351,7 @@ static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, 
     int k = 0;
     if (g_acc.mvalid[c] && start > g_acc.mstart[c]) {
         k = (int)((start - g_acc.mstart[c] + (uint64_t)line_len / 2u) / (uint64_t)line_len);
-        if (k >= 1 && k <= RK_ACC_HOLD + 4) {
+        if (k >= 1 && k <= g_acc_hold + 4) {
             const float t = g_acc.turn * (float)k, tc = fast_cosf(t), ts = fast_sinf(t);
             pr = g_acc.mc[c] * tc - g_acc.ms[c] * ts;
             pi = g_acc.mc[c] * ts + g_acc.ms[c] * tc;
@@ -400,7 +404,7 @@ static int rk_acc_burst(float *acc_c, float *acc_s, float amp2, uint64_t start, 
         if (g_acc.bad > 0) g_acc.bad--;
         if (g_acc.vote < RK_ACC_VOTE_MAX) g_acc.vote++;
         if (g_acc.vote >= RK_ACC_VOTE_MAX) g_acc.locked = 1;
-    } else if ((g_acc.bad += 2) > RK_ACC_HOLD) {
+    } else if ((g_acc.bad += 2) > g_acc_hold) {
         /* a bad line costs two, a usable one gives one back: noise matches the flywheel about a
          * quarter of the time and unlocks within ~50 lines, a real burst hit now and then stays
          * near 0 */

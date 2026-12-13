@@ -35,6 +35,8 @@ void rk_cvbs_set_load(int behind);
 void rk_cvbs_set_acc(int on);
 int rk_cvbs_acc(void);
 void rk_cvbs_set_chroma_pct(unsigned pct);
+void rk_cvbs_set_acc_hold(int v);
+void rk_cvbs_set_pq_col_lo(float v);
 unsigned rk_cvbs_chroma_pct(void);
 /* Picture: noise-adaptive filtering (docs/PICTURE-PLAN.md). Mode 0 sharp (the old pixels, bit for
  * bit), 1 auto (the level follows the measured noise), 2 rescue (the strongest level, no colour).
