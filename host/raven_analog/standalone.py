@@ -390,6 +390,9 @@ def build(out: Path, channel: str | None = None, log=print) -> Package:
     log("runtime")
     b.compile("exe", d["files"]["tgd"], [*sorted((RT / "tgd").glob("*.c")), common / "tgc.c"], libs=["dl"])
     b.compile("lib", d["files"]["loader"], [RT / "loader" / "loader.c", common / "tgc.c"], libs=["dl"])
+    # RAVEN's start screen on VIDEO0 while tgd swaps the stock UI for RAVEN's (tools/gen_splash.py)
+    b.compile("exe", d["files"]["splash"], [RT / "splash" / "splash.c"], libs=["dl"])
+    b.copy(RT / "core" / "assets" / "raven_splash.nv12", d["files"]["splash_image"])
     b.copy(RT / "boot" / "boot.rc", d["files"]["boot_rc"])
     for f in sorted(p for p in (ui / "font").iterdir() if p.suffix == ".tgf" or p.name == "OFL.txt"):
         b.copy(f, f"{d['files']['ui_fonts']}/{f.name}")

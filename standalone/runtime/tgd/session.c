@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,6 +46,12 @@ static long tmo(const char *env, long dflt) {
 #endif
 
 static volatile sig_atomic_t g_term;
+
+/* RAVEN's start screen (raven-splash, on VIDEO0) while the stock UI is swapped for ours */
+static pid_t g_splash = -1;
+static char g_vdir[PATH_MAX];   /* the running version's directory */
+#define SPLASH_MAX_S "40"
+#define SPLASH_SHOWN_MS 2500
 static void on_term(int sig) { (void)sig; g_term = 1; }
 
 static void runf(char *out, size_t n, const char *name) { tgc_join(out, n, TG_PATH_RUN, name); }
@@ -86,7 +93,8 @@ static int acquire_lock(void) {
 static void clear_run(void) {
     static const char *files[] = { TG_FILE_HEALTH, TG_FILE_BREADCRUMB, TG_FILE_CRASH, TG_FILE_SESSION,
                                    TG_FILE_RESTART_REQ, TG_FILE_RELOAD_REQ, TG_FILE_POWER_REQ, TG_FILE_GUI_HIDE,
-                                   TG_FILE_GUI_HIDDEN, TG_FILE_UI_BUSY, TG_FILE_SCREENCAP_REQ, TG_FILE_SCREENCAP };
+                                   TG_FILE_GUI_HIDDEN, TG_FILE_UI_BUSY, TG_FILE_SCREENCAP_REQ, TG_FILE_SCREENCAP,
+                                   TG_FILE_UI_READY };
     for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
         char p[TGC_PATH_MAX];
         runf(p, sizeof p, files[i]);
@@ -276,7 +284,60 @@ static void stop_apps(void) {
     }
 }
 
+#ifndef TG_HOST
+/* Show RAVEN's start screen beneath the stock UI before that UI stops, so the swap shows it
+ * instead of black. Optional: a missing binary or picture, or a busy VIDEO0, is no splash. */
+static void splash_start(void) {
+    char bin[PATH_MAX], img[PATH_MAX], ready[TGC_PATH_MAX];
+    if (!g_vdir[0]) return;
+    snprintf(bin, sizeof bin, "%s/%s", g_vdir, TG_FILE_SPLASH);
+    snprintf(img, sizeof img, "%s/%s", g_vdir, TG_FILE_SPLASH_IMAGE);
+    if (access(bin, X_OK) || access(img, R_OK)) return;
+    runf(ready, sizeof ready, TG_FILE_UI_READY);
+    unlink(ready);
+    int fds[2];
+    if (pipe(fds) < 0) return;
+    pid_t pid = fork();
+    if (pid < 0) { close(fds[0]); close(fds[1]); return; }
+    if (pid == 0) {
+        signal(SIGTERM, SIG_DFL);
+        dup2(fds[1], 1);
+        close(fds[0]);
+        close(fds[1]);
+        execl(bin, "raven-splash", img, ready, SPLASH_MAX_S, (char *)NULL);
+        _exit(127);
+    }
+    close(fds[1]);
+    g_splash = pid;
+    struct pollfd pf = { .fd = fds[0], .events = POLLIN };
+    char buf[16] = "";
+    int shown = poll(&pf, 1, SPLASH_SHOWN_MS) > 0 && read(fds[0], buf, sizeof buf - 1) > 0 && !strncmp(buf, "shown", 5);
+    close(fds[0]);
+    tgc_log('I', "tgd", shown ? "start screen shown" : "no start screen (VIDEO0 busy or no display)");
+}
+
+static void splash_stop(void) {
+    if (g_splash <= 0) return;
+    if (waitpid(g_splash, NULL, WNOHANG) == 0) {
+        kill(g_splash, SIGTERM);
+        for (int i = 0; i < 20 && waitpid(g_splash, NULL, WNOHANG) == 0; i++) tgc_sleep_ms(50);
+        if (waitpid(g_splash, NULL, WNOHANG) == 0) { kill(g_splash, SIGKILL); waitpid(g_splash, NULL, 0); }
+    }
+    g_splash = -1;
+}
+
+/* a splash that left by itself (the new UI was ready): reap it */
+static void splash_reap(void) {
+    if (g_splash > 0 && waitpid(g_splash, NULL, WNOHANG) == g_splash) g_splash = -1;
+}
+#else
+static void splash_start(void) {}
+static void splash_stop(void) {}
+static void splash_reap(void) {}
+#endif
+
 static void restore_stock(const char *why) {
+    splash_stop();   /* VIDEO0 back to DJI */
     tgc_log('W', "tgd", "starting the stock UI (%s)", why);
     plat_service(TG_INIT_UI_SERVICE, 1);
 }
@@ -343,6 +404,7 @@ static int stop_stock(void) {
         }
     }
     if (stop_requested()) return 1;
+    splash_start();
     plat_service(TG_INIT_UI_SERVICE, 0);
     for (int t = 0; t < TG_LIMIT_STOP_TIMEOUT_MS; t += 100) {
         plat_service_state(TG_INIT_UI_SERVICE, st, sizeof st);
@@ -577,6 +639,7 @@ int cmd_session(int boot, int detach) {
     int expected = 0;
     char *preload = load_version(&x, &expected, real);
     idx_free(&x);
+    if (preload) snprintf(g_vdir, sizeof g_vdir, "%s", real);
     if (!preload) {
         tgc_log('E', "tgd", "%s: cannot resolve %s", mode, TG_PATH_CURRENT);
         return boot ? 0 : tgd_fail("cannot resolve current version");
@@ -630,6 +693,7 @@ int cmd_session(int boot, int detach) {
 
     for (;;) {
         tgc_sleep_ms(200);
+        splash_reap();
         if (boot_ok_at && tgc_mono_ms() >= boot_ok_at) {
             boot_ok_at = 0;
             statef(p, sizeof p, TG_FILE_ATTEMPTS);
@@ -768,6 +832,7 @@ int cmd_session(int boot, int detach) {
             char report[300];
             if (is_healthy(child, expected, report, sizeof report)) {
                 healthy = 1;
+                splash_stop();   /* long gone normally; never left on VIDEO0 */
                 /* a crash recorded before is history now (the log keeps it): hosts show
                  * last_crash for as long as it exists */
                 statef(p, sizeof p, TG_FILE_LAST_CRASH);

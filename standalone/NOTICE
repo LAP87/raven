@@ -46,6 +46,11 @@ itself based on natartos' hook_bitmap (Copyright (c) 2026 grom-labs). Its pictur
 runtime/core/assets/raven_background.jpg, is RAVEN's logo over a photo by michasager on Pixabay,
 free for use under the Pixabay Content License.
 
+runtime/splash/splash.c (RAVEN's start screen) uses the display HAL sequence of
+tinkerglass/twotoz_analog/video0_plane.h, itself from tinkerglass' mods/analog/view/screen.c. Its
+picture, runtime/core/assets/raven_splash.nv12, is drawn with RAVEN's UI code over
+raven_background.jpg (tools/gen_splash.py).
+
 runtime/core/sounds/sounds.c is derived from tinkerglass' mods/sounds (v1.2.0, tinkerglass
 8c953eb, Copyright Zuim and contributors), cut down to its "Bubble" set; runtime/core/sounds/
 patterns.h is tinkerglass' unchanged.

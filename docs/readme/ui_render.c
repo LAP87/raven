@@ -84,6 +84,8 @@ int main(int argc, char **argv)
         raven_draw_toast(&ui, &m);
     } else if (!strcmp(s, "about")) {
         raven_draw_about(&ui, RAVEN_VERSION);
+    } else if (!strcmp(s, "splash")) {   /* standalone/tools/gen_splash.py: tgd's start screen */
+        raven_draw_message(&ui, "Starting RAVEN", "One moment: RAVEN is loading into your goggles");
     } else if (!strcmp(s, "message")) {
         raven_draw_message(&ui, "Starting analog", "Loading Sparrow2 & starting receiver... 4 s");
     } else if (!strcmp(s, "novideo")) {
