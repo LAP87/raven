@@ -1,5 +1,6 @@
 """docs/PICTURE-PLAN.md: the noise-adaptive picture modes on a photo through the FM channel model
 (raven_analog.picture_bench). Host-tested: synthetic channel, not a recording."""
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -57,6 +58,59 @@ def test_the_meter_follows_the_noise_and_a_clean_signal_gets_nothing_extra(bench
     assert snr[40] > snr[24] > snr[16] > snr[10], snr
     assert level[40] == 0, level
     assert level[10] >= 250 and level[16] > level[24] > level[40], level
+
+
+def test_auto_reduces_grain_and_clean_colour_error(bench):
+    # Same fixture, seed and calibration as v0.1.04 (38.36 C, 32.15 and 28.07 Y).
+    assert run(bench, 40, "pq=1")[2][1] > 38.7
+    assert run(bench, 16, "pq=1")[2][0] > 32.8
+    assert run(bench, 10, "pq=1")[2][0] > 30.0
+
+
+def test_vertical_filter_edges_and_discontinuities(tmp_path):
+    src = tmp_path / "vertical.c"
+    src.write_text(r'''
+#include <assert.h>
+#include <string.h>
+#include "rk_cvbs_demod.c"
+
+int main(void)
+{
+    uint8_t y[CVBS_OUT_W], prev[CVBS_OUT_W];
+    for (int x = 0; x < CVBS_OUT_W; x++) prev[x] = (uint8_t)x;
+    for (int t = 4; t <= 24; t++) {
+        for (int value = 0; value < 256; value++) {
+            memset(y, value, sizeof y);
+            rk_pq_blend_y(y, prev, t);
+            for (int x = 0; x < CVBS_OUT_W; x++) {
+                int diff = __builtin_abs(value - prev[x]);
+                int delta = diff >= 2*t ? 0 : (diff <= t ? diff : 2*t - diff) / 2;
+                assert(y[x] == value + (prev[x] < value ? -delta : delta));
+            }
+        }
+    }
+    struct rk_line_rec r = {0};
+    for (int step = 0; step < 5; step++) {
+        r.v.row = step == 4 ? 6 : (unsigned)step;
+        r.v.frames_completed = step >= 2;
+        r.valid = step >= 3 ? 100 : 0;
+        memset(y, 100 + 8*step, sizeof y);
+        rk_pq_vertical_y(y, &r, 256);
+        /* Blend adjacent lines only. A new field, a gap and a skipped row reset history. */
+        assert(y[0] == (step == 1 ? 104 : 100 + 8*step));
+    }
+    return 0;
+}
+''', encoding="utf-8")
+    cc = [sys.executable, "-m", "ziglang", "cc", "-O2", "-UNDEBUG",
+          f"-I{nr.OPENDJI}", f"-I{nr.DEVICE}", str(src)]
+    exe = tmp_path / ("vertical.exe" if sys.platform == "win32" else "vertical")
+    subprocess.run([*cc, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    if qemu := shutil.which("qemu-aarch64"):
+        arm = tmp_path / "vertical-arm"
+        subprocess.run([*cc, "-target", "aarch64-linux-musl", "-static", "-o", arm], check=True)
+        subprocess.run([qemu, arm], check=True)
 
 
 def test_rescue_is_grey_and_sharp_is_the_old_decoder(bench):

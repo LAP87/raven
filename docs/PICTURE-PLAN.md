@@ -1,7 +1,36 @@
 # Picture: noise-adaptive decoding (Auto / Sharp / Rescue)
 
-Status: 2026-12-13, v0.1.03. Implemented and **host-tested** (synthetic FM channel, real decoder
+Status: 2026-12-13, v0.1.05. Implemented and **host-tested** (synthetic FM channel, real decoder
 source); compiled for the goggles; **not yet verified on actual Raven hardware**.
+
+## v0.1.05 Auto compared with v0.1.04
+
+On weak signals, Auto blends luma with the preceding decoded row of the same field.
+For noise levels 128 to 256, the threshold T ranges from 4 to 24 Y codes based on
+the measured SNR. Up to T, the correction is half the difference. It tapers to zero
+at 2T so a high-contrast edge stays intact. The maximum adjustment is 12 codes.
+Low-contrast horizontal detail can soften. The decoder holds one extra 640-byte
+luma row and does not wait for another line. ARM64 processes 16 pixels at a time.
+
+Below level 128, Auto uses a quarter of the preceding filtered chroma when the
+sum of the absolute U and V differences is below 10% of the video span.
+Larger colour transitions pass through unchanged by this vertical stage.
+Both vertical filters start fresh after sample gaps, skipped rows and field boundaries.
+Sharp and Rescue retain their previous filters. The receiver stays at 10 MHz.
+
+Host-tested using the NTSC photo fixture below, seed 7, with the same Sharp calibration
+on both versions. Values are PSNR in dB. Higher means less error against the source.
+
+| CNR | Y 0.1.04 | Y 0.1.05 | Colour 0.1.04 | Colour 0.1.05 |
+|---|---:|---:|---:|---:|
+| 40 dB | 34.62 | 34.64 | 38.36 | 39.02 |
+| 24 dB | 33.99 | 34.08 | 36.13 | 36.13 |
+| 16 dB | 32.15 | 33.23 | 32.23 | 32.23 |
+| 10 dB | 28.07 | 30.73 | 24.53 | 24.53 |
+
+Reproduce on each checkout with `python -m raven_analog.picture_bench --cnr 40,24,16,10 --levels ""`
+from `host/`. Check moving grass, thin branches, OSD text, colour boundaries,
+decode CPU time, frame drops and optical latency on the goggles before release.
 
 ## The problem
 
