@@ -2,6 +2,9 @@
 #
 #   test-and-hook   host tests (incl. the qemu-arm kernel check), the Sparrow2 hook and CP image,
 #                   rk_analogd. Artifact "s2-hooks-and-daemon".
+#   standalone      the standalone package (Raven with its own runtime, no tinkerglass) and its
+#                   release entry, as the web flasher installs it. Artifact "raven-standalone".
+#                   release.yml attaches the same build to a GitHub release.
 #
 # The tinkerglass package is built locally (python -m raven_analog.tryout build), see AGENTS.md.
 name: build
@@ -43,3 +46,29 @@ jobs:
             build/rk_analogd
           if-no-files-found: error
 
+  standalone:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Toolchains
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm
+          python -m pip install -q ziglang
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+      - name: Contract header is current
+        working-directory: host
+        run: python -m raven_analog.standalone gen --check
+      - name: Standalone package
+        working-directory: host
+        run: python -m raven_analog.standalone build --out ../build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raven-standalone
+          path: |
+            build/raven-*-standalone.zip
+            build/raven-*.json
+          if-no-files-found: error

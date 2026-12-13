@@ -160,13 +160,10 @@ static void entry_step(void)
     rk_conf_parse(&cfg, cn >= 0 ? conf_txt : "");
 
     unlink(g_stop);
-    if (!cfg.locked) {
-        TG_LOG(H, TG_INFO, "entry: no channel saved yet -> running Band Search");
-        launch_channels("--entry-search");
-    } else {
-        TG_LOG(H, TG_INFO, "entry: launching QuadFusion");
-        view_start();
-    }
+    /* straight to video: the last saved channel, or A1 (analog_conf.h) before one is saved;
+     * the search stays one press away in the RAVEN menu */
+    TG_LOG(H, TG_INFO, "entry: launching QuadFusion on %s", cfg.locked ? "the saved channel" : "A1 (none saved yet)");
+    view_start();
 }
 
 static void leave_step(void)

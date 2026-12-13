@@ -1,0 +1,54 @@
+# Attach the standalone package to a GitHub release, so the web flasher lists it.
+#
+# The flasher's server reads the releases of this repository: each release carries
+# raven-<version>-<git>.json (the entry: id, title, notes, date, git, mod_version, firmware,
+# standalone {size, sha256}) and raven-<version>-<git>-standalone.zip. A pre-release shows on the
+# flasher's test channel, a v* tag on stable.
+#
+# Runs when a release is published, or by hand for an existing tag (Actions > release > Run). A tag
+# made before the standalone runtime existed (v0.1.00) cannot build it: give `ref` (e.g. main).
+name: release
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "release tag to build and attach (e.g. v0.1.00)"
+        required: true
+      ref:
+        description: "commit or branch to build (default: the tag itself)"
+        required: false
+permissions:
+  contents: write
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag }}
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || env.TAG }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Toolchains
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm qemu-user
+          python -m pip install -q numpy pytest ziglang
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+      - name: Host tests
+        run: python -m pytest -q host/tests
+      - name: Standalone package
+        working-directory: host
+        run: python -m raven_analog.standalone build --out ../build
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l build/raven-*
+          gh release upload "$TAG" build/raven-*-standalone.zip build/raven-*.json --clobber -R "$GITHUB_REPOSITORY"

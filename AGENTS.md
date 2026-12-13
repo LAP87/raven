@@ -44,3 +44,12 @@ replacement architecture.
 
 Build and try: `python -m raven_analog.tryout build|push|start` (`docs/TRY-ON-TINKERGLASS.md`).
 `tinkerglass/core.patch` must stay LF.
+
+## Standalone runtime (`standalone/`)
+
+Raven without tinkerglass, installed by the web flasher: a cut-down copy of tinkerglass' runtime
+(`standalone/runtime`, credited in `standalone/NOTICE`) with its own tree (`/vendor/raven`,
+`/data/raven`). It adds only ANALOG to DJI's menus (`core.menu` is launch-only). Contract values
+live in `standalone/contract/`; regenerate `standalone/runtime/sdk/tg_contract.h` with
+`python -m raven_analog.standalone gen`. Build: `python -m raven_analog.standalone build`
+(`standalone/README.md`). Never write `/system`; only `tgd` writes `/vendor`.

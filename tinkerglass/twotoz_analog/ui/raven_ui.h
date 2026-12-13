@@ -17,7 +17,7 @@
 #include "tg_ui.h"
 
 /* ---- tokens (RAVEN) --------------------------------------------------------- */
-#define RAVEN_VERSION "v0.1.00"
+#define RAVEN_VERSION "v0.1.01"
 
 #define RV_RED        0xffed0101u  /* the "RA" of the wordmark */
 #define RV_INK        0xff13181eu  /* the "VEN" of the wordmark */
@@ -46,6 +46,8 @@ typedef struct {
 typedef struct {
     /* tuned channel and what the receiver reports (analog.status) */
     int band, ch, freq, dbm, locked, std, rec;
+    /* frames per second: fields in from the receiver, frames on the panel (0 = no reading) */
+    int fps_feed, fps_out;
     /* settings (analog.conf) */
     int aspect, topbar, rf_race, scan_all, std_setting; /* std_setting 0 auto */
     /* band tables (analog_conf.h RK_BAND_*) */
@@ -108,5 +110,8 @@ void raven_draw_scan(tg_ui *ui, const raven_model *m, int sel);
 void raven_draw_toast(tg_ui *ui, const raven_model *m);   /* "R4 · 5769 MHz" after a channel change */
 void raven_draw_novideo(tg_ui *ui, const raven_model *m);
 void raven_draw_leave(tg_ui *ui);                          /* "Leave analog?" confirm */
+/* A status or error card in the RAVEN look (logo, title, one line), on a cleared canvas: what
+ * the view and the channel list show while starting, stopping or after a failure. */
+void raven_draw_message(tg_ui *ui, const char *title, const char *text);
 
 #endif

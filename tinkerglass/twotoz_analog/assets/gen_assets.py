@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate NC01 RGBA assets for Twotoz-Analog:
-- tile.rgba (200x120): OEM-style quad/VTX icon for DJI Select Aircraft
+- tile.rgba (200x120): the ANALOG picture in DJI's Select Aircraft, from src/analog_camera.png
+  (an analog FPV camera on a transparent background; needs Pillow), or a drawn quad without it
 - icon.rgba (64x64):   clean 5.8G antenna icon for the More menu
 """
 from __future__ import annotations
@@ -69,6 +70,19 @@ def make_tile(out: Path) -> None:
     write_nc01(out, w, h, buf)
 
 
+def tile_from_picture(src: Path, out: Path) -> None:
+    """The picture cropped to what it shows, fitted into 200x120 (centred, transparent around)."""
+    from PIL import Image
+    w, h = 200, 120
+    im = Image.open(src).convert("RGBA")
+    box = im.getchannel("A").point(lambda v: 255 if v > 8 else 0).getbbox()
+    im = im.crop(box) if box else im
+    im.thumbnail((w, h), Image.LANCZOS)
+    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    canvas.paste(im, ((w - im.width) // 2, (h - im.height) // 2), im)
+    write_nc01(out, w, h, bytearray(canvas.tobytes()))
+
+
 def make_icon(out: Path) -> None:
     w, h = 64, 64
     buf = bytearray(w * h * 4)
@@ -91,6 +105,10 @@ def make_icon(out: Path) -> None:
 
 if __name__ == "__main__":
     here = Path(__file__).resolve().parent
-    make_tile(here / "tile.rgba")
+    camera = here / "src" / "analog_camera.png"
+    if camera.exists():
+        tile_from_picture(camera, here / "tile.rgba")
+    else:
+        make_tile(here / "tile.rgba")
     make_icon(here / "icon.rgba")
     print("generated tile.rgba and icon.rgba")

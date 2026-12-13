@@ -31,6 +31,16 @@
 #define RK_ANALOG_IPC "/dev/raven-analog"
 #endif
 
+/* Fallbacks when no TG_DATA_DIR / TG_RUN_DIR is set: the runtime's own tree (tinkerglass or
+ * Raven's standalone runtime) when its contract header is on the include path. */
+#if !defined(RK_DEFAULT_DATA_DIR) && defined(__has_include)
+#if __has_include("tg_contract.h")
+#include "tg_contract.h"
+#define RK_DEFAULT_DATA_DIR TG_PATH_DATA "/twotoz_analog"
+#define RK_DEFAULT_RUN_DIR TG_PATH_RUN "/twotoz_analog"
+#endif
+#endif
+
 #ifndef RK_DEFAULT_DATA_DIR
 #define RK_DEFAULT_DATA_DIR "/data/tinkerglass/data/twotoz_analog"
 #endif
@@ -58,8 +68,8 @@ static const uint16_t RK_BAND_FREQ[RK_NUM_BANDS][8] = {
 };
 
 typedef struct {
-    int band;       /* 0..6 ('R' = 4 default) */
-    int channel;    /* 0..7 ('5' = 4 default -> 5806) */
+    int band;       /* 0..6 ('A' = 0 default) */
+    int channel;    /* 0..7 (0 default: A1 = 5865) */
     int freq;       /* MHz */
     int locked;     /* 1 once a user has picked/tuned a channel */
     int rf_assist;  /* 1 search-hold + slow dc-cal on, 0 stock */
@@ -231,9 +241,9 @@ static inline int rk_band_index(char ch)
 
 static inline void rk_conf_parse(rk_conf_t *c, const char *text)
 {
-    c->band = 4;      /* R */
-    c->channel = 4;   /* R5 = 5806 */
-    c->freq = 5806;
+    c->band = 0;      /* A */
+    c->channel = 0;   /* A1 = 5865: the start channel until the user saves one */
+    c->freq = 5865;
     c->locked = 0;
     c->rf_assist = 1;
     c->std = 0;
@@ -247,7 +257,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
         int bi = rk_band_index(*b);
         if (bi >= 0) c->band = bi;
     }
-    int ch = rk_kv_int(text, "channel", 4);
+    int ch = rk_kv_int(text, "channel", 0);
     if (ch >= 0 && ch < 8) c->channel = ch;
     int freq = rk_kv_int(text, "freq_mhz", 0);
     if (freq >= 4900 && freq <= 6100) c->freq = freq;

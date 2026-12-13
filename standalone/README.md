@@ -1,0 +1,77 @@
+# Raven standalone runtime
+
+Raven on DJI Goggles 3 (fw 01.00.1600) **without tinkerglass**: the receiver with its own small
+runtime, installed by the web flasher (`raven-analog/raven-webflasher`). The only thing added to
+DJI's menus is **ANALOG** in Select Aircraft; the Raven UI (5D in the analog view) does the rest.
+
+Evidence level: `source-code verified` and `host-tested` (the package builds with the NDK, the
+index and launch table are checked in `host/tests/test_standalone.py`). **Not yet verified on
+actual Raven hardware.**
+
+## Supported setups
+
+For users Raven supports fully stock goggles (this runtime) for now; adding Raven to an installed
+tinkerglass from the flasher is coming later (developers can already try Raven on tinkerglass with
+`docs/TRY-ON-TINKERGLASS.md`). The flasher refuses to install when it
+finds tinkerglass, a running natartos, a library preloaded into `dji_glasses` that isn't Raven's, a
+program running from writable storage, or a saved boot command that isn't Raven's; `tgd arm` itself
+never overwrites a foreign boot command.
+
+**Firmware:** stock 01.00.1600 only. Don't upgrade or downgrade the DJI firmware while Raven is
+installed: `tgd boot` sees the changed build and starts the stock UI instead of Raven (logged as
+`skipped: firmware build changed since install`). Remove Raven before changing firmware.
+
+## What it is
+
+`runtime/` is a cut-down copy of tinkerglass (commit `8c953eb`, with Raven's
+`tinkerglass/core.patch`), credited in [NOTICE](NOTICE):
+
+| Part | From tinkerglass | Kept for Raven |
+|---|---|---|
+| `tgd` | `device/runtime/tgd` | install (`commit`, `--ram`), `finalize`, `rollback`, `uninstall`, `leave-ram`, `start`/`stop`, `status`, `log`, boot start (`arm`/`disarm`, the boot gates, BACK bypass, attempt ladder), kill switch (`safe`). Gone: hub and control-link processes, USB mode, `config`, `power`, battery |
+| loader | `device/runtime/loader` | unchanged |
+| `core.display` | `device/core/display` | unchanged (the GUI lease VIDEO0 needs, popups, key filter) |
+| `core.menu` | `device/core/menu` | **launch-only**: starts the mod's apps on `run/menu/launch.req`; nothing in DJI's More menu |
+| `core.background` | `mods/background` | **one picture**: serves RAVEN's home screen background (`core/assets/raven_background.jpg`) in place of DJI's `background_disconnect.jpg` by interposing `open`/`openat`/`stat` in `dji_glasses`; `/system` untouched, DJI's picture when the file is missing. No presets, settings, upload or live reload |
+| UI toolkit, SDK | `device/lib/ui`, `device/sdk` | unchanged (`tg_contract.h` generated from `contract/`) |
+| `boot.rc` | `device/runtime/boot/boot.rc` | the two services, without the USB mode |
+
+Its own tree, so it never touches a tinkerglass install: `/vendor/raven` (versions, `current`,
+`boot.rc`), `/data/raven` (config, data, state, log, run, stage), init services `raven_boot` /
+`raven`, trigger property `dji.raven.boot`. The boot hook in `/cache/upgrade_test` is DJI's single
+saved-command slot: tgd never overwrites a command that is not its own (tinkerglass' included), so
+only one platform can have boot start armed; `tgd arm` says so.
+
+## Build
+
+```
+cd host
+python -m raven_analog.standalone gen       # contract/*.json -> runtime/sdk/tg_contract.h
+python -m raven_analog.standalone build     # needs the Android NDK and `pip install ziglang`
+```
+
+Output in `build/`:
+
+- `raven-<version>-<git>-standalone.zip`: `index` plus `files/<path>`, an extracted version for
+  `tgd commit` (the flasher uploads it as is; the device parses no JSON or zip);
+- `raven-<version>-<git>.json`: the release entry the flasher lists.
+
+CI builds both on every push (artifact `raven-standalone`); `.github/workflows/release.yml`
+attaches them to a published GitHub release, which is where the flasher finds them.
+
+## Install, as the flasher does it
+
+1. ADB on (DUML enable), SELinux permissive (fw 01.00.1600's known addresses).
+2. Checks: firmware 01.00.1600, no tinkerglass (`/vendor/tinkerglass`) or natartos
+   (`/vendor/natartos`) and no session of theirs running.
+3. `rm -rf /data/raven/stage; mkdir`, push `index` and `files/*` to `/data/raven/stage`.
+4. `/data/raven/stage/files/bin/tgd commit /data/raven/stage [--ram]`: hashes checked, written
+   next to the running version, `current` swapped, `/vendor` read-only again (RAM: a tmpfs over
+   `/vendor/raven`, gone after a restart).
+5. `runcon u:r:dji_services:s0 /vendor/raven/current/bin/tgd start --detach`, then `tgd status`
+   until `healthy=1` (35 s); `finalize` (or `rollback`), and `tgd arm` for start at power-on.
+
+Uninstall: `/vendor/raven/current/bin/tgd uninstall` (`--purge` also removes channel settings).
+
+Recovery is tinkerglass': hold BACK while powering on (one stock boot), two starts that never get
+healthy pause boot start, and a firmware update stops it.

@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="docs/TRY-ON-TINKERGLASS.md"><img src="https://img.shields.io/badge/Goggles_3-01.00.1600-ed0101?style=for-the-badge" alt="Goggles 3 firmware 01.00.1600"></a>
-  <a href="https://github.com/tinkerglass-org/tinkerglass"><img src="https://img.shields.io/badge/Runs_on-tinkerglass-13181e?style=for-the-badge" alt="Runs on tinkerglass"></a>
+  <a href="#-install"><img src="https://img.shields.io/badge/Goggles_3-01.00.1600-ed0101?style=for-the-badge" alt="Goggles 3 firmware 01.00.1600"></a>
+  <a href="https://github.com/raven-analog/raven-webflasher"><img src="https://img.shields.io/badge/Install-web_flasher-13181e?style=for-the-badge" alt="Install with the web flasher"></a>
   <a href="NOTICE"><img src="https://img.shields.io/badge/License-AGPL--3.0-13181e?style=for-the-badge" alt="AGPL-3.0-or-later"></a>
 </p>
 
@@ -34,7 +34,24 @@ the picture in fixed-point NEON and put it straight on the video layer under the
 
 <p align="center"><sub>Rendered with Raven's own UI code (<a href="docs/readme/render.py">docs/readme/render.py</a>) · <a href="docs/ui/raven/README.md">more screens</a></sub></p>
 
-## ✦ Try it
+## ✦ Install
+
+Plug the goggles into a computer, open the **[web flasher](https://github.com/raven-analog/raven-webflasher)**
+in Chrome or Edge, connect, and **Try in RAM** (gone after a reboot) or **Install** (starts at every
+power-on). Raven brings its own small runtime ([`standalone/`](standalone/README.md)): no mod loader
+needed, and the only thing it adds to DJI's menus is **ANALOG** in *Select Aircraft*.
+
+- **Supported for now: fully stock DJI Goggles 3 on firmware 01.00.1600.** tinkerglass is not
+  supported yet: adding Raven to tinkerglass from the flasher is coming later. The flasher detects
+  tinkerglass and other mods, mod loaders or modified firmware and installs nothing next to them.
+- **Don't upgrade or downgrade the DJI firmware** while Raven is on the goggles: Raven only works on
+  01.00.1600, and after a firmware change it no longer starts (the goggles start stock).
+- **Remove:** flasher → connect → **Remove RAVEN**, then restart the goggles once. For one flight
+  without Raven: exit to digital in the Raven menu, or hold BACK while powering on.
+
+Deep dive: **[How QuadFusion works](docs/CP-FUSION.md)**
+
+## ✦ For developers: try on tinkerglass
 
 ```sh
 git clone https://github.com/raven-analog/raven.git && cd raven/host
@@ -43,8 +60,8 @@ python -m raven_analog.tryout doctor
 python -m raven_analog.tryout go F4
 ```
 
-A RAM try on top of your tinkerglass: nothing is written to `/system`, a reboot puts everything back.
-Full guide: **[Try Raven](docs/TRY-ON-TINKERGLASS.md)** · deep dive: **[How QuadFusion works](docs/CP-FUSION.md)**
+A RAM try of this checkout on top of a tinkerglass install: nothing is written to `/system`, a
+reboot puts everything back. Guide: **[Try Raven on tinkerglass](docs/TRY-ON-TINKERGLASS.md)**.
 
 <br>
 
@@ -53,5 +70,5 @@ Full guide: **[Try Raven](docs/TRY-ON-TINKERGLASS.md)** · deep dive: **[How Qua
     <source media="(prefers-color-scheme: dark)" srcset="docs/readme/logo-dark.png">
     <img src="docs/readme/logo-light.png" alt="Raven" width="180">
   </picture><br>
-  <sub>AGPL-3.0-or-later · credits in <a href="NOTICE">NOTICE</a> · background photo by michasager on Pixabay, free for use under the Pixabay Content License</sub>
+  <sub>AGPL-3.0-or-later · runtime derived from <a href="https://github.com/tinkerglass-org/tinkerglass">tinkerglass</a> · credits in <a href="NOTICE">NOTICE</a> · background photo by michasager on Pixabay, free for use under the Pixabay Content License</sub>
 </p>

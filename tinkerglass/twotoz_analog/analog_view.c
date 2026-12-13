@@ -522,7 +522,7 @@ static const char *waiting_message(int canvas, struct menu_start *start, time_t 
         if (!start->tune_sent) {
             rk_conf_t cfg;
             (void)rk_conf_load(&cfg);
-            int freq = cfg.freq >= 4900 && cfg.freq <= 6100 ? cfg.freq : 5806;
+            int freq = cfg.freq >= 4900 && cfg.freq <= 6100 ? cfg.freq : RK_BAND_FREQ[0][0]; /* A1 */
             if (start->start_frequency) {
                 freq = start->start_frequency;
                 for (int band = 0; band < RK_NUM_BANDS; ++band)
@@ -567,7 +567,7 @@ static void show_view_failure(const char *message)
     fprintf(stderr, "%s\n", message);
     tg_ui *ui = tg_ui_open_popup("twotoz_analog");
     if (!ui) return;
-    tg_ui_message(ui, "Analog startup failed", message);
+    raven_draw_message(ui, "Analog startup failed", message);
     if (tg_ui_present(ui) == 0) tg_ui_key(ui, 8000);
     tg_ui_close(ui);
 }
@@ -718,6 +718,13 @@ static void make_colour_bars(void)
         for (int x = 0; x < WIDTH; ++x)
             file_frame.argb[y * WIDTH + x] = bars[x / (WIDTH / 8)];
 }
+
+/* VIDEO0: the RAVEN bar carries the frame rate (vm_fps); the pixel counter only without it. */
+#ifndef RK_NO_RAVEN_MENU
+#define VIEW_FPS_OVERLAY NULL
+#else
+#define VIEW_FPS_OVERLAY draw_fps
+#endif
 
 static int present_video(tg_ui *ui, const struct fps_counter *fps)
 {
@@ -992,6 +999,9 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             clock_gettime(CLOCK_MONOTONIC, &now);
             uint32_t field = canvas_sequence();
             fps_frame(&fps, field, (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+#ifndef RK_NO_RAVEN_MENU
+            vm_fps(&vm, fps.feed_fps, fps.output_fps);   /* shown in the RAVEN bar */
+#endif
             unsigned height = native_frame && field && native_frame->hdr.mode == MODE_ANALOG
                 ? native_frame->hdr.h : 0u;
             if (beam.front && (!height || height != beam_height))
@@ -1012,7 +1022,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             uint64_t present_t0 = v0_now_us();
             int present = v0_present_frame(file_frame.argb,
                                            native_frame ? &native_frame->pixels : NULL,
-                                           native_frame ? native_frame->hdr.h : HEIGHT, aspect.crop, draw_fps, &fps,
+                                           native_frame ? native_frame->hdr.h : HEIGHT, aspect.crop, VIEW_FPS_OVERLAY, &fps,
                                            rx_us && field != last_field, beam_target);
             if (present < 0) {
                 snprintf(failure, sizeof failure, "%s", v0_error);
@@ -1265,7 +1275,7 @@ int main(int argc, char **argv)
                     last_check = now.tv_sec;
                     if (strcmp(message, next) != 0) {
                         shown = (struct stat){0};
-                        tg_ui_message(ui, "QuadFusion", next);
+                        raven_draw_message(ui, "Starting analog", next);
                         rc = tg_ui_present(ui);
                         snprintf(message, sizeof message, "%s", next);
                         write_view_status("starting", next);
@@ -1305,11 +1315,11 @@ int main(int argc, char **argv)
     if (frame_watch >= 0)
         close(frame_watch);
     if (start.owns_receiver || receiver_running(&start)) {
-        tg_ui_message(ui, "Closing Twotoz-Analog", "Restarting the stock receiver...");
+        raven_draw_message(ui, "Closing Raven", "Restarting the stock receiver...");
         tg_ui_present(ui);
         if (stop_menu_receiver(&start) < 0) {
             fputs("Twotoz-Analog: stock receiver recovery failed. Check rk_analogd.log.\n", stderr);
-            tg_ui_message(ui, "Stock restart failed", "Power-cycle the goggles to restore digital.");
+            raven_draw_message(ui, "Stock restart failed", "Power-cycle the goggles to restore digital.");
             tg_ui_present(ui);
             tg_ui_key(ui, 2500);
             rc = -1;

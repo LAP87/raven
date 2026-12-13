@@ -1,0 +1,28 @@
+# Raven boot start (from tinkerglass' device/runtime/boot/boot.rc, commit 8c953eb, without the
+# tinkerglass USB mode). Fixed content: never generated. Installed inside every version and,
+# unchanged, at /vendor/raven/boot.rc; init parses it at runtime when `tgd boot` planted the
+# boot trigger in /cache/upgrade_test and the trigger's command set `ctl.loadrc`.
+#
+# No `class`: `class_reset` must not kill these, and both are `disabled`, so
+# only the trigger below or an explicit `ctl.start` starts them.
+# Stop a session with `tgd stop`, never `ctl.stop raven` (that kills the
+# supervisor's process group and leaves the stock UI down until a restart).
+#
+# Both services run tgd from a file labeled dji_services_exec, so init's
+# existing transition puts it in u:r:dji_services:s0 (the stock UI's domain).
+# A missing or mislabeled tgd means init does not start the service: stock UI.
+
+on property:dji.raven.boot=1
+    start raven_boot
+
+service raven_boot /vendor/raven/current/bin/tgd boot
+    user root
+    group root system input
+    disabled
+    oneshot
+
+service raven /vendor/raven/current/bin/tgd start
+    user root
+    group root system input
+    disabled
+    oneshot

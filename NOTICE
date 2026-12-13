@@ -50,6 +50,13 @@ as inspiration.
 Not affiliated with, authorised or endorsed by DJI. DJI and DJI Goggles are trademarks of
 SZ DJI Technology Co., Ltd.
 
+standalone/runtime is a cut-down copy of tinkerglass-org/tinkerglass (commit 8c953eb, with
+tinkerglass/core.patch): tgd, the loader, core.display, core.menu (reduced to the app launcher),
+the UI toolkit and the SDK, modified for Raven 2026-12-13 (own paths, no hub, control link, USB
+mode or settings). AGPL-3.0-or-later, Copyright Zuim and contributors; toolya -
+https://toolya.dev; natartos, Copyright grom-labs. See standalone/NOTICE, which keeps
+tinkerglass' notice in full.
+
 tinkerglass/ holds the tinkerglass side of the try-out route (host/raven_analog/tryout.py):
 tinkerglass/twotoz_analog is the mod shell adapted to tinkerglass (from the files credited above), and
 tinkerglass/core.patch modifies tinkerglass-org/tinkerglass at the commit in tinkerglass/UPSTREAM
@@ -59,5 +66,6 @@ endorsed by the tinkerglass project.
 
 README images
 -------------
-docs/readme/feed.jpg (also the background of docs/readme/hero.webp and the interface pictures):
+docs/readme/feed.jpg (also the background of docs/readme/hero.webp, the interface pictures and the
+goggles' home screen background standalone/runtime/core/assets/raven_background.jpg):
 photo by michasager on Pixabay, free for use under the Pixabay Content License.
