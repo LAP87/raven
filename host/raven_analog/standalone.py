@@ -43,7 +43,7 @@ FIRMWARE = ["01.00.1600"]
 
 API = 28
 ALLOWED_NEEDED = {"libc.so", "libdl.so", "libm.so", "liblog.so"}
-CORE_ORDER = ["core.display", "core.menu", "core.background"]
+CORE_ORDER = ["core.display", "core.menu", "core.background", "core.sounds"]
 # what a RAM try may hold (tgd refuses more than a third of the contract's ram_bytes)
 RAM_LIMIT_DIV = 3
 
@@ -355,6 +355,7 @@ def runtime_manifests() -> list[dict]:
         {"id": "core.display", "version": "1.0.0", "build": {"preload": {"src": ["display.c"], "cflags": ["-U_FORTIFY_SOURCE"]}}},
         {"id": "core.menu", "version": "1.0.0-launch", "build": {"preload": {"src": ["menu.c"]}}},
         {"id": "core.background", "version": "1.0.0", "build": {"preload": {"src": ["background.c"], "cflags": ["-U_FORTIFY_SOURCE"]}}},
+        {"id": "core.sounds", "version": "1.0.0-bubble", "build": {"preload": {"src": ["sounds.c"], "libs": ["m"]}}},
     ]
 
 
@@ -389,6 +390,9 @@ def build(out: Path, channel: str | None = None, log=print) -> Package:
     log("runtime")
     b.compile("exe", d["files"]["tgd"], [*sorted((RT / "tgd").glob("*.c")), common / "tgc.c"], libs=["dl"])
     b.compile("lib", d["files"]["loader"], [RT / "loader" / "loader.c", common / "tgc.c"], libs=["dl"])
+    # RAVEN's start screen on VIDEO0 while tgd swaps the stock UI for RAVEN's (tools/gen_splash.py)
+    b.compile("exe", d["files"]["splash"], [RT / "splash" / "splash.c"], libs=["dl"])
+    b.copy(RT / "core" / "assets" / "raven_splash.nv12", d["files"]["splash_image"])
     b.copy(RT / "boot" / "boot.rc", d["files"]["boot_rc"])
     for f in sorted(p for p in (ui / "font").iterdir() if p.suffix == ".tgf" or p.name == "OFL.txt"):
         b.copy(f, f"{d['files']['ui_fonts']}/{f.name}")
@@ -403,7 +407,7 @@ def build(out: Path, channel: str | None = None, log=print) -> Package:
         log(m["id"])
         unit = m["build"]["preload"]
         b.compile("lib", preload_path(m["id"]), _glob(RT / "core" / dir_name(m["id"]), unit["src"]),
-                  cflags=unit.get("cflags", []), libs=["dl"])
+                  cflags=unit.get("cflags", []), libs=["dl", *unit.get("libs", [])])
 
     log(MOD)
     mod_dir = prepare_mod(work / "mod")

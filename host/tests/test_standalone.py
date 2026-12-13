@@ -76,7 +76,7 @@ def test_index_format_and_order():
     assert lines[:4] == ["raven-index 1", "version 0.1.00", f"id {vid}", "sdk 1"]
     assert re.fullmatch(r"[0-9a-f]{8}", vid)
     pre = [l.split()[1] for l in lines if l.startswith("preload ")]
-    assert pre == ["lib/loader.so", "core/display.so", "core/menu.so", "core/background.so", "mods/twotoz_analog/twotoz_analog.so"]
+    assert pre == ["lib/loader.so", "core/display.so", "core/menu.so", "core/background.so", "core/sounds.so", "mods/twotoz_analog/twotoz_analog.so"]
     for l in lines:
         if l.startswith("file "):
             _, path, mode, label, sha, size = l.split()
@@ -100,6 +100,31 @@ def test_uninstall_checks_before_it_changes_anything():
     assert body.index("uninstall_possible()") < body.index("tgd_session_stop(")
     pre = src[src.index("static int uninstall_possible(void)"):src.index("int cmd_uninstall(int purge) {")]
     assert "/sys/fs/selinux/enforce" in pre and "nothing was changed" in pre
+
+
+def test_splash_covers_the_ui_swap():
+    """tgd shows raven-splash before it stops the stock UI; core.display says when RAVEN's UI is up."""
+    rt = REPO / "standalone" / "runtime"
+    s = (rt / "tgd" / "session.c").read_text(encoding="utf-8")
+    stop = s[s.index("static int stop_stock(void) {"):s.index("static pid_t spawn_ui(")]
+    assert stop.index("splash_start();") < stop.index("plat_service(TG_INIT_UI_SERVICE, 0);")
+    restore = s[s.index("static void restore_stock(const char *why) {"):]
+    assert "splash_stop();" in restore[:restore.index("}")]
+    assert "TG_FILE_UI_READY" in s and "TG_FILE_UI_READY" in (rt / "core" / "display" / "display.c").read_text(encoding="utf-8")
+    sp = (rt / "splash" / "splash.c").read_text(encoding="utf-8")
+    assert "#define VIDEO0 4" in sp and "release_plane" in sp and '"shown' in sp
+    assert (rt / "core" / "assets" / "raven_splash.nv12").stat().st_size == 960 * 540 * 3 // 2
+
+
+def test_sounds_are_bubble_without_settings():
+    """core.sounds plays tinkerglass' Bubble set, fixed, through DJI's own buzzer player."""
+    rt = REPO / "standalone" / "runtime" / "core" / "sounds"
+    src = (rt / "sounds.c").read_text(encoding="utf-8")
+    assert '#define RAVEN_SOUND "Bubble"' in src and "snd_choice(RAVEN_SOUND)" in src
+    assert "cfg_get" not in src and "tg_mod_changed" not in src
+    assert "_ZN13BuzzerManager8playBackEiii" in src and 'dlsym(RTLD_NEXT, "buzzer_play")' in src
+    assert '{ "Bubble",' in (rt / "patterns.h").read_text(encoding="utf-8")
+    assert any(m["id"] == "core.sounds" and m["build"]["preload"]["libs"] == ["m"] for m in sa.runtime_manifests())
 
 
 def test_background_is_raven_picture_without_settings():

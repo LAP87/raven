@@ -17,7 +17,7 @@
 #include "tg_ui.h"
 
 /* ---- tokens (RAVEN) --------------------------------------------------------- */
-#define RAVEN_VERSION "v0.1.01"
+#define RAVEN_VERSION "v0.1.02"
 
 #define RV_RED        0xffed0101u  /* the "RA" of the wordmark */
 #define RV_INK        0xff13181eu  /* the "VEN" of the wordmark */
@@ -49,7 +49,7 @@ typedef struct {
     /* frames per second: fields in from the receiver, frames on the panel (0 = no reading) */
     int fps_feed, fps_out;
     /* settings (analog.conf) */
-    int aspect, topbar, rf_race, scan_all, std_setting; /* std_setting 0 auto */
+    int aspect, topbar, scan_all, std_setting; /* std_setting 0 auto */
     /* band tables (analog_conf.h RK_BAND_*) */
     int nbands;
     const char *band_letters;
@@ -74,10 +74,10 @@ typedef struct {
 
 enum raven_row {
     RAVEN_ROW_CHANNEL, RAVEN_ROW_BAND, RAVEN_ROW_SCAN, RAVEN_ROW_BEST, RAVEN_ROW_TOPBAR,
-    RAVEN_ROW_RECEIVER, RAVEN_ROW_GOGGLES, RAVEN_ROW_EXIT, RAVEN_ROW_COUNT
+    RAVEN_ROW_RECEIVER, RAVEN_ROW_EXIT, RAVEN_ROW_COUNT
 };
 enum raven_rx_row {
-    RAVEN_RX_RF, RAVEN_RX_STD, RAVEN_RX_ASPECT, RAVEN_RX_DIAG, RAVEN_RX_ABOUT, RAVEN_RX_COUNT
+    RAVEN_RX_STD, RAVEN_RX_ASPECT, RAVEN_RX_DIAG, RAVEN_RX_ABOUT, RAVEN_RX_COUNT
 };
 
 /* Load mod/assets/raven_logo.rgba (NC01). 0 ok; without it the header draws the name as text. */

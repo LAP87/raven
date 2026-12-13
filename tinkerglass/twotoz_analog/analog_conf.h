@@ -72,7 +72,7 @@ typedef struct {
     int channel;    /* 0..7 (0 default: A1 = 5865) */
     int freq;       /* MHz */
     int locked;     /* 1 once a user has picked/tuned a channel */
-    int rf_assist;  /* 1 search-hold + slow dc-cal on, 0 stock */
+    int rf_assist;  /* always 1: search hold + slow DC estimate (the "RF mode" choice is gone) */
     int std;        /* 0 auto, 1 ntsc, 2 pal */
     int scan_all;   /* 0 common (A/B/E/F/R), 1 all (A..H) */
     int aspect;     /* 0 Auto, 1 4:3, 2 16:9 */
@@ -264,7 +264,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     else c->freq = RK_BAND_FREQ[c->band][c->channel];
     c->locked = rk_kv_int(text, "locked", 0) ? 1 : 0;
 
-    c->rf_assist = rk_kv_int(text, "rf_assist", 1) ? 1 : 0;
+    c->rf_assist = 1;   /* a saved rf_assist=0 (old "RF mode: Stock") no longer applies */
     const char *st = rk_kv_find(text, "std");
     if (st && !strncmp(st, "pal", 3)) c->std = 2;
     else if (st && !strncmp(st, "ntsc", 4)) c->std = 1;
