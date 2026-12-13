@@ -475,6 +475,22 @@ void raven_draw_leave(tg_ui *ui)
     hint(ui, x, y + h - 76, w, "OK leave   BACK stay");
 }
 
+void raven_draw_message(tg_ui *ui, const char *title, const char *text)
+{
+    raven_clear(ui);
+    int tw = tg_ui_text_width(ui, TG_FONT_TITLE, title ? title : "");
+    int bw = text && *text ? tg_ui_text_width(ui, TG_FONT_BODY, text) : 0;
+    int w = (tw > bw ? tw : bw) + 96;
+    if (w < 720) w = 720;
+    if (w > TG_UI_W - 80) w = TG_UI_W - 80;
+    int h = text && *text ? 300 : 230, x = (TG_UI_W - w) / 2, y = (TG_UI_H - h) / 2;
+    card(ui, x, y, w, h);
+    draw_logo(ui, x + 40, y + 34, 64);
+    tg_ui_rect(ui, x + 26, y + 134, 6, 52, 3, RV_RED);
+    tg_ui_text(ui, TG_FONT_TITLE, x + 48, y + 124, title ? title : "", RV_TEXT);
+    if (text && *text) tg_ui_text(ui, TG_FONT_BODY, x + 48, y + 200, text, RV_MUTED);
+}
+
 /* ---- channel grid -------------------------------------------------------------------- */
 static int scan_dbm(const raven_model *m, int band, int ch, int *video)
 {

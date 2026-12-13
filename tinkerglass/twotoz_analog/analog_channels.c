@@ -15,6 +15,7 @@
 
 #include "analog_conf.h"
 #include "tg_ui.h"
+#include "ui/raven_ui.h"
 
 #include <poll.h>
 #include <stdio.h>
@@ -100,7 +101,7 @@ static int wait_daemon_ready(tg_ui *ui)
                 shown_s = s;
                 char msg[96];
                 snprintf(msg, sizeof msg, "Loading Sparrow2 & starting receiver... %d s", s);
-                tg_ui_message(ui, "Raven", msg);
+                raven_draw_message(ui, "Raven", msg);
                 tg_ui_present(ui);
             }
             int k = tg_ui_key(ui, 150);
