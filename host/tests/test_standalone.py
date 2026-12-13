@@ -91,3 +91,12 @@ def test_notices_credit_tinkerglass():
     assert "8c953eb6a14f29b9207f0d7c7c7efb659fb37fd5" in n
     assert "toolya — https://toolya.dev" in n
     assert "Zuim" in n
+
+
+def test_uninstall_checks_before_it_changes_anything():
+    """No half uninstall: SELinux and the /vendor remount are checked before the session stops."""
+    src = (REPO / "standalone" / "runtime" / "tgd" / "install.c").read_text(encoding="utf-8")
+    body = src[src.index("int cmd_uninstall(int purge) {"):]
+    assert body.index("uninstall_possible()") < body.index("tgd_session_stop(")
+    pre = src[src.index("static int uninstall_possible(void)"):src.index("int cmd_uninstall(int purge) {")]
+    assert "/sys/fs/selinux/enforce" in pre and "nothing was changed" in pre

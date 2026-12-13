@@ -356,7 +356,32 @@ int cmd_rollback(void) {
     return ro_fail;
 }
 
+/* What uninstall needs, checked before it changes anything: a half uninstall (session
+ * stopped, boot start gone, files still there) is what tinkerglass 0.3.0 left behind on an
+ * enforcing kernel, with only "uninstall incomplete" to say so. 0, or tgd_fail's 1. */
+static int uninstall_possible(void) {
+    char e[4] = "";
+    int fd = open("/sys/fs/selinux/enforce", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) { if (read(fd, e, 1) < 0) e[0] = 0; close(fd); }
+    if (e[0] == '1')
+        return tgd_fail("SELinux is enforcing, nothing was changed: the web flasher makes it permissive "
+                        "when it connects (until the next restart); connect with it and remove Raven there");
+    char root[TGC_PATH_MAX], rc[TGC_PATH_MAX];
+    vendor_root(root, sizeof root);
+    tgc_path(rc, sizeof rc, TG_PATH_BOOT_RC);
+    if (tgc_exists(root) || tgc_exists(rc)) {
+        if (plat_remount(TG_PATH_VENDOR_MOUNT, 1) < 0) {
+            vendor_ro_real();
+            return tgd_fail("cannot remount /vendor read-write, nothing was changed");
+        }
+        if (vendor_ro_real() < 0) return tgd_fail("/vendor is NOT read-only after the write check, nothing else was changed");
+    }
+    return 0;
+}
+
 int cmd_uninstall(int purge) {
+    int pre = uninstall_possible();
+    if (pre) return pre;
     if (tgd_session_stop(TGD_STOP_WAIT_MS) < 0) return tgd_fail("session did not stop");
     char st[32];
     plat_service_state(TG_INIT_UI_SERVICE, st, sizeof st);
