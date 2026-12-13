@@ -40,9 +40,22 @@ def load_image(path: Path, rows: int = 240, cols: int = 720) -> np.ndarray:
     return np.asarray(im.resize((cols, rows), Image.LANCZOS), dtype=np.float64) / 255.0
 
 
-def ntsc(rgb: np.ndarray, n_fields: int = FIELDS) -> np.ndarray:
+def _lowpass_rows(p: np.ndarray, mhz: float, cols_per_us: float) -> np.ndarray:
+    """Each row through a Gaussian with its -3 dB point at mhz."""
+    sigma = cols_per_us / (2 * math.pi * mhz / 1.1774)
+    k = np.arange(-int(4 * sigma) - 1, int(4 * sigma) + 2)
+    g = np.exp(-0.5 * (k / sigma) ** 2)
+    g /= g.sum()
+    pad = len(k) // 2
+    q = np.pad(p, ((0, 0), (pad, pad)), mode="edge")
+    return np.stack([np.convolve(row, g, mode="valid") for row in q])
+
+
+def ntsc(rgb: np.ndarray, n_fields: int = FIELDS, chroma_mhz: float | None = None) -> np.ndarray:
     """NTSC composite of a still picture, in neon_regress.composite's scale and conventions
-    (7.5 IRE setup, 20 IRE burst at 180 degrees, chroma |C| cos(w t + atan2(V, U)))."""
+    (7.5 IRE setup, 20 IRE burst at 180 degrees, chroma |C| cos(w t + atan2(V, U))).
+    chroma_mhz: U and V low-passed to that -3 dB bandwidth first (Gaussian), as an encoder does
+    (SMPTE 170M: 1.3 MHz); None leaves them at the picture's full bandwidth."""
     fs = nr.FS
     line_hz, lines = 15734.2657, 262
     nom = fs / line_hz
@@ -51,6 +64,8 @@ def ntsc(rgb: np.ndarray, n_fields: int = FIELDS) -> np.ndarray:
     r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
     y = 0.299 * r + 0.587 * g + 0.114 * b
     u, v = 0.492 * (b - y), 0.877 * (r - y)
+    if chroma_mhz:
+        u, v = (_lowpass_rows(p, chroma_mhz, rgb.shape[1] / 52.6) for p in (u, v))
     luma = nr.BLANK + (7.5 + 92.5 * y) * nr.IRE
     camp = 92.5 * np.hypot(u, v) * nr.IRE
     cph = np.arctan2(v, u)
@@ -149,9 +164,9 @@ def ntsc_interlaced(frame: np.ndarray, n_fields: int = FIELDS) -> np.ndarray:
     return bb
 
 
-def field_shifts(exe: Path, fm8: Path, dump: Path) -> tuple[dict, list[int]]:
-    """Decode -> (rows as decode() gives them, the vshift of every field)"""
-    r = subprocess.run([str(exe), f"in={fm8}", "std=ntsc", f"dump={dump}"],
+def field_shifts(exe: Path, fm8: Path, dump: Path, *args: str) -> tuple[dict, list[int]]:
+    """Decode -> (luma rows {(field, row): uint8 array}, the vshift of every field)"""
+    r = subprocess.run([str(exe), f"in={fm8}", "std=ntsc", f"dump={dump}", *args],
                        capture_output=True, text=True, timeout=600)
     if r.returncode:
         raise RuntimeError(r.stderr)
@@ -205,15 +220,33 @@ def score(ref: dict, got: dict) -> tuple[float, float]:
     return psnr(ey, ny), psnr(ec, nc)
 
 
-def truth(rgb: np.ndarray) -> dict:
+def truth(rgb: np.ndarray, shift: float = 0.0) -> dict:
     """The source picture at the decoder's 640 pixel positions (9.75 us + x 52.4 / 640 us; the
-    composite's active line is 9.4 .. 62.0 us) as BT.709 limited-range Y, Cb, Cr floats per row."""
+    composite's active line is 9.4 .. 62.0 us) as BT.709 limited-range Y, Cb, Cr floats per row.
+    shift: the decoder's delay in pixels (align())."""
     r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
     y = 0.2126 * r + 0.7152 * g + 0.0722 * b
     planes = (16 + 219 * y, 128 + 224 * (b - y) / 1.8556, 128 + 224 * (r - y) / 1.5748)
     cols = rgb.shape[1]
-    xs = (9.75 + np.arange(640) * 52.4 / 640 - 9.4) / 52.6 * (cols - 1)
+    xs = (9.75 + (np.arange(640) - shift) * 52.4 / 640 - 9.4) / 52.6 * (cols - 1)
     return {row: tuple(np.interp(xs, np.arange(cols), p[row]) for p in planes) for row in range(rgb.shape[0])}
+
+
+def align(rgb: np.ndarray, got: dict) -> float:
+    """The decode's horizontal delay against truth(), in pixels: the shift that fits it best (the
+    input low-pass and the sync slicer put the picture about a pixel right). Every mode is scored
+    with the same shift; unaligned, the score charges a constant offset to every sharp edge."""
+    rows = [k for k in got if k[0] >= SETTLE]
+    best = None
+    for shift in np.arange(-2.0, 2.01, 0.05):
+        tru = truth(rgb, float(shift))
+        a = np.concatenate([got[k][0].astype(np.float64)[16:-16] for k in rows if k[1] in tru])
+        t = np.concatenate([tru[k[1]][0][16:-16] for k in rows if k[1] in tru])
+        g, o = np.polyfit(a, t, 1)
+        e = float(np.mean((a * g + o - t) ** 2))
+        if best is None or e < best[0]:
+            best = (e, float(shift))
+    return best[1]
 
 
 def fit(ref: dict, got: dict) -> list[tuple[float, float]]:
@@ -262,7 +295,7 @@ def run(image: Path, cnrs: list[float], png: Path | None, levels: list[int]) -> 
     clean = tmp / "clean.fm8"
     nr.to_fm_s8(bb).view(np.uint8).tofile(clean)
     ref, _ = decode(exe, clean, tmp / "ref.bin", "pq=0")
-    tru = truth(rgb)
+    tru = truth(rgb, align(rgb, ref))
     cal = fit(tru, ref)
     results = []
     for cnr in cnrs:

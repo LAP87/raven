@@ -1129,6 +1129,59 @@ static void rk_pq_vertical_y(uint8_t *y, const struct rk_line_rec *r, int level)
     g_pq_y.valid = r->valid;
 }
 
+/* Picture Auto: luma without the notch. rk_fx_comb's luma is (2 raw + prev + next) / 4 at half a
+ * subcarrier cycle, cos^2(pi f / 2 fsc): 0.15 left at 2.7 MHz. Instead take the filtered colour
+ * (u, v after the horizontal and vertical filters), modulate it back onto this line's own
+ * subcarrier (the burst-locked carrier rk_fx_chroma demodulated with, so line timing jitter
+ * cancels) and subtract it: luma keeps its full band where there is no colour, and loses only
+ * what the colour filters take for colour. ccol = raw - luma, so luma + ccol - colour.
+ * u, v come from u = ccol r_u (r_u = g cos, Q12), low-passed: (A g / 2) cos phi, so the colour
+ * is 2 (u r_u + v r_v) / g^2 with g^2 4096^2 = bc2^2 + bs2^2. vneg: v is the right way up for
+ * PAL, this line's carrier wants it back. */
+static void rk_pq_luma_detail(int16_t *ycol, const int16_t *ccol, const int16_t *cc, const int16_t *cs,
+                              int16_t bc2, int16_t bs2, const int32_t *ucol, const int32_t *vcol, int vneg,
+                              int level)
+{
+    /* FM noise rises with frequency and the notch took the most of it: the detail comes back
+     * in full on a clean field and fades out by half the level range */
+    const int32_t keep = level >= RK_PQ_ONE / 2 ? 0 : (RK_PQ_ONE / 2 - level) * 2;   /* of 256 */
+    const int64_t g2 = (int64_t)bc2 * bc2 + (int64_t)bs2 * bs2;
+    /* In 16 x 16 bits: the carrier normalised per line, n = r 2^24 / g^2 (|n| < 2^15 needs
+     * g > 512: a weaker burst keeps the notch), u and v / 4; colour = (u n_u + v n_v) / 2^9. */
+    if (!keep || g2 < 263169) return;
+    const int16_t bn = (int16_t)(((int64_t)bc2 << 24) / g2), sn = (int16_t)(((int64_t)bs2 << 24) / g2);
+    const int16_t vs = vneg ? -1 : 1;
+    int x = 0;
+#if RK_NEON
+    const int16x8_t vk = vdupq_n_s16((int16_t)keep);
+    for (; x + 8 <= CVBS_OUT_W; x += 8) {
+        const int16x8_t c = vld1q_s16(cc + x), s = vld1q_s16(cs + x);
+        const int16x8_t nu = vcombine_s16(vrshrn_n_s32(vmlal_n_s16(vmull_n_s16(vget_low_s16(c), bn), vget_low_s16(s), sn), 14),
+                                          vrshrn_n_s32(vmlal_high_n_s16(vmull_high_n_s16(c, bn), s, sn), 14));
+        const int16x8_t nv = vcombine_s16(vrshrn_n_s32(vmlsl_n_s16(vmull_n_s16(vget_low_s16(c), sn), vget_low_s16(s), bn), 14),
+                                          vrshrn_n_s32(vmlsl_high_n_s16(vmull_high_n_s16(c, sn), s, bn), 14));
+        const int16x8_t u = vcombine_s16(vrshrn_n_s32(vld1q_s32(ucol + x), 2), vrshrn_n_s32(vld1q_s32(ucol + x + 4), 2));
+        int16x8_t v = vcombine_s16(vrshrn_n_s32(vld1q_s32(vcol + x), 2), vrshrn_n_s32(vld1q_s32(vcol + x + 4), 2));
+        if (vneg) v = vnegq_s16(v);
+        const int16x8_t col = vcombine_s16(vqrshrn_n_s32(vmlal_s16(vmull_s16(vget_low_s16(u), vget_low_s16(nu)), vget_low_s16(v), vget_low_s16(nv)), 9),
+                                           vqrshrn_n_s32(vmlal_high_s16(vmull_high_s16(u, nu), v, nv), 9));
+        const int16x8_t k = vld1q_s16(ccol + x), y = vld1q_s16(ycol + x);
+        const int32x4_t dl = vrshrq_n_s32(vmulq_s32(vsubl_s16(vget_low_s16(k), vget_low_s16(col)), vmovl_s16(vget_low_s16(vk))), 8);
+        const int32x4_t dh = vrshrq_n_s32(vmulq_s32(vsubl_high_s16(k, col), vmovl_high_s16(vk)), 8);
+        vst1q_s16(ycol + x, vcombine_s16(vqmovn_s32(vaddw_s16(dl, vget_low_s16(y))), vqmovn_s32(vaddw_high_s16(dh, y))));
+    }
+#endif
+    for (; x < CVBS_OUT_W; x++) {
+        const int16_t nu = (int16_t)((cc[x] * bn + cs[x] * sn + 8192) >> 14);
+        const int16_t nv = (int16_t)((cc[x] * sn - cs[x] * bn + 8192) >> 14);
+        const int16_t u = (int16_t)((ucol[x] + 2) >> 2), v = (int16_t)(vs * (int16_t)((vcol[x] + 2) >> 2));
+        int32_t col = (u * nu + v * nv + 256) >> 9;
+        col = col > 32767 ? 32767 : col < -32768 ? -32768 : col;
+        const int32_t y = ycol[x] + (((ccol[x] - col) * keep + 128) >> 8);
+        ycol[x] = (int16_t)(y > 32767 ? 32767 : y < -32768 ? -32768 : y);
+    }
+}
+
 static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, int nv12, uint8_t *ny, uint8_t *nuv)
 {
     static int16_t lbuf[RK_FX_WARM + 2048 + 2], xbuf[RK_FX_WARM + 2048 + 2];
@@ -1360,9 +1413,9 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
         inv *= 1.0f / (1.0f - RK_ACC_SETUP);
     }
     rk_fx_comb(lb, i0, f0, ip, fp, in, fn, blank, cc == TX.c, ycol, ccol);
-    /* picture: the level's luma low-pass, and the colour it leaves (grey: no chroma at all) */
+    /* picture: the colour the level leaves (grey: no chroma at all); its luma low-pass below,
+     * after the luma detail is back */
     const int pq_sat = rk_pq_sat();
-    if (pq_level) rk_pq_luma(ycol, pq_level);
     if (!pq_sat) use_chroma = 0;
     struct rk_fx_mat m;
     /* cvbs_acc: the ACC gain and the calibration go into the matrix (its shift has the room) */
@@ -1391,6 +1444,7 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
                 for (int x = 0; x < CVBS_OUT_W; x++) vcol[x] = -vcol[x];
             rk_pq_chroma(ucol, vcol, pq_level);
             rk_pq_chroma_vertical(ucol, vcol, r, pq_level, inv);
+            rk_pq_luma_detail(ycol, ccol, cc, cs, (int16_t)bc2, (int16_t)bs2, ucol, vcol, pal_vneg, pq_level);
         } else {
             int32_t uf = 0, vf = 0;
             const int32_t vs = pal_vneg ? -1 : 1;
@@ -1402,6 +1456,7 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
             }
         }
     }
+    if (pq_level) rk_pq_luma(ycol, pq_level);
     rk_fx_yuv(ycol, use_chroma ? ucol : 0, use_chroma ? vcol : 0, &m, y8, cb8, cr8);
     rk_pq_vertical_y(y8, r, pq_level);
     if (nv12) {

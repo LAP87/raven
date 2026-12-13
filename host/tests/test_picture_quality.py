@@ -22,14 +22,15 @@ def bench(tmp_path_factory):
     clean = tmp / "clean.fm8"
     nr.to_fm_s8(bb).view(np.uint8).tofile(clean)
     ref, _ = pb.decode(exe, clean, tmp / "ref.bin", "pq=0")
-    tru = pb.truth(rgb)
+    shift = pb.align(rgb, ref)
+    tru = pb.truth(rgb, shift)
     cal = pb.fit(tru, ref)
     inputs = {}
     for cnr in (40, 24, 16, 10):
         f = tmp / f"cnr{cnr}.fm8"
         nr.through_channel(bb, cnr, seed=7).view(np.uint8).tofile(f)
         inputs[cnr] = f
-    return {"exe": exe, "tmp": tmp, "truth": tru, "cal": cal, "inputs": inputs}
+    return {"exe": exe, "tmp": tmp, "truth": tru, "cal": cal, "inputs": inputs, "shift": shift}
 
 
 def run(bench, cnr, *args):
@@ -165,3 +166,27 @@ def test_interlaced_fields_land_on_the_same_height_after_the_parity_shift(bench,
 def test_a_progressive_source_gets_no_parity_shift(bench):
     _, shifts = pb.field_shifts(bench["exe"], bench["inputs"][40], bench["tmp"] / "p.bin")
     assert set(shifts) == {0}
+
+
+def _hresponse(bench, k, *args):
+    """A grey sine of k cycles per active line, clean: the decoded luma amplitude over the
+    source's (truth() at the decoder's own delay)."""
+    c = np.arange(720)
+    rgb = np.repeat(np.repeat((0.5 + 0.3 * np.sin(2 * np.pi * k * c / 720))[None, :], 240, 0)[..., None], 3, 2)
+    f = bench["tmp"] / f"sine{k}.fm8"
+    nr.to_fm_s8(pb.ntsc(rgb, 6)).view(np.uint8).tofile(f)
+    got, _ = pb.decode(bench["exe"], f, bench["tmp"] / "sine.bin", *args)
+    tru = pb.truth(rgb, bench["shift"])
+    ty = np.mean([tru[r][0] for r in range(40, 200)], 0)[40:600]
+    gy = np.mean([got[key][0].astype(float) for key in got if key[0] >= 3 and 40 <= key[1] < 200], 0)[40:600]
+    return np.std(gy) / np.std(ty)
+
+
+def test_auto_keeps_the_luma_detail_the_notch_took(bench):
+    """docs/PICTURE-PLAN.md: Sharp's luma is a notch at the subcarrier (cos^2: 0.31 at 2.5 MHz);
+    Auto subtracts the burst-locked colour instead and keeps the luma band on a clean field."""
+    sharp, auto = _hresponse(bench, 130, "pq=0"), _hresponse(bench, 130, "pq=1")
+    assert sharp < 0.4
+    assert auto > 0.9
+    # at the subcarrier itself luma is still taken for colour (no dot crawl)
+    assert _hresponse(bench, 190, "pq=1") < 0.2

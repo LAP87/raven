@@ -148,8 +148,36 @@ decoder and both scalers, 1440 wide; contrast left per frequency, against 20 cyc
 A soft edge across the two fields: 0.46 rows apart as decoded, 0.04 after the shift (0.53 /
 0.03 at 10 dB CNR); a progressive source gets no shift (`test_picture_quality.py`).
 
-Horizontal detail is limited before the scaler: luma is `(2 raw + prev + next) / 4` at half a
-subcarrier cycle (a notch, cos^2(pi f / 2 fsc)): 0.15 contrast at 2.7 MHz, 0.02 at 3.8 MHz.
+## Luma detail in Auto (v0.1.05)
+
+Horizontal detail was lost in the decoder, not the scaler: luma is `(2 raw + prev + next) / 4`
+at half a subcarrier cycle, a notch with cos^2(pi f / 2 fsc): 0.31 left at 2.5 MHz, 0.06 at
+3 MHz. In Auto the decoder now takes the colour it has already filtered (u, v after the
+horizontal and vertical chroma filters), modulates it back onto the line's own burst-locked
+carrier (the one it demodulated with, so line timing jitter cancels) and subtracts that from
+the composite (`rk_pq_luma_detail`): luma keeps its band where there is no colour and loses only
+what the colour filters take for colour (the subcarrier itself stays out: no dot crawl). FM
+noise rises with frequency and the notch removed most of it, so the detail fades out over the
+first half of the level range, ahead of the luma low-pass. 16 x 16-bit NEON, the same integer
+steps in C. Sharp stays the v0.1.02 decoder; a weak burst (g < 512) keeps the notch.
+
+Clean grey sine, luma amplitude against the source: 2.5 MHz Sharp 0.31, Auto 1.15; 3.0 MHz 0.06
+and 0.52; at the subcarrier both ~0.
+
+The bench now scores against the source shifted by the decoder's own delay (`align()`: 1.05
+pixels, the input low-pass and the slicer): unaligned, PSNR charged that constant offset to
+every sharp edge and favoured the notch. Same photo, aligned (luma / colour PSNR, dB):
+
+| CNR | Sharp | Auto before | Auto now |
+|---|---|---|---|
+| clean | 37.99 / 33.90 | 38.52 / 39.77 | 39.07 / 39.77 |
+| 30 | | 35.42 / 37.05 | 35.48 / 37.05 |
+| 24 | 33.24 / 28.63 | 34.85 / 36.18 | 34.85 / 36.18 |
+| 16 | 28.10 / 22.02 | 33.60 / 32.25 | 33.60 / 32.25 |
+| 10 | 22.71 / 16.96 | 30.91 / 24.55 | 30.91 / 24.55 |
+
+End to end through the scaler (1440 wide, Auto), contrast at 140 cycles per picture width
+(2.7 MHz): 0.16 -> 0.77.
 
 ## On the goggles (to do)
 
