@@ -171,7 +171,8 @@ def test_two_or_more_decode_workers_give_the_same_rows(tmp_path, pq):
     """docs/NEON-AUDIT.md, "Two decode workers": the workers decode the fronts of different lines at
     once and the backs in line order; every row, in every picture mode (Auto's level comes from the
     fields before, finished by the first line of each field), equals the decode on one thread,
-    across uneven blocks and gaps, on clean, noisy and colourless inputs."""
+    across uneven blocks and gaps, on clean, noisy and colourless inputs; also with the field ends
+    queued behind each field's last line (no drain), each after its field's lines."""
     exe = nr.build_host(tmp_path)
     for case in nr.make_cases():
         path = _case_file(tmp_path, case)
@@ -180,7 +181,9 @@ def test_two_or_more_decode_workers_give_the_same_rows(tmp_path, pq):
             ref = nr.run_local(exe, case, base, path)
             assert ref["fields"]
             for plan in ({"async": 2, "workers": 1}, {"async": 2, "workers": 2, "blk": 4000, "split": 5},
-                         {"async": 2, "workers": 3, "blk": 701, "ring": 160}, {"async": 1, "blk": 700}):
+                         {"async": 2, "workers": 3, "blk": 701, "ring": 160}, {"async": 1, "blk": 700},
+                         {"async": 2, "workers": 2, "fieldend": 1, "blk": 4000, "split": 7},
+                         {"async": 2, "workers": 1, "fieldend": 1}):
                 got = nr.run_local(exe, case, {**base, **plan}, path)
                 assert got["fields"] == ref["fields"], (case.name, pq, plan, extra)
                 assert got["nv12"] == ref["nv12"], (case.name, pq, plan, extra)

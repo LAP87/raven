@@ -253,7 +253,7 @@ def golden_key(case: Case, plan: dict) -> str:
 
 def args_for(case: Case, plan: dict, path: str) -> list[str]:
     a = [f"in={path}", f"color={case.color}", f"std={case.std}", f"split={plan['split']}"]
-    for k in ("gaps", "repeat", "blk", "ring", "async", "workers", "pq", "out", "dump", "edges", "lead"):
+    for k in ("gaps", "repeat", "blk", "ring", "async", "workers", "fieldend", "pq", "out", "dump", "edges", "lead"):
         if plan.get(k):
             a.append(f"{k}={plan[k]}")
     # async: #6/#11 1 queued decode, 2 decode threads (workers=N); pq: 1 Auto, 2 Rescue; out=nv12: Phase B, the decoder

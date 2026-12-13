@@ -110,6 +110,17 @@ static void field_check(const struct rk_cvbs_line *l)
     g_field_vshift = l->vshift;
 }
 
+/* fieldend=1 (with async=2): field ends come through rk_cvbs_set_field_end, on the decode
+ * workers, instead of the drain. Each must come after every line of its field and before any line
+ * of the next (else exit 3); the field is emitted there, so the output equals the drain's. */
+static unsigned g_fe_bad, g_fe_count;
+static void field_end_cb(const struct rk_cvbs_field_end *f)
+{
+    g_fe_count++;
+    if (g_last_field != ~0u && (int32_t)(g_last_field - f->frames_completed) >= 0) g_fe_bad++;
+    emit_field();
+}
+
 /* out=nv12: the decoder writes into this field's rows (runs before line_sink for the line) */
 static int nv12_target(const struct rk_cvbs_line *l, uint8_t **y, uint8_t **uv)
 {
@@ -211,7 +222,7 @@ static uint64_t g_run_ns[MAX_JOBS];
 int main(int argc, char **argv)
 {
     const char *in = NULL, *std = "auto";
-    int color = 1, repeat = 1, async = 0, workers = 1;
+    int color = 1, repeat = 1, async = 0, workers = 1, fieldend = 0;
     uint32_t blk = 32736u, ring = 48u, split = 0;
 #if HAVE_DECODE_THREAD
     pthread_t worker[MAX_WORKERS];
@@ -231,6 +242,7 @@ int main(int argc, char **argv)
         else if (!strncmp(a, "repeat=", 7)) repeat = atoi(a + 7);
         else if (!strncmp(a, "async=", 6)) async = atoi(a + 6);  /* decode: 0 inline, 1 queued, 2 thread */
         else if (!strncmp(a, "workers=", 8)) workers = atoi(a + 8);   /* async=2: decode threads */
+        else if (!strncmp(a, "fieldend=", 9)) fieldend = atoi(a + 9);  /* async=2: field-end records */
         else if (!strncmp(a, "out=", 4)) g_out_nv12 = !strcmp(a + 4, "nv12");
         else if (!strncmp(a, "blk=", 4)) blk = (uint32_t)strtoul(a + 4, NULL, 10);
         else if (!strncmp(a, "ring=", 5)) ring = (uint32_t)strtoul(a + 5, NULL, 10);
@@ -306,6 +318,7 @@ int main(int argc, char **argv)
                 if (workers < 1) workers = 1;
                 if (workers > MAX_WORKERS) workers = MAX_WORKERS;
                 rk_cvbs_decode_async(2, lq_wait, lq_wake);
+                if (fieldend) rk_cvbs_set_field_end(field_end_cb);
                 for (int k = 0; k < workers; k++) pthread_create(&worker[k], 0, lq_worker, 0);
                 worker_up = workers;
             }
@@ -392,5 +405,9 @@ int main(int argc, char **argv)
     free(buf);
     if (g_dump) fclose(g_dump);
     if (g_edges) fclose(g_edges);
+    if (fieldend && async == 2 && (g_fe_bad || !g_fe_count)) {
+        fprintf(stderr, "field ends: %u, out of order: %u\n", g_fe_count, g_fe_bad);
+        return 3;
+    }
     return 0;
 }
