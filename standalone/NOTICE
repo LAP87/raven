@@ -46,5 +46,9 @@ itself based on natartos' hook_bitmap (Copyright (c) 2026 grom-labs). Its pictur
 runtime/core/assets/raven_background.jpg, is RAVEN's logo over a photo by michasager on Pixabay,
 free for use under the Pixabay Content License.
 
+runtime/core/sounds/sounds.c is derived from tinkerglass' mods/sounds (v1.2.0, tinkerglass
+8c953eb, Copyright Zuim and contributors), cut down to its "Bubble" set; runtime/core/sounds/
+patterns.h is tinkerglass' unchanged.
+
 The UI fonts (runtime/lib/ui/font) are Atkinson Hyperlegible, SIL Open Font License 1.1
 (runtime/lib/ui/font/OFL.txt).
