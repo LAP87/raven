@@ -1315,13 +1315,19 @@ static void rk_pq_luma_detail(int16_t *ycol, const int16_t *ccol, const int16_t 
  * the colour killer and PAL switch, the black level, the burst rotation of the filtered p, q
  * into u, v (the filters are linear, so rotating after them is the same up to rounding), the
  * vertical filters, the matrix and the row. */
-struct rk_front {
+/* The front's working memory (one per worker; the back never reads it). */
+struct rk_front_scratch {
     int16_t lbuf[RK_FX_WARM + 2048 + 2], xbuf[RK_FX_WARM + 2048 + 2];
     uint8_t bbuf[RK_FX_WARM + 2048];
+    int16_t ti0[CVBS_OUT_W], tip[CVBS_OUT_W], tin[CVBS_OUT_W];
+    int16_t tf0[CVBS_OUT_W], tfp[CVBS_OUT_W], tfn[CVBS_OUT_W];
+};
+
+/* What the front leaves for the back (one per line of a worker's batch). */
+struct rk_front {
     int16_t ya[CVBS_OUT_W], ccol[CVBS_OUT_W];       /* comb luma (blank not yet taken off), chroma */
     int32_t cp[CVBS_OUT_W], cq[CVBS_OUT_W];         /* chroma x cos / x sin, low-passed */
-    int16_t ti0[CVBS_OUT_W], tip[CVBS_OUT_W], tin[CVBS_OUT_W];
-    int16_t tf0[CVBS_OUT_W], tfp[CVBS_OUT_W], tfn[CVBS_OUT_W], tc[CVBS_OUT_W], ts[CVBS_OUT_W];
+    int16_t tc[CVBS_OUT_W], ts[CVBS_OUT_W];         /* the subcarrier of a short line (cc / cs) */
     const int16_t *cc, *cs;                         /* the subcarrier at each pixel (TX or tc/ts) */
     float blank_f, inv;                             /* the line's own levels (C2) */
     float noise;                                    /* the sync tip's noise / span^2, or < 0 */
@@ -1333,7 +1339,13 @@ struct rk_front {
 };
 
 #define RK_DECODE_WORKERS_MAX 4
-static struct rk_front g_front[RK_DECODE_WORKERS_MAX];
+/* Latency (2026-12-13): a worker takes up to RK_DECODE_BATCH queued lines at once, runs their
+ * fronts, waits for its turn once and runs their backs. One line at a time cost a sleep and a
+ * wake per line (~7,500 switches/s a worker on the goggles' A53s): two workers decoded slower
+ * than one. ~10 KB a line: 8 lines x 4 workers ~330 KB. */
+#define RK_DECODE_BATCH 8
+static struct rk_front g_front[RK_DECODE_WORKERS_MAX][RK_DECODE_BATCH];
+static struct rk_front_scratch g_scratch[RK_DECODE_WORKERS_MAX];
 
 /* p, q = c x cos, c x sin of the subcarrier at each pixel (Q12 x Q14 >> 14) */
 static void rk_fx_chroma_pq(const int16_t *cc, const int16_t *cs, const int16_t *ccol, int32_t *cp, int32_t *cq)
@@ -1394,10 +1406,10 @@ static void rk_fx_unblank(const int16_t *ya, int32_t blank, int16_t *ycol)
     }
 }
 
-static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, int level)
+static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struct rk_front_scratch *s, int level)
 {
-    int16_t *lbuf = f->lbuf, *xbuf = f->xbuf;
-    uint8_t *bbuf = f->bbuf;
+    int16_t *lbuf = s->lbuf, *xbuf = s->xbuf;
+    uint8_t *bbuf = s->bbuf;
     const int is_pal = r->is_pal;
     const int n = r->line_len;
     const float fs = (float)r->sample_rate_hz;
@@ -1578,7 +1590,7 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, int l
         const float w_sc = TWO_PI_F * fsc / fs;
         const float act_start = (is_pal ? 10.6f : 9.75f) * us_to_s;
         const float step = ((is_pal ? 52.0f : 52.4f) * us_to_s) / (float)CVBS_OUT_W;
-        int16_t *ti0 = f->ti0, *tip = f->tip, *tin = f->tin, *tf0 = f->tf0, *tfp = f->tfp, *tfn = f->tfn;
+        int16_t *ti0 = s->ti0, *tip = s->tip, *tin = s->tin, *tf0 = s->tf0, *tfp = s->tfp, *tfn = s->tfn;
         for (int x = 0; x < CVBS_OUT_W; x++) {
             float fpos = act_start + (float)x * step;
             if (fpos < (float)sc_margin) fpos = (float)sc_margin;
@@ -1761,12 +1773,13 @@ static void rk_lq_sleep(uint32_t *word, uint32_t seen, int *count)
 static uint64_t (*g_now_us)(void);
 void rk_cvbs_set_clock(uint64_t (*now_us)(void)) { g_now_us = now_us; }
 
-/* After line n: the time since the line before, if the workers had more queued since then. */
-static void rk_lq_rate(uint32_t n)
+/* After line n, the last of lines decoded since the call before: the time per line since then,
+ * if the workers had more queued since then. */
+static void rk_lq_rate(uint32_t n, uint32_t lines)
 {
     const uint64_t t = g_now_us();
     if (g_lq.done_busy && g_lq.done_us && t > g_lq.done_us) {
-        uint64_t ns = (t - g_lq.done_us) * 1000u;
+        uint64_t ns = (t - g_lq.done_us) * 1000u / (lines ? lines : 1u);
         if (ns > 1000000u) ns = 1000000u;                  /* a stall counts as 1 ms */
         const uint32_t old = __atomic_load_n(&g_lq.line_ns, __ATOMIC_RELAXED);
         const uint32_t v = old ? (uint32_t)((int64_t)old + ((int64_t)ns - (int64_t)old) / 16) : (uint32_t)ns;
@@ -1776,16 +1789,28 @@ static void rk_lq_rate(uint32_t n)
     g_lq.done_busy = __atomic_load_n(&g_lq.w, __ATOMIC_SEQ_CST) - (n + 1u) > 0u;
 }
 
-static void rk_lq_done(uint32_t n, const uint32_t *field)
+static void rk_lq_wake_r(void)
 {
-    if (field && g_now_us) rk_lq_rate(n);
+    if (g_lq.mode == 2)
+        for (int k = __atomic_load_n(&g_lq.waiting_r, __ATOMIC_SEQ_CST); k > 0; k--) g_lq.wake(&g_lq.r);
+}
+
+/* Line n decoded; rate_lines > 0: measure the rate over that many lines; wake: let the sleepers
+ * on r look again (a batch wakes once, after its last back). */
+static void rk_lq_done_n(uint32_t n, const uint32_t *field, uint32_t rate_lines, int wake)
+{
+    if (field && rate_lines && g_now_us) rk_lq_rate(n, rate_lines);
     if (field) {
         __atomic_store_n(&g_lq.bfield, *field, __ATOMIC_RELAXED);
         __atomic_store_n(&g_lq.bseen, 1, __ATOMIC_RELAXED);
     }
     __atomic_store_n(&g_lq.r, n + 1u, __ATOMIC_SEQ_CST);
-    if (g_lq.mode == 2)
-        for (int k = __atomic_load_n(&g_lq.waiting_r, __ATOMIC_SEQ_CST); k > 0; k--) g_lq.wake(&g_lq.r);
+    if (wake) rk_lq_wake_r();
+}
+
+static void rk_lq_done(uint32_t n, const uint32_t *field)
+{
+    rk_lq_done_n(n, field, 1u, 1);
 }
 
 /* Queued line n, decoded on this thread with front f: its front as soon as its field's level is
@@ -1822,7 +1847,7 @@ static void rk_lq_decode(uint32_t n, struct rk_front *f, int on_sync_thread)
         }
     }
     uint64_t t = rk_tick();
-    rk_line_front(rec, f, rk_pq_level_for(field));
+    rk_line_front(rec, f, &g_scratch[0], rk_pq_level_for(field));
     uint64_t front = rk_tick() - t;
     if (g_lq.mode == 2) {
         for (;;) {
@@ -1839,7 +1864,7 @@ static void rk_lq_run_one(void)
 {
     const uint32_t r = __atomic_load_n(&g_lq.r, __ATOMIC_RELAXED);
     __atomic_store_n(&g_lq.claim, r + 1u, __ATOMIC_SEQ_CST);
-    rk_lq_decode(r, &g_front[0], g_lq.mode == 1);
+    rk_lq_decode(r, &g_front[0][0], g_lq.mode == 1);
 }
 
 /* The sync thread sleeps on r (queue full, or a drain): the time is the WAIT stage. */
@@ -1995,8 +2020,8 @@ static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
     if (!g_lq.mode) {
         uint64_t t = rk_tick();
         rk_pq_field(r->v.frames_completed);
-        rk_line_front(r, &g_front[0], rk_pq_level_for(r->v.frames_completed));
-        rk_line_finish(d, r, 1, &g_front[0], t);
+        rk_line_front(r, &g_front[0][0], &g_scratch[0], rk_pq_level_for(r->v.frames_completed));
+        rk_line_finish(d, r, 1, &g_front[0][0], t);
         return;
     }
     g_lq.d = d;
@@ -2044,6 +2069,84 @@ unsigned rk_cvbs_decode_line_ns(void)
     return __atomic_load_n(&g_lq.line_ns, __ATOMIC_RELAXED);
 }
 
+/* A worker's batch: lines [start, start + done) have their fronts (or are field ends) and wait for
+ * their backs. */
+struct rk_lq_batch {
+    uint32_t base;                           /* the batch's first line: line n's front is fr[n - base] */
+    uint32_t start, done;
+    uint64_t front_ticks[RK_DECODE_BATCH];
+};
+
+/* The backs of the batch so far, in line order: wait once for the turn of its first line, then
+ * run them all and wake the sleepers on r once. */
+static void rk_lq_batch_backs(struct rk_lq_batch *b, struct rk_front *fr)
+{
+    if (!b->done) return;
+    for (;;) {
+        const uint32_t r = __atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST);
+        if (r == b->start) break;
+        rk_lq_sleep(&g_lq.r, r, &g_lq.waiting_r);
+    }
+    uint32_t lines = 0;
+    for (uint32_t i = 0; i < b->done; i++) {
+        const uint32_t n = b->start + i;
+        struct rk_line_rec *rec = &g_lq.rec[n % RK_LQ_N];
+        if (rec->marker) {
+            if (g_field_end) g_field_end(&rec->fe);
+            rk_lq_done_n(n, 0, 0, 0);
+            continue;
+        }
+        const uint32_t field = rec->v.frames_completed;
+        rk_line_finish(g_lq.d, rec, 0, &fr[n - b->base], rk_tick() - b->front_ticks[i]);
+        lines++;
+        /* the rate over this batch's lines, at its last line */
+        rk_lq_done_n(n, &field, i + 1u == b->done ? lines : 0u, 0);
+    }
+    rk_lq_wake_r();
+    b->start += b->done;
+    b->done = 0;
+}
+
+/* Worker me decodes lines [c, c + k): the fronts first, the backs in line order. Auto's level for
+ * a field is taken as rk_lq_decode takes it: when a line of the field has its back done (bfield),
+ * or at the field's first line once every line before it is done (r == n: here, after the backs
+ * of the batch so far). */
+static void rk_lq_decode_batch(uint32_t c, uint32_t k, int me)
+{
+    struct rk_front *fr = g_front[me];
+    struct rk_lq_batch b = { .base = c, .start = c, .done = 0 };
+    const int auto_level = g_pq_mode == 1 && g_pq_force < 0;
+    int have_field = 0;
+    uint32_t level_field = 0;                /* the field whose level this worker took itself */
+    for (uint32_t i = 0; i < k; i++) {
+        const uint32_t n = c + i;
+        struct rk_line_rec *rec = &g_lq.rec[n % RK_LQ_N];
+        if (!rec->marker) {
+            const uint32_t field = rec->v.frames_completed;
+            if (auto_level && !(have_field && level_field == field) &&
+                !(__atomic_load_n(&g_lq.bseen, __ATOMIC_RELAXED) &&
+                  (int32_t)(__atomic_load_n(&g_lq.bfield, __ATOMIC_RELAXED) - field) >= 0)) {
+                rk_lq_batch_backs(&b, fr);   /* now r == n: no other back runs */
+                for (;;) {
+                    const uint32_t r = __atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST);
+                    if (r == n) break;
+                    rk_lq_sleep(&g_lq.r, r, &g_lq.waiting_r);
+                }
+                rk_pq_field(field);
+                have_field = 1;
+                level_field = field;
+            }
+            uint64_t t = rk_tick();
+            rk_line_front(rec, &fr[i], &g_scratch[me], rk_pq_level_for(field));
+            b.front_ticks[b.done] = rk_tick() - t;
+        } else {
+            b.front_ticks[b.done] = 0;
+        }
+        b.done++;
+    }
+    rk_lq_batch_backs(&b, fr);
+}
+
 void rk_cvbs_decode_worker(volatile int *quit)
 {
     /* each worker its own front buffers; more workers than that share none (they would only wait) */
@@ -2059,9 +2162,10 @@ void rk_cvbs_decode_worker(volatile int *quit)
             rk_lq_sleep(&g_lq.w, w, &g_lq.waiting_w);
             continue;
         }
-        if (!__atomic_compare_exchange_n(&g_lq.claim, &c, c + 1u, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        uint32_t k = w - c < RK_DECODE_BATCH ? w - c : RK_DECODE_BATCH;
+        if (!__atomic_compare_exchange_n(&g_lq.claim, &c, c + k, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
             continue;
-        rk_lq_decode(c, &g_front[me], 0);
+        rk_lq_decode_batch(c, k, me);
     }
 }
 
