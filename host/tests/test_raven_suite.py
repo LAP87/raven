@@ -643,12 +643,18 @@ def test_profiles_search_hold_sites():
             int(str(g3.data["search_hold"]["hold_word"]), 0),
             int(g3.data["search_hold"]["rxdfe_tick_chain"])) == \
            (0x7302A690, 0xE027E146, 0xE11AE11B, 0)
-    # N3: case-2 entry patched to `b.n 0x73029e54; nop` (keep the RX window open), RXDFE2 ticks
+    # N3: case-2 entry patched to `b.n 0x73029e54; nop` (keep the RX window open), RXDFE2 ticks;
+    # case-3 entry (0x73029de4) also patched to `b.n 0x73029e54; movs r0,#0xba` so L1C's
+    # strong-signal sync-detect callback (state 2 -> 3) cannot close the RX window.
     assert (int(str(n3.data["search_hold"]["branch_addr"]), 0),
             int(str(n3.data["search_hold"]["stock_word"]), 0),
             int(str(n3.data["search_hold"]["hold_word"]), 0),
+            int(str(n3.data["search_hold"]["branch2_addr"]), 0),
+            int(str(n3.data["search_hold"]["stock2_word"]), 0),
+            int(str(n3.data["search_hold"]["hold2_word"]), 0),
             int(n3.data["search_hold"]["rxdfe_tick_chain"])) == \
-           (0x73029D70, 0x0F01F1BB, 0xBF00E070, 2)
+           (0x73029D70, 0x0F01F1BB, 0xBF00E070,
+            0x73029DE4, 0x20BAE06D, 0x20BAE036, 2)
 
 
 def test_profile_header_emits_search_hold():
@@ -673,16 +679,32 @@ def test_profile_header_emits_search_hold():
     assert n3["RK_SEARCH_BR"] == 0x73029D70
     assert n3["RK_SEARCH_STOCK"] == 0x0F01F1BB
     assert n3["RK_SEARCH_HOLD"] == 0xBF00E070
+    assert n3["RK_SEARCH_BR2"] == 0x73029DE4
+    assert n3["RK_SEARCH_STOCK2"] == 0x20BAE06D
+    assert n3["RK_SEARCH_HOLD2"] == 0x20BAE036
     assert n3["RK_SEARCH_TICK_CHAIN"] == 2
     # The hold word must be `b.n 0x73029e54; nop` (halfwords 0xe070, 0xbf00).
     assert n3["RK_SEARCH_HOLD"] & 0xFFFF == 0xE070
     assert n3["RK_SEARCH_HOLD"] >> 16 == 0xBF00
     assert n3["RK_SEARCH_BR"] % 4 == 0
+    # The case-3 hold word must be `b.n 0x73029e54; movs r0, #0xba` (halfwords 0xe036, 0x20ba).
+    assert n3["RK_SEARCH_HOLD2"] & 0xFFFF == 0xE036
+    assert n3["RK_SEARCH_HOLD2"] >> 16 == 0x20BA
+    assert n3["RK_SEARCH_BR2"] % 4 == 0
+
+    n3_ring = macros(profiles.load("n3_0900").ring_header())
+    assert n3_ring["RK_RING_BASE"] == 0x73340000
+    assert n3_ring["RK_RING_LEN"] == 0x78000
+    assert n3_ring["RK_OUT_BASE"] == 0x733B8000
+    assert n3_ring["RK_OUT_LEN"] == 0x8000
 
     g3 = macros(profiles.load("g3_1600").header())
     assert g3["RK_SEARCH_BR"] == 0x7302A690
     assert g3["RK_SEARCH_STOCK"] == 0xE027E146
     assert g3["RK_SEARCH_HOLD"] == 0xE11AE11B
+    assert g3["RK_SEARCH_BR2"] == 0
+    assert g3["RK_SEARCH_STOCK2"] == 0
+    assert g3["RK_SEARCH_HOLD2"] == 0
     assert g3["RK_SEARCH_TICK_CHAIN"] == 0
 
 

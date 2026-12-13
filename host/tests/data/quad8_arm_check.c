@@ -49,6 +49,12 @@ int main(void){
     for(int k=0;k<N*(avg?2:1);k++){ int8_t by[8]; for(int j=0;j<8;j++){ int m = trial%3==0?127: trial%3==1?128:20; int32_t v=rnd(m); if(v>127)v=127; if(v<-128)v=-128; by[j]=(int8_t)v; } memcpy(&rec[k*2],by,8); }
     uint32_t w[4], lanes[5];
     for(int c=0;c<4;c++){ int32_t wi=rnd(2048), wq=rnd(2048); w[c]=(uint32_t)(uint16_t)wi|((uint32_t)(uint16_t)wq<<16);}
+    /* Exercise the 2-chain (N3 RXDFE2/3) fast path in quad_fm.S where chains 0/1 have zero
+     * weight (both with real-world zeroed low words and with non-zero random low words). */
+    if(trial%5==0){
+      w[0]=0u; w[1]=0u;
+      if(trial%10==0) for(int k=0;k<N*(avg?2:1);k++) rec[k*2]=0u;
+    }
     quad8_lanes(w,lanes);
     if(trial%4==3) lanes[4]=(uint32_t)(uint16_t)rnd(32767)|((uint32_t)(uint16_t)rnd(32767)<<16);
     unsigned n=N-(trial%5);
