@@ -41,5 +41,10 @@ Not affiliated with, authorized, or endorsed by DJI. DJI, Goggles 3, and related
 product names are trademarks of SZ DJI Technology Co., Ltd.
 -------------------------------------------------------------------------------
 
+runtime/core/background/background.c is derived from tinkerglass' mods/background (v0.3.0),
+itself based on natartos' hook_bitmap (Copyright (c) 2026 grom-labs). Its picture,
+runtime/core/assets/raven_background.jpg, is RAVEN's logo over a photo by michasager on Pixabay,
+free for use under the Pixabay Content License.
+
 The UI fonts (runtime/lib/ui/font) are Atkinson Hyperlegible, SIL Open Font License 1.1
 (runtime/lib/ui/font/OFL.txt).

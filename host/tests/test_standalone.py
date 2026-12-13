@@ -76,7 +76,7 @@ def test_index_format_and_order():
     assert lines[:4] == ["raven-index 1", "version 0.1.00", f"id {vid}", "sdk 1"]
     assert re.fullmatch(r"[0-9a-f]{8}", vid)
     pre = [l.split()[1] for l in lines if l.startswith("preload ")]
-    assert pre == ["lib/loader.so", "core/display.so", "core/menu.so", "mods/twotoz_analog/twotoz_analog.so"]
+    assert pre == ["lib/loader.so", "core/display.so", "core/menu.so", "core/background.so", "mods/twotoz_analog/twotoz_analog.so"]
     for l in lines:
         if l.startswith("file "):
             _, path, mode, label, sha, size = l.split()
@@ -100,3 +100,16 @@ def test_uninstall_checks_before_it_changes_anything():
     assert body.index("uninstall_possible()") < body.index("tgd_session_stop(")
     pre = src[src.index("static int uninstall_possible(void)"):src.index("int cmd_uninstall(int purge) {")]
     assert "/sys/fs/selinux/enforce" in pre and "nothing was changed" in pre
+
+
+def test_background_is_raven_picture_without_settings():
+    """core.background serves one picture (a baseline 1920x1080 JPEG) for DJI's home background only."""
+    rt = REPO / "standalone" / "runtime"
+    src = (rt / "core" / "background" / "background.c").read_text(encoding="utf-8")
+    assert '"background_disconnect.jpg"' in src and '"assets/raven_background.jpg"' in src
+    assert "cfg_get" not in src and "tg_mod_changed" not in src
+    jpg = (rt / "core" / "assets" / "raven_background.jpg").read_bytes()
+    assert jpg[:2] == b"\xff\xd8" and b"\xff\xc2" not in jpg   # JPEG, not progressive
+    i = jpg.index(b"\xff\xc0")                                   # baseline frame header
+    h, w = int.from_bytes(jpg[i + 5:i + 7], "big"), int.from_bytes(jpg[i + 7:i + 9], "big")
+    assert (w, h) == (1920, 1080)

@@ -31,6 +31,7 @@ installed: `tgd boot` sees the changed build and starts the stock UI instead of 
 | loader | `device/runtime/loader` | unchanged |
 | `core.display` | `device/core/display` | unchanged (the GUI lease VIDEO0 needs, popups, key filter) |
 | `core.menu` | `device/core/menu` | **launch-only**: starts the mod's apps on `run/menu/launch.req`; nothing in DJI's More menu |
+| `core.background` | `mods/background` | **one picture**: serves RAVEN's home screen background (`core/assets/raven_background.jpg`) in place of DJI's `background_disconnect.jpg` by interposing `open`/`openat`/`stat` in `dji_glasses`; `/system` untouched, DJI's picture when the file is missing. No presets, settings, upload or live reload |
 | UI toolkit, SDK | `device/lib/ui`, `device/sdk` | unchanged (`tg_contract.h` generated from `contract/`) |
 | `boot.rc` | `device/runtime/boot/boot.rc` | the two services, without the USB mode |
 
