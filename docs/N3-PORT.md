@@ -201,8 +201,14 @@ needs its own profile, exactly like the G3's `wm1695` next to `za530_pro`.
 
 ## What is still open
 
-- The CP link map and the entry area (see above). Everything else in the profile is filled,
-  and `can_bringup()` still refuses it because `status` is `unported`.
+- The CP half is **specified but not run**: [CP-PORT-N3](CP-PORT-N3.md) shows the entry
+  `0x6e500` is still free (the image ends at `0x69714`, and the CP's ITCM region 0 is
+  read-only, so no BSS or stack can live there), gives the idle park `0x70003BC6`, the
+  branch word `0xbc9bf06a`, the unchanged AP pages, and the one real change — the ring
+  window and CP MPU regions 13/14. What remains is code plus die measurements, not
+  discovery.
+- Everything else in the profile is filled, and `can_bringup()` still refuses it because
+  `status` is `unported`.
 
 ## What is not verified
 
