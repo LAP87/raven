@@ -29,6 +29,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import profiles
+
 HOST_DIR = Path(__file__).resolve().parents[1]
 REPO = HOST_DIR.parent
 
@@ -36,7 +38,6 @@ TG_SIDE = REPO / "tinkerglass"            # UPSTREAM, core.patch, twotoz_analog/
 MOD = "twotoz_analog"
 MENU_START = 1          # mod.json menu: 1 = "QuadFusion" (start analog view)
 MENU_O4 = 2             #                2 = "Return to O4"
-FW_BUILD_1600 = "10.00.67.17"   # ro.dji.build.version of fw 01.00.1600
 IPC = "/dev/raven-analog"
 CONF = f"/data/tinkerglass/data/{MOD}/analog.conf"
 HOOK_ASSET = "assets/rk_s2_hook_g3_1600_fm_quad.bin"
@@ -289,6 +290,33 @@ def default_tg_dir() -> Path:
     return Path(os.environ.get("RAVEN_TG_DIR") or (REPO.parent / "tinkerglass-raven"))
 
 
+def device_identity(adb: Adb) -> tuple[str, str]:
+    """(product, build) of the connected goggles, as the profile gate compares them."""
+    return (adb.sh("getprop ro.product.device", check=False).strip(),
+            adb.sh("getprop ro.dji.build.version", check=False).strip())
+
+
+def profile_for(adb: Adb) -> profiles.Profile:
+    """The profile for the connected goggles, or raise.
+
+    The hook is built for exact AP and L1C addresses, so this is a hard gate:
+    `--force` covers the other doctor complaints, never this one.
+    """
+    product, build = device_identity(adb)
+    prof = profiles.find_for_device(product, build)
+    if prof is None:
+        raise TryoutError(
+            f"no Sparrow2 profile for {product or 'unknown product'} / build {build or 'unknown build'}: "
+            "the hook is built for exact AP and L1C addresses. Add s2/profiles/<id>.json and build it "
+            "with --profile (see docs/N3-PORT.md). --force does not skip this.")
+    missing = prof.can_bringup()
+    if missing:
+        raise TryoutError(
+            f"profile {prof.id} is incomplete ({', '.join(missing)}): bringup would write unverified "
+            "addresses. Fill the profile first (see docs/N3-PORT.md).")
+    return prof
+
+
 # --------------------------------------------------------------------------- commands
 
 def cmd_doctor(a) -> int:
@@ -329,9 +357,18 @@ def cmd_doctor(a) -> int:
         return 1
     uid = adb.sh("id -u", check=False).strip()
     line(uid == "0", f"adb runs as {'root' if uid == '0' else 'uid ' + uid}", "tinkerglass ADB must be root")
-    fw = adb.sh("getprop ro.dji.build.version", check=False).strip()
-    line(fw == FW_BUILD_1600, f"firmware build {fw or '?'} (need {FW_BUILD_1600} = 01.00.1600)",
-         "the S2 hook only fits fw 01.00.1600: do not continue on other firmware")
+    product, build = device_identity(adb)
+    prof = profiles.find_for_device(product, build)
+    if prof is None:
+        line(False, f"goggles {product or '?'} build {build or '?'}: no Sparrow2 profile",
+             "only the builds in s2/profiles are supported; add one and build it with --profile "
+             "(see docs/N3-PORT.md)")
+    else:
+        missing = prof.can_bringup()
+        line(not missing,
+             f"goggles {product} build {build}: profile {prof.id}"
+             + ("" if not missing else f", {len(missing)} value(s) missing"),
+             "incomplete profile: bringup would write unverified addresses (see docs/N3-PORT.md)")
     tg_ver = adb.sh("ls /vendor/tinkerglass 2>/dev/null", check=False).split()
     line(bool(tg_ver), f"tinkerglass on the goggles: {', '.join(tg_ver) or 'not found'}",
          "install tinkerglass first (web app or `tg install`)")
@@ -438,6 +475,7 @@ def cmd_build(a) -> int:
 
 
 def cmd_push(a) -> int:
+    profile_for(Adb(find_adb(a.adb)))
     z = bundle_path(a.tg)
     run_tg(a.tg, "dev", "push", MOD, f"--bundle={z.relative_to(a.tg).as_posix()}", adb=find_adb(a.adb))
     print("RAM try running: a reboot (or `undo`) brings back your installed tinkerglass")
@@ -593,6 +631,7 @@ def cmd_undo(a) -> int:
 def cmd_go(a) -> int:
     if cmd_doctor(a) != 0 and not a.force:
         raise TryoutError("doctor found problems (fix them, or --force to try anyway)")
+    profile_for(Adb(find_adb(a.adb)))
     for step in (cmd_get, cmd_sync, cmd_build, cmd_push):
         step(a)
     return cmd_start(a)

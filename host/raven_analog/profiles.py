@@ -60,6 +60,11 @@ class Profile:
     def product(self) -> str:
         return self.data.get("product", "")
 
+    @property
+    def build_version(self) -> str | None:
+        """`ro.dji.build.version` of this firmware, when the profile records it."""
+        return self.data.get("fingerprint", {}).get("ro_dji_build_version")
+
     def ap(self, name: str) -> int | None:
         return _h(self.data.get("ap", {}).get(name))
 
@@ -72,7 +77,7 @@ class Profile:
                 if d.get("ap", {}).get(k) is None:
                     miss.append(f"ap.{k}")
         elif part == "fingerprint":
-            for k in ("omc_check_addr", "omc_expect_word"):
+            for k in ("ro_dji_build_version", "omc_check_addr", "omc_expect_word"):
                 if d.get("fingerprint", {}).get(k) is None:
                     miss.append(f"fingerprint.{k}")
         elif part == "lk":
@@ -149,6 +154,20 @@ def all_profiles() -> list[Profile]:
 
 def save(profile: Profile) -> None:
     profile.path.write_text(json.dumps(profile.data, indent=2) + "\n")
+
+
+def find_for_device(product: str, build_version: str | None) -> Profile | None:
+    """Profile whose product and `ro.dji.build.version` match the connected goggles.
+
+    This is the gate used before anything is written, so it is exact: an empty or
+    unknown build never falls through to another profile.
+    """
+    if not product or not build_version:
+        return None
+    for p in all_profiles():
+        if p.product == product and p.build_version and str(p.build_version) == str(build_version):
+            return p
+    return None
 
 
 def pick_for_device(product: str, incremental: str | None) -> Profile | None:

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The tinkerglass try-out tool: channels, analog.conf, commands and scan results."""
+import json
 import re
 import sys
 from pathlib import Path
@@ -99,3 +100,44 @@ def test_tinkerglass_side_is_complete():
     assert t.HOOK_ASSET in mod["assets"]
     assert mod["build"]["bins"]["rk_analogd"]["src"] == ["receiver/device/rk_analogd.c",
                                                          "receiver/device/rk_cvbs_demod.c"]
+
+
+class _FakeAdb:
+    """Just the two getprop answers profile_for() asks for."""
+
+    def __init__(self, product: str, build: str) -> None:
+        self.product, self.build = product, build
+
+    def sh(self, cmd: str, check: bool = True) -> str:
+        return self.product if "ro.product.device" in cmd else self.build
+
+
+def test_profile_lookup_is_exact():
+    from raven_analog import profiles
+
+    g3 = profiles.find_for_device("e3t_zv902", "10.00.67.17")
+    assert g3 is not None and g3.id == "g3_1600"
+    assert profiles.find_for_device("e3t_zv902", "") is None
+    assert profiles.find_for_device("", "10.00.67.17") is None
+    assert profiles.find_for_device("e3t_zv902", "10.00.99.99") is None
+
+
+def test_profile_for_refuses_an_unknown_device():
+    with pytest.raises(t.TryoutError, match="no Sparrow2 profile"):
+        t.profile_for(_FakeAdb("e3t_zv999", "1.2.3.4"))
+
+
+def test_profile_for_accepts_the_g3_and_refuses_an_incomplete_profile(tmp_path, monkeypatch):
+    from raven_analog import profiles
+
+    assert t.profile_for(_FakeAdb("e3t_zv902", "10.00.67.17")).id == "g3_1600"
+
+    (tmp_path / "x.json").write_text(json.dumps({
+        "id": "x",
+        "product": "e3t_zv300",
+        "fingerprint": {"ro_dji_build_version": "10.00.59.41"},
+        "ap": {"omc_init": "0x1"},
+    }))
+    monkeypatch.setattr(profiles, "PROFILE_DIR", tmp_path)
+    with pytest.raises(t.TryoutError, match="incomplete"):
+        t.profile_for(_FakeAdb("e3t_zv300", "10.00.59.41"))

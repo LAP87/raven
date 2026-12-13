@@ -80,9 +80,10 @@ class Elf:
 
 # ---- build --------------------------------------------------------------------------------------
 
-def build(verbose: bool = True, out: Path | None = None, defines: list[str] | None = None) -> Path:
+def build(verbose: bool = True, out: Path | None = None, defines: list[str] | None = None,
+          profile: str = PROFILE) -> Path:
     """The AP hook. defines: extra -D flags on top of HOOK_DEFINES (tests)."""
-    prof = profiles.load(PROFILE)
+    prof = profiles.load(profile)
     BUILD.mkdir(parents=True, exist_ok=True)
     cc, target = toolchain()
     flags = HOOK_DEFINES + [d for d in defines or [] if d.split("=")[0] not in HOOK_DEFINES]
@@ -119,18 +120,18 @@ def build(verbose: bool = True, out: Path | None = None, defines: list[str] | No
     if errors:
         raise SystemExit("build rejected:\n  " + "\n  ".join(errors))
 
-    out = out or BUILD / f"rk_s2_hook_{PROFILE}_fm_quad.bin"
+    out = out or BUILD / f"rk_s2_hook_{profile}_fm_quad.bin"
     out.write_bytes(binary)
     out.with_suffix(".elf").write_bytes(elf_bytes)
-    print(f"built {out} ({len(binary)} B of {HOOK_ITCM[1]}, entry 0x{ENTRY:x}, profile {PROFILE})")
+    print(f"built {out} ({len(binary)} B of {HOOK_ITCM[1]}, entry 0x{ENTRY:x}, profile {profile})")
     return out
 
 
-def build_cp_fusion() -> Path:
+def build_cp_fusion(profile: str = PROFILE) -> Path:
     """The CP image (QuadFusion's combining). The loader owns mailbox initialization before CP boot."""
     BUILD.mkdir(parents=True, exist_ok=True)
     cc, target = toolchain()
-    out = BUILD / f"rk_cp_fusion_{PROFILE}.bin"
+    out = BUILD / f"rk_cp_fusion_{profile}.bin"
     elf_path = out.with_suffix(".elf")
     subprocess.run([*cc, *target, "-mthumb", "-Os", "-ffreestanding", "-fno-builtin",
                     "-nostdlib", "-Wall", "-Wextra", "-DRK_QUAD_FUSION_ONLY", f"-I{S2}", f"-I{QUAD}",
@@ -151,11 +152,13 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="raven_analog.s2build", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("what", choices=["hook", "cp-fusion"])
+    ap.add_argument("--profile", default=PROFILE,
+                    help=f"Sparrow2 profile id in s2/profiles (default {PROFILE})")
     a = ap.parse_args(argv)
     if a.what == "hook":
-        build()
+        build(profile=a.profile)
     else:
-        build_cp_fusion()
+        build_cp_fusion(profile=a.profile)
     return 0
 
 
