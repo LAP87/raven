@@ -59,10 +59,12 @@ So the missing half is exactly Raven's contribution: **combine before demodulati
 | CP entry | `0x0006e500` | **unknown** | — |
 | L1C band-4 patch sites | `0x71047078..90`, `0x710493f4..940c` | **unknown** | — |
 | UI auto-object (`libew_gls`) | build `38460` | `0x640c730` (`0900`) | static |
-| `omc_slot` / fingerprint word | `0x898` / `0x894` | **unknown** | — |
+| `omc_slot` / fingerprint word | `0x898` / `0x894` (`0x0000a625`) | `0x890` / `0x88C` (`0x00028781`) | live |
 
-The AP symbols and the L1C runtime words are in `s2/profiles/n3_0900.json`; the unknowns
-are `null` there on purpose.
+The AP half of `s2/profiles/n3_0900.json` is complete: `profiles complete n3_0900` exits 0
+and `profiles header n3_0900` emits the real N3 symbols, so the hook can be built. The
+remaining `null`s are deliberate: the LK tbb boot bytes, the L1C scan-state stock words and
+the band-4 stock words, so `profiles cfg` refuses and bringup stays blocked.
 
 ## Hard problem 1: two antennas, not four
 
@@ -122,8 +124,9 @@ way that looks like bad RF.
 
 Each step has a stop criterion; do not continue past a failed one.
 
-1. **AP hook on N3 `0900`.** Symbols are known. Stop: `CMD_INFO` answers, tune locks,
-   `RXDFE` status words read back.
+1. **AP hook on N3 `0900`.** The profile is complete enough to build it. `s2build` still
+   hardcodes `g3_1600`, so that flag has to come first. Stop: `CMD_INFO` answers, tune
+   locks, `RXDFE` status words read back.
 2. **L1C runtime config.** Dump base, dump control, scan slots are known; stock scan-state
    words are not (they are `null` in the profile). Stop: one continuous subframe, no
    overrun, `CMD_RESTORE_DIGITAL` puts stock back.
@@ -136,6 +139,23 @@ Each step has a stop criterion; do not continue past a failed one.
    digital restored on exit.
 6. **Band 4 expansion.** Unknown L1C band table on N3; without it the receiver tunes
    `5725–5874 MHz` only.
+
+## Measured, but not in the profile yet
+
+Two things are live-verified on N3 `0900` and deliberately left out of the JSON, because
+the profile format wants a value at *every* site before it will touch anything:
+
+- **LK tbb redirect.** `mb 0x6110bcc9 0x57` plus the data-partition tbb entries
+  (`r5` in `{2,3,4,5,6,8,9}`) to `0x06`, the same sequence the G3 profile carries. The
+  `tbb_ap_byte`/`tbb_ap_noj` pair is already in the profile; the seven boot bytes are not,
+  because nobody has re-read them from an N3 `0900` boot image in this repo.
+- **Band 4 expansion.** Check word `0x71047E3C == 0x0a8009eb`; eight patch sites at
+  `0x71047E30`, `0x71047E3C`, `0x71047E40`, `0x71047E48`, `0x7104B054`, `0x7104B058`,
+  `0x7104B064`, `0x7104B068`, with the values `0x00000000`, `0x0ADF08EC`, `0x00537924`,
+  `0x00000000`, `0x00000888`, `0x000008EC`, `0x00000064`, `0x000001F4`. The *stock* words
+  at those seven other sites have not been captured, and `band4_stock()` is what stops a
+  patch from landing on the wrong build. Without it, the receiver tunes `5725–5874 MHz`
+  only, which is the honest default.
 
 ## What is not verified
 
