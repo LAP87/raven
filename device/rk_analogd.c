@@ -2557,6 +2557,7 @@ static void write_status(void)
         p = p_str(p, "\nst_wait_pct="); p = p_u64(p, pf[RK_CVBS_PROF_WAIT] * 100u / hz);
         p = p_str(p, "\ndecode_thread="); p = p_u64(p, (u64)g_decode_thread);
         p = p_str(p, "\ncvbs_acc="); p = p_u64(p, (u64)rk_cvbs_acc());
+        p = p_str(p, "\nchroma_pct="); p = p_u64(p, (u64)rk_cvbs_chroma_pct());
     }
     st_demod_us = 0;
     p = p_str(p, "\nscan=");
@@ -2846,6 +2847,10 @@ static void load_config_files(void)
     scpy(path, g_ipc_dir); scat(path, "/cvbs_acc");
     n = read_file(path, t, sizeof(t) - 1);
     if (n > 0) { t[n] = 0; rk_cvbs_set_acc(parse_u32(t, NULL) != 0); }
+    /* colour level in percent of the calibrated one (cvbs_acc=1), 10..300, default 100 */
+    scpy(path, g_ipc_dir); scat(path, "/chroma_pct");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; rk_cvbs_set_chroma_pct(parse_u32(t, NULL)); }
     /* RX-away fence threshold in level codes (0.376 dB each); 0 disables. Default g_fence_drop. */
     scpy(path, g_ipc_dir); scat(path, "/rx_fence");
     n = read_file(path, t, sizeof(t) - 1);

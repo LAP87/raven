@@ -332,6 +332,18 @@ def test_colour_ntsc_bars_have_their_level_and_a_weak_burst_keeps_colour(tmp_pat
     assert share == 0.0
 
 
+def test_colour_pal_bars_have_their_hue_and_level(tmp_path):
+    """PAL V-switch: the burst swings +-45 deg about -U line to line and V flips with it. Locked
+    to each line's burst without the switch, the bars came out on one axis (hue off by up to
+    134 deg: red as green, white as purple) at 0.63 of their level. The level is set to 40 % of
+    the bars' (RK_ACC_CAL_PAL, what looked right from a real PAL camera on the goggles)."""
+    exe = nr.build_host(tmp_path)
+    for scale, lo, hi in ((1.0, 0.35, 0.45), (0.5, 0.3, 0.45)):
+        share, hue = _bar_colour(exe, tmp_path, True, scale)
+        assert lo <= share <= hi, (scale, share)
+        assert hue < 10.0, (scale, hue)
+
+
 def test_colour_noise_stays_grey(tmp_path):
     from raven_analog.fmrec import read_dump
     exe = nr.build_host(tmp_path)

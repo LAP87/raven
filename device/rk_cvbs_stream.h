@@ -34,6 +34,8 @@ void rk_cvbs_set_load(int behind);
 /* Colour: ACC, phase colour killer, NTSC setup (1, default) or the old colour path (0). */
 void rk_cvbs_set_acc(int on);
 int rk_cvbs_acc(void);
+void rk_cvbs_set_chroma_pct(unsigned pct);
+unsigned rk_cvbs_chroma_pct(void);
 /* 1 if the field that just completed was decoded (the caller should commit it to the display). */
 int rk_cvbs_last_rendered(void);
 /* Total fields skipped by the load shed. */
