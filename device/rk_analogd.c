@@ -679,6 +679,7 @@ static int g_search_held;
  * hands the gain back to that loop. `set-fast-gain 0` turns it off. */
 static int g_fast_gain_cfg = 1;
 static int g_fast_gain_cap;           /* the hook has RK_FM_CAP_FAST_GAIN */
+static int g_search_hold_cap;         /* the hook has RK_FM_CAP_SEARCH_HOLD (profile site) */
 static int g_fg_active, g_fg_db;      /* from the last block (reader thread) */
 static u32 g_fg_blocks;
 /* Each count is advanced by one worker and sampled by the main task. */
@@ -1739,10 +1740,13 @@ static void gateb_set(u32 on)
     (void)s2_cmd(CMD_GATEB, on ? 1u : 0u, 0, 0, 0, NULL, 0, &rsp, &rb, 4, 1000);
 }
 
-/* Hold the O4 search only while our gain control sets the gain (see g_search_hold_cfg). */
+/* Hold the O4 search while our gain control sets the gain, or on a firmware whose gain table
+ * is not ported (N3): there the STRONG window's gain is kept and the hold is the only way to
+ * stop the stock search. The hook refuses (ST_BAD_CFG) when its profile has no guarded site. */
 static int search_hold_wanted(void)
 {
-    return g_search_hold_cfg && g_gain_ok && g_gain_mode != 0;
+    if (!g_search_hold_cfg || !ldi(&g_search_hold_cap)) return 0;
+    return g_gain_ok ? (g_gain_mode != 0) : 1;
 }
 
 static void search_hold_set(u32 on)
@@ -1783,7 +1787,8 @@ static int tune_to(u32 mhz)
     gateb_set(1);             /* re-park this tune against the stock re-acquisition steal */
     dc_cal_set(1);
     if (!g_gain_ok) g_gain_ok = gain_check();
-    search_hold_set(1);       /* after gain_check: the hold needs our gain control */
+    sti(&g_search_hold_cap, (hook_caps() & RK_FM_CAP_SEARCH_HOLD) != 0u);
+    search_hold_set(1);       /* after gain_check: the hold needs our gain control (or N3) */
     gain_reset_loop();
     {   /* held: this write also opens the window the hold keeps, with our gain */
         int g0 = gain_initial();
@@ -2970,6 +2975,7 @@ int c_main(int argc, char **argv)
                 t >= __atomic_load_n(&g_quad_retry_at, __ATOMIC_ACQUIRE)) {
                 u32 caps = hook_caps();
                 sti(&g_fast_gain_cap, (caps & RK_FM_CAP_FAST_GAIN) != 0u);
+                sti(&g_search_hold_cap, (caps & RK_FM_CAP_SEARCH_HOLD) != 0u);
                 if (!(caps & RK_FM_CAP_CP_FUSION) || ldi(&g_quad_failed)) {
                     out_str("CP Fusion unavailable or stream failed; receiver stopped\n");
                     sti(&g_quad_failed, 1);

@@ -320,10 +320,13 @@ RK_COLD static uint32_t set_bw_code(uint32_t bw)
     return REG32(g_cfg.slot[0]);
 }
 
-/* G3 01.00.1600 verified SHARERAM search branch & L1C DTCM DC-cal registers */
-#define G3_SEARCH_BR 0x7302a690u
-#define G3_SEARCH_STOCK      0xe027e146u
-#define G3_SEARCH_HOLD       0xe11ae11bu
+/* G3 01.00.1600 L1C DTCM DC-cal registers; search-hold site comes from profile_gen.h */
+#ifndef RK_SEARCH_BR
+#define RK_SEARCH_BR         0u
+#define RK_SEARCH_STOCK      0u
+#define RK_SEARCH_HOLD       0u
+#define RK_SEARCH_TICK_CHAIN 0u
+#endif
 #define G3_DC_BASE           0x7120ebd4u
 #define G3_DC_STEP           0x1cu
 #define G3_DC_WORDS          8u
@@ -365,10 +368,24 @@ static inline uint32_t rk_iq_max(void)
     return cfg_ok() ? RK_QUIET_RING_LEN : IQ_DUMP_MAX;
 }
 
+static uint32_t read_cur_nf(void)
+{
+    uint32_t v = REG32(g_cfg.rf_cur_nf);
+    /* N3 0900: cur_nf in bits 31:16 (OpenDJI N3 hook); G3: bits 15:0 */
+    return g_cfg.layout == LAYOUT_N3 ? ((v >> 16) & 0xffffu) : (v & 0xffffu);
+}
+
+static uint32_t read_slot_nf(void)
+{
+    return g_cfg.layout == LAYOUT_N3
+        ? ((REG32(g_cfg.slot[1]) >> 16) & 0xffffu)
+        : (REG32(g_cfg.slot[0]) & 0xffffu);
+}
+
 static void search_release(void)
 {
-    if (g_search_held && g_cfg.layout == LAYOUT_G3) {
-        REG32(G3_SEARCH_BR) = G3_SEARCH_STOCK;
+    if (g_search_held && RK_SEARCH_BR != 0u) {
+        REG32(RK_SEARCH_BR) = RK_SEARCH_STOCK;
         DSB_ISB();
     }
     g_search_held = 0u;
@@ -378,36 +395,37 @@ static void search_release(void)
  * which changes no receiver, bandwidth or path mode (a scan retunes 39 times). */
 RK_COLD static uint32_t search_hold(uint32_t settle)
 {
-    /* G3-only: the N3 scheduler has no tbb search branch (docs/N3-PORT.md), so there is
-     * nothing to hold. Report success so the daemon can run its normal path. */
-    if (g_cfg.layout == LAYOUT_N3) { g_search_held = 0u; return ST_OK; }
-    if (g_cfg.layout != LAYOUT_G3) return ST_BAD_CFG;
-    uint32_t cur = REG32(G3_SEARCH_BR);
-    if (cur != G3_SEARCH_STOCK && cur != G3_SEARCH_HOLD) return ST_BAD_CFG;
+    if (RK_SEARCH_BR == 0u) return ST_BAD_CFG;
+    if (g_cfg.layout != LAYOUT_G3 && g_cfg.layout != LAYOUT_N3) return ST_BAD_CFG;
+    uint32_t cur = REG32(RK_SEARCH_BR);
+    if (cur != RK_SEARCH_STOCK && cur != RK_SEARCH_HOLD) return ST_BAD_CFG;
     uint32_t ms = 0u;
     for (; ms < 400u; ms++) {
-        if (((REG32(g_cfg.rf_cur_nf) ^ REG32(g_cfg.slot[0])) & 0xffffu) == 0u) break;
+        if (read_cur_nf() == read_slot_nf()) break;
         VTASK_DELAY(1);
     }
     if (ms > 0u) VTASK_DELAY(35);
-    if (settle && cur == G3_SEARCH_STOCK) {
+    if (settle && cur == RK_SEARCH_STOCK) {
         /* The radio takes the receivers, bandwidth and antenna path modes when it prepares a window,
          * and the next window is already prepared while one is open: held too early, a window from
          * before a tune, a bandwidth change or rk_cal_align stays for the whole stream. So two
-         * windows close first, each seen by receiver 0's ms counter standing still for 3 ms.
+         * windows close first, each seen by the active receiver's ms counter standing still for 3 ms.
          * After upstream tinkerglass hook.c 4038b72 (WIN_PREPARED; MIT, LAP87 and contributors):
          * fresh starts at 20 MHz were right 0 of 3 after none, 2 of 4 after one, 8 of 8 after two.
          * At most 600 ms. */
-        uint32_t was = REG32(RXDFE_TICKS(0u)), still = 0u, closed = 0u;
+        uint32_t was = REG32(RXDFE_TICKS(RK_SEARCH_TICK_CHAIN)), still = 0u, closed = 0u;
         for (uint32_t k = 0; k < 600u && closed < 2u; k++) {
             VTASK_DELAY(1);
-            uint32_t t = REG32(RXDFE_TICKS(0u));
+            uint32_t t = REG32(RXDFE_TICKS(RK_SEARCH_TICK_CHAIN));
             if (t != was) still = 0u;
             else if (++still == 3u) closed++;
             was = t;
         }
     }
-    REG32(G3_SEARCH_BR) = G3_SEARCH_HOLD;
+    /* On N3, wait until the receiver is in its STRONG phase before holding, otherwise we would
+     * freeze it in a muted (DEAD/WEAK) AGC phase. */
+    if (g_cfg.layout == LAYOUT_N3 && cur == RK_SEARCH_STOCK) wait_active_rx_phase(800u);
+    REG32(RK_SEARCH_BR) = RK_SEARCH_HOLD;
     DSB_ISB();
     g_search_held = 1u;
     return ST_OK;
@@ -474,7 +492,8 @@ RK_COLD static void rf_gain_set(void)
 /* At each request: is the window one this can work in, and still the one it began with? */
 RK_COLD static void fg_look(uint32_t ring_n)
 {
-    uint32_t w[4], same = 1u, ok = REG32(G3_SEARCH_BR) == G3_SEARCH_HOLD;
+    if (g_cfg.layout != LAYOUT_G3 || RK_SEARCH_BR == 0u) { g_fg.on = 0u; return; }
+    uint32_t w[4], same = 1u, ok = REG32(RK_SEARCH_BR) == RK_SEARCH_HOLD;
     for (uint32_t i = 0; i < 4u; i++) {
         w[i] = REG32(L1C_GAIN_WORD(i));
         same &= w[i] == g_fg.word[i];
@@ -578,13 +597,6 @@ static void gate_reassert(void)
 {
     for (uint32_t i = 0; i < g_gate_n; i++) REG32(g_gate_addr[i]) = g_gate_val[i];
     DSB();
-}
-
-static uint32_t read_cur_nf(void)
-{
-    uint32_t v = REG32(g_cfg.rf_cur_nf);
-    /* N3 0900: cur_nf in bits 31:16 (OpenDJI N3 hook); G3: bits 15:0 */
-    return g_cfg.layout == LAYOUT_N3 ? ((v >> 16) & 0xffffu) : (v & 0xffffu);
 }
 
 RK_COLD static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
@@ -1423,6 +1435,8 @@ RK_COLD static void rk_sdr_task(void *arg)
                             RK_FM_CAP_FAST_GAIN | RK_FM_CAP_BW20) << 8;
             else if (g_cfg.layout == LAYOUT_N3)
                 info[2] |= (RK_FM_CAP_QUAD | RK_FM_CAP_CACHE | RK_FM_CAP_CP_FUSION) << 8;
+            /* the profile's search-hold site is present and guarded by its stock word */
+            if (RK_SEARCH_BR != 0u) info[2] |= RK_FM_CAP_SEARCH_HOLD << 8;
             info[3] = XTASK_GET_TICK();
             memcpy(&info[4], k_profile_id, 32);
             send_rsp(opened, CMD_INFO, ST_OK, info, sizeof(info));

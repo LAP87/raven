@@ -139,6 +139,19 @@ class Profile:
             if not v & 1:
                 raise ValueError(f"ap.{k}=0x{v:x} is not a Thumb address (bit0 must be 1)")
             lines.append(f"#define RK_AP_{k.upper():<18} 0x{v:08x}u")
+        sh = self.data.get("search_hold") or {}
+        sh_addr = _h(sh.get("branch_addr")) or 0
+        sh_stock = _h(sh.get("stock_word")) or 0
+        sh_hold = _h(sh.get("hold_word")) or 0
+        sh_chain = int(sh.get("rxdfe_tick_chain", 0))
+        if sh_addr and (sh_addr & 3):
+            raise ValueError(f"search_hold.branch_addr=0x{sh_addr:x} is not 4-byte aligned")
+        lines.extend([
+            f"#define RK_SEARCH_BR         0x{sh_addr:08x}u",
+            f"#define RK_SEARCH_STOCK      0x{sh_stock:08x}u",
+            f"#define RK_SEARCH_HOLD       0x{sh_hold:08x}u",
+            f"#define RK_SEARCH_TICK_CHAIN {sh_chain}u",
+        ])
         return "\n".join(lines) + "\n"
 
     # ---- CP -------------------------------------------------------------------------------

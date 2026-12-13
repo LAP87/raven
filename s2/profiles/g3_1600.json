@@ -161,5 +161,11 @@
     "length": "0xb4000",
     "out_base": "0x733a4000",
     "out_length": "0x10000"
+  },
+  "search_hold": {
+    "branch_addr": "0x7302a690",
+    "stock_word": "0xe027e146",
+    "hold_word": "0xe11ae11b",
+    "rxdfe_tick_chain": 0
   }
 }

@@ -2,10 +2,11 @@
 
 **Status: bench bringup (2026-12-13).** The hook + CP fusion image load, the AP enumerates
 `2ca3:1020`, `CMD_SET_CFG` (layout `n3`) is accepted, a 5806 MHz tune locks in 56–69 ms and
-`CMD_IQ_STREAM_BLK` returns real FM-S8 blocks with the CP fusing. `s2/profiles/n3_0900.json`
-carries `"status": "bringup"`. It is **not** `ported`: the stock L1C2 search/AGC cycle still
-mutes the receiver and can overrun the short N3 ring, so the picture tears. See
-“Bench bringup 2026-12-13” below and `docs/CP-PORT-N3.md` for the two porting fixes.
+`CMD_IQ_STREAM_BLK` returns real FM-S8 blocks with the CP fusing. The stock L1C2 search/AGC
+cycle is **held off** by a profile-driven `CMD_SEARCH_HOLD` (site `0x73029d70`, measured
+31.6 % → 100.0 % STRONG). `s2/profiles/n3_0900.json` carries `"status": "bringup"`. It is
+**not** `ported` until a real analog picture is seen; the remaining issue is CP-scheduling
+headroom on the short 3 ms ring, not the AGC cycle. See “Bench bringup 2026-12-13” below.
 
 ## Why this is not a profile clone
 
@@ -313,11 +314,44 @@ python3 sdr/s2_ap_bringup_new.py --allow-size-mismatch \
    all-zero chain dead so its bias cannot win the reference. The four-lane kernel then
    combines the two live chains unchanged.
 
-### Remaining blocker
+### The search hold (the L1C2 fix) — measured 2026-12-13
 
-The stock L1C2 search/AGC cycle (STRONG → WEAK → DEAD, ~0.6 s, measured in
-`N3-GATING.md`) still mutes the receiver. A stream gets real blocks and then either the
-DMA pointer leaves the ring or a CP job outlasts the 3 ms ring (360 KiB), which the hook
-now survives only at block boundaries. A stable picture needs the L1C2 code patch at
-`0x7302a25e`/`0x7302a2be` (or the re-arm at `0x7302a2f0`) applied at LK time, as the
-gating note describes.
+The G3 hold does port; it just lives at a different site. On N3 the L1C2 search state
+machine has the same `(([r4+4]/10) % 48) >> 4` three-phase cycle as the G3
+(`0x73029c00` vs `0x7302a688`). Its case-2 entry at **`0x73029d70`** holds the stock word
+`0x0f01f1bb` (`cmp.w fp,#1`); writing **`0xbf00e070`** (`b.n 0x73029e54; nop`) jumps
+straight to the keep-RX-window-open path (`#0xba/#0xbd`) and never closes the window
+(`#0xbb`). This is a data-side hold like the G3, applied at runtime with the stock word
+checked first.
+
+The site is now a profile fact (`search_hold.branch_addr` / `stock_word` / `hold_word` /
+`rxdfe_tick_chain`) and the hook takes it from `profile_gen.h`:
+
+| | G3 `1600` | N3 `0900` |
+| --- | --- | --- |
+| branch site | `0x7302a690` | `0x73029d70` |
+| stock → hold | `0xe027e146` → `0xe11ae11b` | `0x0f01f1bb` → `0xbf00e070` |
+| RXDFE tick chain | 0 | 2 (RXDFE2) |
+
+Measured live on the bench unit with `CMD_RX_DIAG` (1 ms, 1200 records, RXDFE2 power
+`0x52043018`):
+
+| | DEAD | WEAK | STRONG |
+| --- | --- | --- | --- |
+| before `CMD_SEARCH_HOLD 1` | 0.0 % | 68.4 % | 31.6 % |
+| after `CMD_SEARCH_HOLD 1` | 0.0 % | 0.0 % | **100.0 %** |
+
+`CMD_SEARCH_HOLD 0` restores `0x0f01f1bb` and the cycle returns (WEAK 73.0 / STRONG 26.9 %).
+With the hold, `CMD_IQ_STREAM_BLK` returns 21–53 real FM-S8 blocks per 2 MiB request
+instead of 1–2; the occasional remaining gap is a CP-scheduling overrun on the short
+(3 ms) ring, not the AGC cycle, and the daemon's retry/fence handles it. The hook
+advertises `RK_FM_CAP_SEARCH_HOLD`; `rk_analogd` turns the hold on for a firmware without
+a ported gain table (`g_gain_ok == 0`), which is exactly the N3 case.
+
+### Remaining polish
+
+The 0.6 s AGC cycle is solved. What is left is scheduling headroom: the N3 ring is only
+three 1 ms subframes (360 KiB), so a rare 1.4 ms CP wait can still overrun a block. A
+longer ring needs a smaller USB output window (the 32 KiB block pair is fixed) or a
+different quiet window; the daemon already retries a refused stream and fences the gap.
+

@@ -552,6 +552,69 @@ def test_cvbs_noisy_vsync_pair_and_vbi_skip_commit(tmp_path):
         assert fields >= 3, f"Expected >=3 fields under noisy V-sync for {'PAL' if pal else 'NTSC'}, got {fields}"
 
 
+def test_profiles_search_hold_sites():
+    """search_hold is a profile fact: the L1C2 branch site, its guarded stock word, the hold
+    word and which RXDFE ticks. The N3 site (0x73029d70) was found live on fw 0900 and is a
+    different instruction from the G3 tbb entry."""
+    sys.path.insert(0, str(ROOT / "host"))
+    from raven_analog import profiles
+
+    g3 = profiles.load("g3_1600")
+    n3 = profiles.load("n3_0900")
+    for p in (g3, n3):
+        sh = p.data.get("search_hold") or {}
+        for k in ("branch_addr", "stock_word", "hold_word", "rxdfe_tick_chain"):
+            assert sh.get(k) is not None, (p.id, k)
+        assert int(str(sh["branch_addr"]), 0) % 4 == 0, p.id
+
+    assert (int(str(g3.data["search_hold"]["branch_addr"]), 0),
+            int(str(g3.data["search_hold"]["stock_word"]), 0),
+            int(str(g3.data["search_hold"]["hold_word"]), 0),
+            int(g3.data["search_hold"]["rxdfe_tick_chain"])) == \
+           (0x7302A690, 0xE027E146, 0xE11AE11B, 0)
+    # N3: case-2 entry patched to `b.n 0x73029e54; nop` (keep the RX window open), RXDFE2 ticks
+    assert (int(str(n3.data["search_hold"]["branch_addr"]), 0),
+            int(str(n3.data["search_hold"]["stock_word"]), 0),
+            int(str(n3.data["search_hold"]["hold_word"]), 0),
+            int(n3.data["search_hold"]["rxdfe_tick_chain"])) == \
+           (0x73029D70, 0x0F01F1BB, 0xBF00E070, 2)
+
+
+def test_profile_header_emits_search_hold():
+    """profile_gen.h carries the search-hold site so the hook has no firmware constant; a
+    profile without the section emits 0, which makes CMD_SEARCH_HOLD answer ST_BAD_CFG."""
+    sys.path.insert(0, str(ROOT / "host"))
+    from raven_analog import profiles
+
+    def macros(h):
+        out = {}
+        for line in h.splitlines():
+            f = line.split()
+            if len(f) == 3 and f[0] == "#define":
+                v = f[2].rstrip("u")
+                if v.startswith("0x"):
+                    out[f[1]] = int(v, 16)
+                elif v.isdigit():
+                    out[f[1]] = int(v)
+        return out
+
+    n3 = macros(profiles.load("n3_0900").header())
+    assert n3["RK_SEARCH_BR"] == 0x73029D70
+    assert n3["RK_SEARCH_STOCK"] == 0x0F01F1BB
+    assert n3["RK_SEARCH_HOLD"] == 0xBF00E070
+    assert n3["RK_SEARCH_TICK_CHAIN"] == 2
+    # The hold word must be `b.n 0x73029e54; nop` (halfwords 0xe070, 0xbf00).
+    assert n3["RK_SEARCH_HOLD"] & 0xFFFF == 0xE070
+    assert n3["RK_SEARCH_HOLD"] >> 16 == 0xBF00
+    assert n3["RK_SEARCH_BR"] % 4 == 0
+
+    g3 = macros(profiles.load("g3_1600").header())
+    assert g3["RK_SEARCH_BR"] == 0x7302A690
+    assert g3["RK_SEARCH_STOCK"] == 0xE027E146
+    assert g3["RK_SEARCH_HOLD"] == 0xE11AE11B
+    assert g3["RK_SEARCH_TICK_CHAIN"] == 0
+
+
 def test_profiles_cfg_blob_60_bytes():
     sys.path.insert(0, str(ROOT / "host"))
     from raven_analog import profiles
