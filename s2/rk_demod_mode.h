@@ -27,7 +27,7 @@
 #define RK_FM_CAP_QUAD 2u
 #define RK_FM_CAP_CACHE 128u
 #define RK_FM_CAP_FAST_GAIN 1024u  /* RK_FM_FAST_GAIN_FLAG is honoured (G3 layout) */
-#define RK_FM_CAP_BW20 2048u       /* bw 5 (20 MHz): the hook averages each pair of IQ8X4 records */
+/* Capability bit 2048 is reserved for older hooks with experimental 20 MHz support. */
 #define RK_FM_CAP_CP_FUSION 16384u /* QuadFusion: the combine runs on the Sparrow2 CP */
 #define RK_FM_STATUS_LAYOUT 0xe0000012u
 

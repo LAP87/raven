@@ -664,12 +664,6 @@ static u32 g_s2_bench_modes, g_stream_modes;
  * this firmware doesn't have, the stock search runs so its sweep keeps the gain moving.
  * `set-search-hold 0` turns it off. g_search_held: the hook confirmed the hold. */
 static int g_search_hold_cfg = 1, g_dc_slow_cfg = 1;
-/* Receiver bandwidth: 10 MHz (bw code 4) by default. 20 MHz (bw code 5, experimental, menu
- * Receiver > Bandwidth) passes more of a wide or off-frequency VTX signal but more noise too
- * (~+2 dB, calculated) and costs the CP the double ring reads. The hook then reads
- * 30.72 MS/s and averages each pair of IQ8X4 records back to 15.36 MS/s (RK_FM_CAP_BW20); scans
- * and a hook without the cap stay at 10 MHz (bw 4). `set-bw 10|20`. */
-static u32 g_bw_cfg = 4u;
 static u32 g_bw_cur;              /* the code the last tune sent, 0 before the first */
 static int g_search_held;
 /* Fast gain (hook RK_FAST_GAIN, rk_fast_gain.h, after upstream tinkerglass PR #125): with the
@@ -1714,21 +1708,6 @@ static u32 hook_caps(void)
     return info[2] >> 8;
 }
 
-static int tune_to(u32 mhz);
-
-static u32 bw_wanted(void)
-{
-    if (g_bw_cfg != 5u) return 4u;
-    return (hook_caps() & RK_FM_CAP_BW20) ? 5u : 4u;
-}
-
-/* A demod or bandwidth choice that needs the other bandwidth: tune again (bandwidth, tune,
- * hold, gain window in their order) */
-static void bw_follow(void)
-{
-    if (S.mode == MODE_ANALOG && S.freq_mhz && bw_wanted() != g_bw_cur) (void)tune_to(S.freq_mhz);
-}
-
 /* Gate B: tell the hook to re-park the analog tune every block so the stock re-acquisition
  * cannot steal the shared receiver. Armed right after a tune (the hook snapshots the analog
  * slot values then); disarmed before going digital. Off unless <ipc>/gateb is set, and the
@@ -1771,7 +1750,7 @@ static int tune_to(u32 mhz)
     if (s2_ensure() != 0) return -1;
     struct odji_rsp rsp;
     u32 rb = 0, res[2] = { 0, 0 };
-    u32 bw = bw_wanted();
+    const u32 bw = 4u; /* 10 MHz */
     if (s2_cmd(CMD_SET_BW, bw, 0, 0, 0, NULL, 0, &rsp, &rb, 4, 3000) != 0 || rsp.status) return -3;
     if (bw != g_bw_cur) sti(&g_search_held, 0);   /* the hook let a held window go */
     g_bw_cur = bw;
@@ -1977,7 +1956,7 @@ static void scan_list(const u16 *list, u32 n, int all)
         goto done;
     }
     if (g_bw_cur != 4u) sti(&g_search_held, 0);
-    g_bw_cur = 4u;                      /* scans measure at 10 MHz; the tune after sets it back */
+    g_bw_cur = 4u;
     for (u32 i = 0; i < n && !g_quit && g_scan_n < MAX_SCAN; i++) {
         u32 nf = mhz_to_nf(list[i]);
         if (!nf) continue;
@@ -2518,8 +2497,8 @@ static void write_status(void)
     p = p_str(p, "\nst_gap_away="); p = p_u64(p, work_delta(&st_gap_away, &last_gap_away));
     p = p_str(p, "\nst_gap_other="); p = p_u64(p, work_delta(&st_gap_other, &last_gap_other));
     p = p_str(p, "\nantenna_policy=quadfusion");
-    p = p_str(p, "\nbw_mhz="); p = p_u64(p, g_bw_cur == 5u ? 20u : g_bw_cur == 4u ? 10u : 0u);
-    p = p_str(p, "\nbw_cfg_mhz="); p = p_u64(p, g_bw_cfg == 5u ? 20u : 10u);
+    p = p_str(p, "\nbw_mhz="); p = p_u64(p, g_bw_cur == 4u ? 10u : 0u);
+    p = p_str(p, "\nbw_cfg_mhz=10");
     p = p_str(p, "\nsearch_hold="); p = p_u64(p, (u64)g_search_hold_cfg);
     p = p_str(p, "\nsearch_held="); p = p_u64(p, (u64)ldi(&g_search_held));
     p = p_str(p, "\nfast_gain="); p = p_str(p, !g_fast_gain_cfg ? "off" : !ldi(&g_fast_gain_cap) ? "unsupported" :
@@ -2583,7 +2562,7 @@ static void write_status(void)
  *   set-mode analog [band X ch N] freq F | set-mode digital | search common | search all
  *   set-color 0|1 | live on|off
  *   set-gain auto|stock|<dB> | set-search-hold 0|1 | set-fast-gain 0|1 | set-dc-cal 0|1 |
- *   set-bw 10|20 | set-picture auto|sharp|rescue */
+ *   set-picture auto|sharp|rescue */
 static void handle_line_cmd(const char *line)
 {
     if (streq(line, "cp-status")) {
@@ -2656,10 +2635,7 @@ static void handle_line_cmd(const char *line)
         reset_video();
         return;
     }
-    if (starts_with(line, "set-bw ")) {
-        g_bw_cfg = parse_u32(line + 7, NULL) == 10u ? 4u : 5u;
-        bw_follow();
-    } else if (starts_with(line, "set-gain ")) {
+    if (starts_with(line, "set-gain ")) {
         /* set-gain auto | stock | <dB -40..20> */
         const char *a = line + 9;
         int db = GAIN_NONE;

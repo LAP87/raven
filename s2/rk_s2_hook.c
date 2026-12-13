@@ -276,7 +276,7 @@ static int is_valid_5g_nf(uint32_t nf)
 /* 20 MHz (bw 5) on G3 fw 1600, after upstream tinkerglass hook.c (SPDX MIT, Copyright (c) 2026
  * LAP87 and contributors; NOTICE): at 20 MHz one L1C call caps the receivers at two; this word
  * makes it take the number as configured, so all four antennas stay on.
- * Swapped in at bw 5, back at bw 4 and on restore; only from the expected word. */
+ * Restore the stock word if a previous release left the 20 MHz override active. */
 #define G3_L1C_RX_COUNT      0x7302f8a8u
 #define G3_RX_COUNT_STOCK    0xfe1ff7fbu  /* bl limit */
 #define G3_RX_COUNT_ALL      0xbf004608u  /* mov r0, r1; nop */
@@ -301,8 +301,7 @@ RK_COLD static uint32_t set_bw_code(uint32_t bw)
         REG32(g_cfg.slot[2]) = bw;
         REG32(g_cfg.slot[3]) = w3;
         REG32(g_cfg.slot[4]) = w4;
-        if (bw == 5u) (void)code_swap(G3_L1C_RX_COUNT, G3_RX_COUNT_STOCK, G3_RX_COUNT_ALL);
-        else (void)code_swap(G3_L1C_RX_COUNT, G3_RX_COUNT_ALL, G3_RX_COUNT_STOCK);
+        (void)code_swap(G3_L1C_RX_COUNT, G3_RX_COUNT_ALL, G3_RX_COUNT_STOCK);
     }
     DSB();
     return REG32(g_cfg.slot[0]);
@@ -1369,7 +1368,7 @@ RK_COLD static void rk_sdr_task(void *arg)
             /* bits 8..: what this hook streams (rk_demod_mode.h): QuadFusion on the CP, G3 only */
             if (g_cfg.layout == LAYOUT_G3)
                 info[2] |= (RK_FM_CAP_QUAD | RK_FM_CAP_CACHE | RK_FM_CAP_CP_FUSION |
-                            RK_FM_CAP_FAST_GAIN | RK_FM_CAP_BW20) << 8;
+                            RK_FM_CAP_FAST_GAIN) << 8;
             info[3] = XTASK_GET_TICK();
             memcpy(&info[4], k_profile_id, 32);
             send_rsp(opened, CMD_INFO, ST_OK, info, sizeof(info));
@@ -1497,8 +1496,8 @@ RK_COLD static void rk_sdr_task(void *arg)
         }
         case CMD_SET_BW: {
             uint32_t bw = req->a0 & 0xffffu;
-            /* Only 10/20 MHz: OpenDJI saw bw=3 reset the die on G3 */
-            if (bw != 4u && bw != 5u) { uint32_t e = ST_BAD_BW; send_rsp(opened, CMD_SET_BW, e, &e, 4u); break; }
+            /* Receiver and scanner both run at 10 MHz. */
+            if (bw != 4u) { uint32_t e = ST_BAD_BW; send_rsp(opened, CMD_SET_BW, e, &e, 4u); break; }
             /* a held window keeps the old bandwidth and receivers: let go, the next hold
              * (rk_analogd holds after the tune) waits for two fresh windows */
             if (g_cfg.layout == LAYOUT_G3 && REG32(g_cfg.slot[2]) != bw) search_release();
