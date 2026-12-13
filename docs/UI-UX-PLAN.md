@@ -76,7 +76,7 @@ A grid with bands as rows (A B E F R L H) and channels 1–8 as columns, each ce
 ### Receiver page (rare settings, plain words)
 | Today | New label |
 |---|---|
-| Race SH+DC (`rf_assist`) | **RF mode**: Race (steady gain, best picture) / Stock (DJI search running) |
+| Race SH+DC (`rf_assist`) | always on since v0.1.02 (the **RF mode** Race/Stock row was removed) |
 | std auto/ntsc/pal | **Video standard**: Auto / NTSC / PAL |
 | Demod Classic/Quadversity | **Antennas**: Single (Classic) / Fusion (Quadversity), with "experimental" and greyed out while the hook refuses it |
 | Receiver Status counters | **Diagnostics** sub page (developer, last row); colour bars move here too |
@@ -276,7 +276,7 @@ Built 2026-12-12 (branch `ui-u4-receiver`, stacked on `ui-u3-scan`).
   when analog is not running), `VM_AFTER_TUNE` (a channel picked from the popup starts analog when
   it closes). In the popup "Goggles menu" is off, and "Exit to digital" only while analog runs.
   Scan Now opens straight on the scan, Receiver Status straight on Diagnostics.
-- **Receiver page:** RF mode Race/Stock (`set-search-hold` + `set-dc-cal`), Video standard
+- **Receiver page:** (RF mode Race/Stock removed in v0.1.02: always Race) Video standard
   Auto/NTSC/PAL (`set-std`), Antennas (Single; Fusion greyed while the hook refuses
   Quadversity), Diagnostics, About. ‹ › changes, saved in `analog.conf`.
 - **Diagnostics:** 10 plain rows from `analog.status`, refreshed every second; the menu does not
