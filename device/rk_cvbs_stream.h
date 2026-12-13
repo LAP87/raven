@@ -34,6 +34,8 @@ void rk_cvbs_set_load(int behind);
 /* Colour: ACC, phase colour killer, NTSC setup (1, default) or the old colour path (0). */
 void rk_cvbs_set_acc(int on);
 int rk_cvbs_acc(void);
+void rk_cvbs_set_chroma_pct(unsigned pct);
+unsigned rk_cvbs_chroma_pct(void);
 /* Picture: noise-adaptive filtering (docs/PICTURE-PLAN.md). Mode 0 sharp (the old pixels, bit for
  * bit), 1 auto (the level follows the measured noise), 2 rescue (the strongest level, no colour).
  * The level runs 0 (clean: nothing extra is computed) to RK_PQ_ONE (rescue). force >= 0 pins the

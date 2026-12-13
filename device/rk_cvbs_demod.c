@@ -76,6 +76,12 @@ static struct {
 #define RK_ACC_CAL       1.56f       /* the chroma came out at 0.64 of its level: 75 % NTSC bars at a
                                         nominal burst now give their Cb/Cr (test_colour_*) */
 #endif
+#ifndef RK_ACC_CAL_PAL
+#define RK_ACC_CAL_PAL   0.76f       /* PAL: 1.91 brings synthetic 75 % bars to their Cb/Cr (the pixel FIR
+                                        takes more of 4.43 MHz than the burst's), but a real PAL camera
+                                        was clearly oversaturated there; 40 % of it looked right on the
+                                        goggles (2026-12-13, chroma_pct). test_colour_pal_* */
+#endif
 #define RK_ACC_COHERENT  0.8f
 #define RK_ACC_VOTES     3
 #define RK_ACC_VOTE_MAX  8
@@ -252,6 +258,21 @@ static inline int rk_pq_sat(void)
     return RK_PQ_ONE - g_pq.colour;
 }
 
+/* Colour level in percent of the calibrated one (cvbs_acc=1 only): 100 by default */
+static float g_chroma = 1.0f;
+
+void rk_cvbs_set_chroma_pct(unsigned pct)
+{
+    if (pct < 10u) pct = 10u;
+    if (pct > 300u) pct = 300u;
+    g_chroma = (float)pct * 0.01f;
+}
+
+unsigned rk_cvbs_chroma_pct(void)
+{
+    return (unsigned)(g_chroma * 100.0f + 0.5f);
+}
+
 static inline float fast_sinf(float x);
 static inline float fast_cosf(float x);
 
@@ -306,6 +327,38 @@ static int rk_acc_burst(float acc_c, float acc_s, float amp2, uint64_t start, in
     *gain = g > RK_ACC_MAX_GAIN ? RK_ACC_MAX_GAIN : g;
     return 1;
 }
+/* PAL V-switch. A PAL burst sits at 180 deg +- 45 deg from U, the sign following the line's V
+ * phase, so it turns +-90 deg from one line to the next in the free-running subcarrier frame.
+ * Returns 1 on a line whose V is inverted (burst at 225 deg): from the turn against the line
+ * before when that turn is clear, else by line parity from the last line seen. */
+static struct {
+    float c, s;
+    uint64_t start;
+    int valid, sw;
+} g_pal;
+
+static int rk_pal_switch(float acc_c, float acc_s, uint64_t start, float fs, float fsc, int line_len)
+{
+    const double cyc = (double)start * ((double)fsc / (double)fs);
+    const float ph = (float)(cyc - (double)(uint64_t)cyc) * 6.28318530717958647692f;
+    const float cr = fast_cosf(ph), sr = fast_sinf(ph);
+    const float ar = acc_c * cr - acc_s * sr, ai = -acc_s * cr - acc_c * sr;
+    int sw = 0;
+    if (g_pal.valid && start > g_pal.start && line_len > 0) {
+        const uint64_t d = start - g_pal.start;
+        const uint64_t lines = (d + (uint64_t)line_len / 2u) / (uint64_t)line_len;
+        sw = g_pal.sw ^ (int)(lines & 1u);
+        if (lines == 1u) {
+            /* Im(this x conj(previous)): +-|a||b| at a clean 90 deg turn */
+            const float cross = ai * g_pal.c - ar * g_pal.s;
+            const float mag2 = (ar * ar + ai * ai) * (g_pal.c * g_pal.c + g_pal.s * g_pal.s);
+            if (cross * cross > 0.25f * mag2) sw = cross > 0.0f;
+        }
+    }
+    g_pal.c = ar; g_pal.s = ai; g_pal.start = start; g_pal.valid = 1; g_pal.sw = sw;
+    return sw;
+}
+
 #define RK_SHED_MAX 2u       /* skip at most this many fields in a row (floor ~1/3 of fields) */
 
 /* decide render/skip for the NEXT field at a real field boundary (not for gap-ended fields) */
@@ -1151,7 +1204,7 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
 
     /* 2. the colour burst, as rk_line_decode (amplitudes from the integer sums) */
     const int bp_s0 = r->bp_s0, bp_s1 = r->bp_s1;
-    int use_chroma = 0;
+    int use_chroma = 0, pal_vneg = 0;
     float burst_cos = 1.0f, burst_sin = 0.0f, acc_gain = 1.0f;
     if (r->enable_color && fs >= 10000000.0f && bp_s1 > bp_s0 + 12) {
         int cb0 = (int)(5.3f * us_to_s);
@@ -1178,6 +1231,14 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
                 float inv_amp = 1.0f / (rr + 1e-6f);
                 burst_cos = -acc_c * inv_amp;
                 burst_sin = -acc_s * inv_amp;
+                if (is_pal) {
+                    /* back onto the mean burst axis (-U), and V the right way up */
+                    pal_vneg = rk_pal_switch(acc_c, acc_s, r->start, fs, fsc, n);
+                    const float h = 0.70710678f, sn = pal_vneg ? h : -h;
+                    const float rc = burst_cos * h - burst_sin * sn;
+                    burst_sin = burst_sin * h + burst_cos * sn;
+                    burst_cos = rc;
+                }
                 use_chroma = 1;
                 d->color_locked = 1;
             } else {
@@ -1227,7 +1288,7 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
     if (!pq_sat) use_chroma = 0;
     struct rk_fx_mat m;
     /* cvbs_acc: the ACC gain and the calibration go into the matrix (its shift has the room) */
-    rk_fx_matrix(inv, (g_acc_on && use_chroma ? acc_gain * RK_ACC_CAL : 1.0f) *
+    rk_fx_matrix(inv, (g_acc_on && use_chroma ? acc_gain * g_chroma * (is_pal ? RK_ACC_CAL_PAL : RK_ACC_CAL) : 1.0f) *
                       (pq_sat < 256 ? (float)pq_sat * (1.0f / 256.0f) : 1.0f), &m);
     if (use_chroma) {
         /* 2.45 x the burst reference in Q12 (x the ACC gain), the float path's 1-pole chroma LPF
@@ -1247,13 +1308,17 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
         const int32_t bs2 = rk_fx_round(cg * burst_sin * 4096.0f);
         rk_fx_chroma(cc, cs, ccol, (int16_t)bc2, (int16_t)bs2, ucol, vcol);
         if (pq_on) {
+            /* PAL: V the right way up before the filters (they mix neighbouring pixels and rows) */
+            if (pal_vneg)
+                for (int x = 0; x < CVBS_OUT_W; x++) vcol[x] = -vcol[x];
             rk_pq_chroma(ucol, vcol, pq_level);
             rk_pq_chroma_vertical(ucol, vcol, &r->v, pq_level);
         } else {
             int32_t uf = 0, vf = 0;
+            const int32_t vs = pal_vneg ? -1 : 1;
             for (int x = 0; x < CVBS_OUT_W; x++) {
                 uf += ((ucol[x] - uf) * 9830 + 16384) >> 15;
-                vf += ((vcol[x] - vf) * 9830 + 16384) >> 15;
+                vf += ((vs * vcol[x] - vf) * 9830 + 16384) >> 15;
                 ucol[x] = uf;
                 vcol[x] = vf;
             }
