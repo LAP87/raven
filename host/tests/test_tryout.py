@@ -141,3 +141,22 @@ def test_profile_for_accepts_the_g3_and_refuses_an_incomplete_profile(tmp_path, 
     monkeypatch.setattr(profiles, "PROFILE_DIR", tmp_path)
     with pytest.raises(t.TryoutError, match="incomplete"):
         t.profile_for(_FakeAdb("e3t_zv300", "10.00.59.41"))
+
+
+def test_can_bringup_requires_the_l1c_runtime_words(tmp_path, monkeypatch):
+    """A profile whose AP, fingerprint and LK parts are complete but whose CMD_SET_CFG blob is
+    not must still be refused: the hook could not tune."""
+    from raven_analog import profiles
+
+    (tmp_path / "x.json").write_text(json.dumps({
+        "id": "x",
+        "product": "e3t_zv300",
+        "fingerprint": {"ro_dji_build_version": "1", "omc_check_addr": "0x1", "omc_expect_word": "0x2"},
+        "ap": {"omc_slot": "0x1", **{k: "0x1" for k in profiles.AP_SYMBOLS}},
+        "lk": {"tbb_ap_byte": "0x1", "tbb_ap_noj": "0x2",
+               "tbb_boot_bytes": ["0x1"], "tbb_boot_value": "0x6"},
+    }))
+    monkeypatch.setattr(profiles, "PROFILE_DIR", tmp_path)
+    p = profiles.load("x")
+    assert p.missing("runtime")
+    assert "l1c_runtime.stock" in p.can_bringup()

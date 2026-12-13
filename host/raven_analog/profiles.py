@@ -101,8 +101,13 @@ class Profile:
         return not self.missing("ap")
 
     def can_bringup(self) -> list[str]:
-        """Everything bringup needs (band 4 is optional: without it only 5725-5874 MHz tune)."""
-        return self.missing("ap") + self.missing("fingerprint") + self.missing("lk")
+        """Everything bringup needs (band 4 is optional: without it only 5725-5874 MHz tune).
+
+        The L1C runtime words are required too: without them CMD_SET_CFG refuses and the hook
+        cannot tune, so a "complete" profile that cannot be configured must not pass the gate.
+        """
+        return (self.missing("ap") + self.missing("fingerprint") + self.missing("lk")
+                + self.missing("runtime"))
 
     # ---- outputs -------------------------------------------------------------------------
     def header(self) -> str:
