@@ -4,6 +4,10 @@ A profile holds every firmware-specific address the analog path touches:
 
 * ``ap``          AP (Cortex-M7) function addresses the hook calls, plus the do_system_init slot.
                   Compiled into the hook (``header``).
+* ``cp``          CP (Cortex-M7) constants: the fusion image's ITCM window and entry, the stock
+                  idle park it branches from, the mailbox/output/diag/stack pages, the DMA ring
+                  window and the MPU regions that map it. Compiled into the CP image and the
+                  hook (``cp_header``), and into the CP linker script (``cp_linker_script``).
 * ``lk``          Little Kernel tbb bytes used to stage images without jumping.
 * ``l1c_band4``   Volatile L1C ITCM patch that widens band 4 to 5470.5-5969.5 MHz (applied from LK).
 * ``l1c_runtime`` L1C DTCM data addresses, sent to the running hook with CMD_SET_CFG (``cfg_blob``).
@@ -16,6 +20,8 @@ CLI (used by s2build.py):
     python -m raven_analog.profiles list
     python -m raven_analog.profiles complete <id>     exit 0 if the hook can be built
     python -m raven_analog.profiles header <id>       print profile_gen.h
+    python -m raven_analog.profiles cp-header <id>    print rk_cp_gen.h
+    python -m raven_analog.profiles cp-ld <id>        print rk_cp_fusion.ld
     python -m raven_analog.profiles cfg <id>          print the CMD_SET_CFG blob as hex
 """
 from __future__ import annotations
@@ -27,9 +33,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 PROFILE_DIR = Path(__file__).resolve().parents[2] / "s2" / "profiles"
+CP_LD_TEMPLATE = Path(__file__).resolve().parents[2] / "s2" / "rk_cp_fusion.ld.in"
 
 AP_SYMBOLS = ("omc_init", "ap_log", "kal_task_create", "vtask_delay", "xtask_get_tick",
               "dev_find_name", "dev_open_id", "dev_read", "dev_write")
+# Every CP constant the image, the hook and the loader use. ``ring_base`` + ``ring_length``
+# is the window rk_cp_serve accepts; ``mpu_r13_*`` / ``mpu_r14_*`` are the full RBAR words
+# (base | VALID | region) and RASR words (RASR 0 = region disabled).
+CP_VALUES = ("entry", "global_entry", "idle_global", "idle_stock", "idle_park", "idle_branch",
+             "mailbox", "output", "diag", "mpu_dump", "stack", "stack_length",
+             "itcm_origin", "itcm_length", "ring_base", "ring_length",
+             "mpu_r13_rbar", "mpu_r13_rasr", "mpu_r14_rbar", "mpu_r14_rasr")
 RK_CFG_MAGIC = 0x46434B52  # "RKCF"
 LAYOUTS = {"n3": 1, "g3": 2}
 
@@ -63,6 +77,9 @@ class Profile:
     def ap(self, name: str) -> int | None:
         return _h(self.data.get("ap", {}).get(name))
 
+    def cp(self, name: str) -> int | None:
+        return _h(self.data.get("cp", {}).get(name))
+
     def missing(self, part: str) -> list[str]:
         """Names of required values that are still null in one part of the profile."""
         d = self.data
@@ -71,6 +88,10 @@ class Profile:
             for k in ("omc_slot",) + AP_SYMBOLS:
                 if d.get("ap", {}).get(k) is None:
                     miss.append(f"ap.{k}")
+        elif part == "cp":
+            for k in CP_VALUES:
+                if d.get("cp", {}).get(k) is None:
+                    miss.append(f"cp.{k}")
         elif part == "fingerprint":
             for k in ("omc_check_addr", "omc_expect_word"):
                 if d.get("fingerprint", {}).get(k) is None:
@@ -95,6 +116,9 @@ class Profile:
     def can_build_hook(self) -> bool:
         return not self.missing("ap")
 
+    def can_build_cp(self) -> bool:
+        return not self.missing("cp")
+
     def can_bringup(self) -> list[str]:
         """Everything bringup needs (band 4 is optional: without it only 5725-5874 MHz tune)."""
         return self.missing("ap") + self.missing("fingerprint") + self.missing("lk")
@@ -114,6 +138,84 @@ class Profile:
                 raise ValueError(f"ap.{k}=0x{v:x} is not a Thumb address (bit0 must be 1)")
             lines.append(f"#define RK_AP_{k.upper():<18} 0x{v:08x}u")
         return "\n".join(lines) + "\n"
+
+    # ---- CP -------------------------------------------------------------------------------
+    def _cp(self, name: str) -> int:
+        v = self.cp(name)
+        if v is None:
+            raise ValueError(f"profile {self.id} is missing: cp.{name}")
+        return v
+
+    def cp_header(self) -> str:
+        """rk_cp_gen.h: every CP constant the image, the hook and the loader use.
+
+        Values are spelled like the constants rk_cp_fusion.h used to hardcode (``0x...u``), so
+        the G3 build is unchanged; ``RK_CP_MPU_R15_*`` is derived from the stack page and size.
+        """
+        miss = self.missing("cp")
+        if miss:
+            raise ValueError(f"profile {self.id} is missing: {', '.join(miss)}")
+        entry = self._cp("entry")
+        itcm_origin, itcm_length = self._cp("itcm_origin"), self._cp("itcm_length")
+        stack, stack_length = self._cp("stack"), self._cp("stack_length")
+        ring_lo, ring_len = self._cp("ring_base"), self._cp("ring_length")
+        if entry != itcm_origin:
+            raise ValueError(f"cp.entry 0x{entry:x} != cp.itcm_origin 0x{itcm_origin:x}")
+        for what, v in (("cp.entry", entry), ("cp.stack", stack), ("cp.ring_base", ring_lo),
+                        ("cp.stack_length", stack_length), ("cp.ring_length", ring_len)):
+            if v & 3 or not v:
+                raise ValueError(f"{what} 0x{v:x} is not a nonzero multiple of 4")
+        if stack_length & (stack_length - 1):
+            raise ValueError(f"cp.stack_length 0x{stack_length:x} is not a power of two")
+        # region 15: XN, full access, TEX 1 C 1 B 1 (WB, RW-allocate), SIZE from stack_length
+        r15_rasr = (0x10000000 | 0x03000000 | 0x00080000 | 0x00020000 | 0x00010000
+                    | ((stack_length.bit_length() - 2) << 1) | 1)
+        lines = [
+            "/* Generated by raven_analog.profiles from s2/profiles/%s.json - do not edit */" % self.id,
+            "#pragma once",
+            '#define RK_CP_PROFILE_ID "%s"' % self.id[:31],
+            f"#define RK_CP_ENTRY 0x{entry:08x}u",
+            f"#define RK_CP_GLOBAL_ENTRY 0x{self._cp('global_entry'):08x}u",
+            f"#define RK_CP_IDLE_GLOBAL 0x{self._cp('idle_global'):08x}u",
+            f"#define RK_CP_IDLE_STOCK 0x{self._cp('idle_stock'):08x}u",
+            f"#define RK_CP_IDLE_BRANCH 0x{self._cp('idle_branch'):08x}u",
+            f"#define RK_CP_IDLE_PARK 0x{self._cp('idle_park'):08x}u",
+            f"#define RK_CP_MAILBOX 0x{self._cp('mailbox'):08x}u",
+            f"#define RK_CP_DIAG 0x{self._cp('diag'):08x}u",
+            f"#define RK_CP_MPU_DUMP 0x{self._cp('mpu_dump'):08x}u",
+            f"#define RK_CP_OUTPUT 0x{self._cp('output'):08x}u",
+            f"#define RK_CP_STACK 0x{stack:08x}u",
+            f"#define RK_CP_STACK_LENGTH 0x{stack_length:08x}u",
+            f"#define RK_CP_ITCM_ORIGIN 0x{itcm_origin:08x}u",
+            f"#define RK_CP_ITCM_LENGTH 0x{itcm_length:08x}u",
+            f"#define RK_CP_RING_BASE 0x{ring_lo:08x}u",
+            f"#define RK_CP_RING_END 0x{ring_lo + ring_len:08x}u",
+            f"#define RK_CP_MPU_R13_RBAR 0x{self._cp('mpu_r13_rbar'):08x}u",
+            f"#define RK_CP_MPU_R13_RASR 0x{self._cp('mpu_r13_rasr'):08x}u",
+            f"#define RK_CP_MPU_R14_RBAR 0x{self._cp('mpu_r14_rbar'):08x}u",
+            f"#define RK_CP_MPU_R14_RASR 0x{self._cp('mpu_r14_rasr'):08x}u",
+            f"#define RK_CP_MPU_R15_RBAR 0x{stack | 0x1f:08x}u",
+            f"#define RK_CP_MPU_R15_RASR 0x{r15_rasr:08x}u",
+        ]
+        return "\n".join(lines) + "\n"
+
+    def cp_linker_script(self) -> str:
+        """The CP image's linker script: the template with this profile's MEMORY block.
+
+        A generated whole script (not an INCLUDE or --defsym) because `zig cc`, the fallback
+        toolchain, passes neither -L nor --defsym to lld.
+        """
+        miss = self.missing("cp")
+        if miss:
+            raise ValueError(f"profile {self.id} is missing: {', '.join(miss)}")
+        out = CP_LD_TEMPLATE.read_text(encoding="utf-8")
+        for key, val in (("@PROFILE@", self.id),
+                         ("@ITCM_ORIGIN@", f"0x{self._cp('itcm_origin'):x}"),
+                         ("@ITCM_LENGTH@", f"0x{self._cp('itcm_length'):x}"),
+                         ("@RAM_ORIGIN@", f"0x{self._cp('stack'):x}"),
+                         ("@RAM_LENGTH@", f"0x{self._cp('stack_length'):x}")):
+            out = out.replace(key, val)
+        return out
 
     def cfg_blob(self) -> bytes:
         """struct rk_cfg (15 x u32 = 60 bytes) for CMD_SET_CFG; must match rk_s2_hook.c."""
@@ -177,6 +279,12 @@ def _main(argv: list[str]) -> int:
         return 0 if p.can_build_hook() else 1
     if cmd == "header":
         sys.stdout.write(p.header())
+        return 0
+    if cmd == "cp-header":
+        sys.stdout.write(p.cp_header())
+        return 0
+    if cmd == "cp-ld":
+        sys.stdout.write(p.cp_linker_script())
         return 0
     if cmd == "cfg":
         print(p.cfg_blob().hex())

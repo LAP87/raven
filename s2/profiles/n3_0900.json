@@ -23,6 +23,28 @@
     "dev_read": "0x0000e555",
     "dev_write": "0x0000e5e1"
   },
+  "cp": {
+    "entry": "0x0006e500",
+    "global_entry": "0x7006e500",
+    "idle_global": "0x70003bc6",
+    "idle_stock": "0xe7fdbf30",
+    "idle_park": "0xe7fde7fe",
+    "idle_branch": "0xbc9bf06a",
+    "mailbox": "0x611ff000",
+    "output": "0x611f0000",
+    "diag": "0x611ff040",
+    "mpu_dump": "0x611ff100",
+    "stack": "0x611fe000",
+    "stack_length": "0x1000",
+    "itcm_origin": "0x6e500",
+    "itcm_length": "0x1b00",
+    "ring_base": "0x73340000",
+    "ring_length": "0x80000",
+    "mpu_r13_rbar": "0x7330001d",
+    "mpu_r13_rasr": "0x1302c327",
+    "mpu_r14_rbar": "0x7330001e",
+    "mpu_r14_rasr": "0x00000000"
+  },
   "lk": {
     "tbb_ap_byte": "0x6110bcc9",
     "tbb_ap_noj": "0x57",
