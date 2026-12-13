@@ -128,9 +128,9 @@ the time to stop or retune. The reader still drains at most the current and
 one prefetched response. It starts prefetch during the final 64 blocks,
 so a stop earlier in a longer window drains only the current response.
 
-Create `/dev/raven-analog/video0_wake` before starting the analog viewer to
-let the VIDEO0 return callback wake a viewer waiting for a free buffer.
-Remove the file for the polling comparison. If all buffers are occupied, the
+From v0.1.04 the VIDEO0 return callback wakes the viewer by default.
+Compare against v0.1.03 without `/dev/raven-analog/video0_wake` for the
+previous polling behavior. If all buffers are occupied, the
 viewer releases its shared canvas pin and retries the newest field when it
 wakes. Compare software preparation, push-call time and the return interval
 for buffers identified by the HAL callback. The return timing starts before
@@ -230,6 +230,12 @@ viewer opens a separate display helper process for
   mode to `MODE_OWN (1000)`. On viewer exit, stop, fallback, or Album pause,
   `v0_close_plane()` restores the saved display mode (`MODE_PANEL = 0`, stock
   100 Hz) and recovers if a prior crashed session left `w[4] == 0`.
+
+In v0.1.04 verify that a failed timing command, mismatched stable timing or
+1.5 s timeout leaves beam racing disabled and restores the saved panel mode.
+Check the same restoration on sustained drift fallback and automatic crop.
+When crop clears, check that the viewer acquires fresh timing before racing.
+Compare optical p50/p95/p99 against v0.1.03 at the same screen position.
 
 Start with stable PAL/NTSC inputs and check `beam_fields`, `beam_late_stripes`,
 `beam_misses`, `beam_panel_syncs`, `beam_panel_hz_milli`, `beam_lead_us`,

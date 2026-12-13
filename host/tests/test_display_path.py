@@ -85,17 +85,22 @@ int main(void)
 ''')
 
 
-def test_video0_scaler_composes_the_osd_and_writes_only_its_rows(tmp_path):
+def _viewer_stubs(tmp_path):
     stubs = tmp_path / "stubs"
     (stubs / "sys").mkdir(parents=True)
     (stubs / "sys" / "system_properties.h").write_text(
-        "#define PROP_VALUE_MAX 92\n"
+        "#pragma once\n#define PROP_VALUE_MAX 92\n"
         "static inline int __system_property_get(const char *n, char *v) { (void)n; v[0] = 0; return 0; }\n"
         "static inline int __system_property_set(const char *n, const char *v) { (void)n; (void)v; return 0; }\n",
         encoding="utf-8")
     (stubs / "tg_contract.h").write_text(
         '#define TG_PATH_RUN "/tmp"\n#define TG_FILE_GUI_HIDE "gui_hide"\n#define TG_FILE_GUI_HIDDEN "gui_hidden"\n',
         encoding="utf-8")
+    return stubs
+
+
+def test_video0_scaler_composes_the_osd_and_writes_only_its_rows(tmp_path):
+    stubs = _viewer_stubs(tmp_path)
     _run_c(tmp_path, "scale", r'''
 #include <assert.h>
 #include <stdlib.h>
@@ -156,3 +161,80 @@ int main(void)
     return 0;
 }
 ''', extra_includes=[stubs])
+
+
+def test_video0_buffer_wake_and_verified_panel_sync(tmp_path):
+    _run_c(tmp_path, "panel", r'''
+#include <assert.h>
+#include <sys/eventfd.h>
+#include "video0_plane.h"
+#include "video0_beam.h"
+
+static int restored;
+static int restore(void *disp, void *mode)
+{
+    assert(disp == &V0 && *(uint32_t *)mode == V0_MODE_PANEL);
+    restored++;
+    return 0;
+}
+
+int main(void)
+{
+    int fd = eventfd(0, EFD_NONBLOCK);
+    assert(fd >= 0);
+    v0_observe_returns(fd, NULL);
+    V0.buf[0].fb = &V0;
+    V0.buf[0].state = V0_QUEUED;
+    v0_on_pop(NULL, 0, &V0, NULL);
+    uint64_t wake;
+    assert(read(fd, &wake, sizeof wake) == sizeof wake && wake == 1);
+    assert(V0.buf[0].state == V0_FREE);
+    v0_observe_returns(-1, NULL);
+    close(fd);
+
+    static struct rk_beam_ring ring;
+    V0.disp = &V0;
+    V0H.mode_set = restore;
+    for (int test = 0; test < 4; test++) {
+        int fds[2];
+        assert(pipe2(fds, O_NONBLOCK) == 0);
+        V0.timing_modified = 1;
+        struct v0_beam_state b = {
+            .clock_fd = fds[0], .cmd_fd = -1, .cmd_gen = 2,
+            .pending_op = V0_BEAM_CMD_PHASE, .last_cmd_us = v0_now_us(),
+            .set_h = 3465, .set_v = 1144,
+        };
+        rk_beam_pacer_init(&b.pacer);
+        b.pacer.need_phase_sync = 1;
+        struct v0_beam_clock_msg m = {
+            .clock = {v0_now_us(), 16683, 1144, 16},
+            .ack_gen = 1, .ack_ok = 1, .cur_h = 3465, .cur_v = 1144,
+        };
+        assert(write(fds[1], &m, sizeof m) == sizeof m);
+        v0_beam_update(&b, &ring, 240);
+        assert(!b.pacer.phase_aligned && !ring.enabled);
+        m.ack_gen = 2;
+        m.clock.edge_us = 0;
+        assert(write(fds[1], &m, sizeof m) == sizeof m);
+        v0_beam_update(&b, &ring, 240);
+        assert(!b.pacer.phase_aligned && !ring.enabled);
+        m.clock.edge_us = v0_now_us();
+        if (test == 1) m.ack_ok = 0;
+        if (test == 2) m.cur_h++;
+        if (test == 3) b.last_cmd_us -= 1600000;
+        assert(write(fds[1], &m, sizeof m) == sizeof m);
+        v0_beam_update(&b, &ring, 240);
+        if (!test) {
+            assert(b.pacer.phase_aligned && ring.enabled && !restored);
+            b.pacer.fallback_whole = 1;
+            v0_beam_handle_window_decision(&b, &ring, 240);
+        } else {
+            assert(b.failed && !b.pacer.phase_aligned);
+        }
+        assert(restored == test + 1 && !ring.enabled);
+        if (b.clock_fd >= 0) close(b.clock_fd);
+        close(fds[1]);
+    }
+    return 0;
+}
+''', extra_includes=[_viewer_stubs(tmp_path)])
