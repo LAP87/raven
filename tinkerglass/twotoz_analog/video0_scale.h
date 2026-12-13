@@ -140,16 +140,21 @@ static __attribute__((noinline)) void v0_vertical(const uint8_t *a, const uint8_
 #endif
 }
 
+/* docs/PICTURE-PLAN.md: the picture level of the field being scaled (0..256, from the canvas
+ * header). Sharpening a noisy field sharpens its noise, so it fades out with the level. */
+static unsigned v0_pq_level;
+
 /* Recover contrast on soft transitions before enlargement. Use samples two
  * columns away to match the horizontal CVBS blur. Flat areas, isolated
- * peaks and whole-row offsets get no boost. Keep within the local range. */
-static inline void v0_detail(const uint8_t *in, uint8_t *out)
+ * peaks and whole-row offsets get no boost. Keep within the local range.
+ * floor: differences up to it are left alone; cap: the most a pixel moves. */
+static inline void v0_detail_k(const uint8_t *in, uint8_t *out, unsigned floor_v, unsigned cap_v)
 {
     unsigned x = 2;
     out[0] = in[0];
     out[1] = in[1];
 #ifdef __aarch64__
-    const uint8x16_t floor = vdupq_n_u8(3), cap = vdupq_n_u8(12);
+    const uint8x16_t floor = vdupq_n_u8((uint8_t)floor_v), cap = vdupq_n_u8((uint8_t)cap_v);
     for (; x + 16 <= 638; x += 16) {
         uint8x16_t a = vld1q_u8(in+x-2), b = vld1q_u8(in+x+2), c = vld1q_u8(in+x);
         uint8x16_t avg = vrhaddq_u8(a,b);
@@ -164,14 +169,19 @@ static inline void v0_detail(const uint8_t *in, uint8_t *out)
     for (; x < 638; ++x) {
         int a = in[x-2], b = in[x+2], c = in[x];
         int delta = c - (a+b+1)/2;
-        int d = ((delta < 0 ? -delta : delta) - 3)/2;
-        if (d > 12) d = 12;
+        int d = ((delta < 0 ? -delta : delta) - (int)floor_v)/2;
+        if (d > (int)cap_v) d = (int)cap_v;
         int room = delta > 0 ? (a > b ? a : b) - c : c - (a < b ? a : b);
         if (d > room) d = room;
         out[x] = d <= 0 ? c : delta > 0 ? c+d : c-d;
     }
     out[638] = in[638];
     out[639] = in[639];
+}
+
+static inline void v0_detail(const uint8_t *in, uint8_t *out)
+{
+    v0_detail_k(in, out, 3, 12);
 }
 
 static inline void v0_resample(const struct v0_filter *f, const uint8_t *src,
@@ -183,6 +193,9 @@ static inline void v0_resample(const struct v0_filter *f, const uint8_t *src,
 {
     uint8_t cache[2][1920] __attribute__((aligned(64)));
     unsigned tag[2] = {~0u, ~0u};
+    /* sharpening: full on a clean field, none from half the picture level up */
+    const unsigned pq = v0_pq_level < 128u ? v0_pq_level : 128u;
+    const unsigned d_floor = 3u + pq / 32u, d_cap = 12u * (128u - pq) / 128u;
     unsigned panel = 1080 >> uv, pad = (1920 - f->width) / 2;
     for (unsigned y = top; y < bottom; ++y) {
         /* Centre aligned, clamp to published stripe boundaries. */
@@ -194,8 +207,8 @@ static inline void v0_resample(const struct v0_filter *f, const uint8_t *src,
             if (tag[i&1] == i) continue;
             const uint8_t *line = src + (i-first)*640;
             uint8_t detail[640] __attribute__((aligned(64)));
-            if (!uv) {
-                v0_detail(line, detail);
+            if (!uv && d_cap) {
+                v0_detail_k(line, detail, d_floor, d_cap);
                 line = detail;
             }
             v0_horizontal(f, line, cache[i&1], uv);

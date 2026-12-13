@@ -29,7 +29,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld llvm qemu-user
-          python -m pip install -q numpy pytest ziglang
+          python -m pip install -q numpy pytest ziglang pillow
       - name: Host tests
         run: python -m pytest -q host/tests
       - name: Sparrow2 hook and CP image

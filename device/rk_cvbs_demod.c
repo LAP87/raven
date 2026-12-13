@@ -76,6 +76,12 @@ static struct {
 #define RK_ACC_CAL       1.56f       /* the chroma came out at 0.64 of its level: 75 % NTSC bars at a
                                         nominal burst now give their Cb/Cr (test_colour_*) */
 #endif
+#ifndef RK_ACC_CAL_PAL
+#define RK_ACC_CAL_PAL   0.76f       /* PAL: 1.91 brings synthetic 75 % bars to their Cb/Cr (the pixel FIR
+                                        takes more of 4.43 MHz than the burst's), but a real PAL camera
+                                        was clearly oversaturated there; 40 % of it looked right on the
+                                        goggles (2026-12-13, chroma_pct). test_colour_pal_* */
+#endif
 #define RK_ACC_COHERENT  0.8f
 #define RK_ACC_VOTES     3
 #define RK_ACC_VOTE_MAX  8
@@ -98,6 +104,173 @@ void rk_cvbs_set_acc(int on)
 int rk_cvbs_acc(void)
 {
     return g_acc_on;
+}
+
+/* Picture: noise-adaptive filtering (docs/PICTURE-PLAN.md). The decode thread measures the noise
+ * on every line's sync tip (flat by definition: every step there is noise), relative to the video
+ * span, plus the FM clicks it repairs. Once a field it turns that into the picture SNR and a level
+ * 0..RK_PQ_ONE: 0 above RK_PQ_SNR_HI (nothing extra is computed), RK_PQ_ONE below RK_PQ_SNR_LO. A
+ * worse signal raises the level within a few fields, a better one lowers it over about a second,
+ * so it does not pump on the edge of range. The level drives a horizontal luma low-pass (the
+ * Wiener trade: FM noise rises with frequency, so the noisier the signal, the lower the band that
+ * still carries more picture than noise), a narrower zero-phase chroma filter and the colour,
+ * which fades to grey (and is then not computed at all). Everything works on the line in hand:
+ * no line or field waits for a later one. Mode 0 (sharp) decodes exactly as before. */
+#ifndef RK_PQ_SNR_HI
+#define RK_PQ_SNR_HI    34.0f        /* dB measured: above this, luma level 0 */
+#endif
+#ifndef RK_PQ_SNR_LO
+#define RK_PQ_SNR_LO    18.0f        /* dB measured: below this, luma level RK_PQ_ONE */
+#endif
+/* Colour on its own, lower scale: the zero-phase chroma stays more picture than noise far below
+ * where the luma wants its strongest filter (picture_bench: filtered colour beats grey down to
+ * ~8 dB measured). Full colour above RK_PQ_COL_HI, grey below RK_PQ_COL_LO. */
+#define RK_PQ_COL_HI    12.0f
+#define RK_PQ_COL_LO    5.0f
+#define RK_PQ_CLICK_W   0.02f        /* noise power one click per line adds (span^2 units) */
+#define RK_PQ_MIN_LINES 16u          /* lines a field needs for an estimate */
+static int g_pq_mode = 1, g_pq_force = -1;
+static struct {
+    float acc;                       /* sum of the lines' noise / span^2 this field */
+    unsigned lines, clicks;
+    uint32_t field;
+    int seen;
+    int level, colour, snr_cdb;      /* published (relaxed atomics: the status reads them) */
+    unsigned last_clicks;
+} g_pq;
+
+void rk_cvbs_set_picture(int mode)
+{
+    g_pq_mode = mode < 0 || mode > 2 ? 1 : mode;
+    __builtin_memset(&g_pq, 0, sizeof(g_pq));
+}
+
+int rk_cvbs_picture(void) { return g_pq_mode; }
+void rk_cvbs_force_level(int level) { g_pq_force = level > RK_PQ_ONE ? RK_PQ_ONE : level; }
+int rk_cvbs_pq_level(void) { return __atomic_load_n(&g_pq.level, __ATOMIC_RELAXED); }
+int rk_cvbs_pq_snr_cdb(void) { return __atomic_load_n(&g_pq.snr_cdb, __ATOMIC_RELAXED); }
+unsigned rk_cvbs_pq_clicks(void) { return __atomic_load_n(&g_pq.last_clicks, __ATOMIC_RELAXED); }
+
+/* 10 log10(x) for x > 0, within ~0.05 dB (no libm in the daemon) */
+static float rk_pq_db(float x)
+{
+    union { float f; uint32_t u; } v = { x };
+    const float e = (float)((int)(v.u >> 23 & 255u) - 127);
+    v.u = (v.u & 0x007fffffu) | 0x3f800000u;             /* mantissa in [1, 2) */
+    const float m = v.f - 1.0f;
+    const float l2 = e + m * (1.4425f + m * (-0.7090f + m * (0.4128f + m * -0.1466f)));
+    return 3.0103f * l2;
+}
+
+/* One step of a level towards its target: worse within ~3 fields, better over ~1 s, and a dead
+ * band so it holds still on a steady signal. */
+static int rk_pq_step(int level, float snr, float hi, float lo)
+{
+    int target = (int)((hi - snr) * (float)RK_PQ_ONE / (hi - lo));
+    if (target < 0) target = 0;
+    if (target > RK_PQ_ONE) target = RK_PQ_ONE;
+    if (target > level) return level + (target - level + 1) / 2;
+    if (target < level - 8) {
+        const int down = (level - target + 31) / 32;
+        return level - (down > 2 ? down : 2);
+    }
+    return level;
+}
+
+/* At a field boundary (decode thread): the last field's SNR and the levels the next one gets. */
+static void rk_pq_field(uint32_t field)
+{
+    if (g_pq.seen && field == g_pq.field) return;
+    if (g_pq.seen && g_pq.lines >= RK_PQ_MIN_LINES) {
+        const float n = (float)g_pq.lines;
+        const float noise = g_pq.acc / n + RK_PQ_CLICK_W * (float)g_pq.clicks / n;
+        const float snr = noise > 1e-12f ? -rk_pq_db(noise) : 99.0f;
+        __atomic_store_n(&g_pq.snr_cdb, (int)(snr * 100.0f), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_pq.level, rk_pq_step(g_pq.level, snr, RK_PQ_SNR_HI, RK_PQ_SNR_LO), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_pq.colour, rk_pq_step(g_pq.colour, snr, RK_PQ_COL_HI, RK_PQ_COL_LO), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_pq.last_clicks, g_pq.clicks, __ATOMIC_RELAXED);
+    }
+    g_pq.acc = 0.0f;
+    g_pq.lines = g_pq.clicks = 0;
+    g_pq.field = field;
+    g_pq.seen = 1;
+}
+
+/* The level this line is decoded with. */
+static inline int rk_pq_line_level(void)
+{
+    if (g_pq_mode == 0) return 0;
+    if (g_pq_mode == 2) return RK_PQ_ONE;
+    return g_pq_force >= 0 ? g_pq_force : g_pq.level;
+}
+
+/* Horizontal luma low-pass, per level step: symmetric 7 taps (Q14, sum 16384) on the 640 pixels
+ * (12.2 MHz pixel rate). Gaussian, sigma 0.30 .. 1.10 pixels: -3 dB from ~5.4 down to ~1.5 MHz. */
+#define RK_PQ_STEPS 8
+static int16_t g_pq_taps[RK_PQ_STEPS + 1][4];
+
+static void rk_pq_tables(void)
+{
+    if (g_pq_taps[1][0]) return;
+    for (int k = 1; k <= RK_PQ_STEPS; k++) {
+        const float sg = 0.20f + 0.1125f * (float)k;
+        float w[4], sum = 0.0f;
+        for (int t = 0; t < 4; t++) {
+            /* exp(-t^2 / 2 sg^2) without libm: (1 + x/64)^64 */
+            float x = -(float)(t * t) / (2.0f * sg * sg), e = 1.0f + x / 64.0f;
+            if (e < 0.0f) e = 0.0f;
+            for (int i = 0; i < 6; i++) e *= e;
+            w[t] = e;
+            sum += t ? 2.0f * e : e;
+        }
+        int32_t total = 0;
+        for (int t = 1; t < 4; t++) {
+            g_pq_taps[k][t] = (int16_t)(int)(w[t] / sum * 16384.0f + 0.5f);
+            total += 2 * g_pq_taps[k][t];
+        }
+        g_pq_taps[k][0] = (int16_t)(16384 - total);
+    }
+}
+
+static void rk_pq_luma(int16_t *ycol, int level)
+{
+    const int k = (level * RK_PQ_STEPS + RK_PQ_ONE / 2) / RK_PQ_ONE;
+    if (k <= 0) return;
+    rk_pq_tables();
+    const int32_t t0 = g_pq_taps[k][0], t1 = g_pq_taps[k][1], t2 = g_pq_taps[k][2], t3 = g_pq_taps[k][3];
+    int16_t src[CVBS_OUT_W + 6];
+    for (int x = 0; x < CVBS_OUT_W; x++) src[x + 3] = ycol[x];
+    src[0] = src[1] = src[2] = ycol[0];
+    src[CVBS_OUT_W + 3] = src[CVBS_OUT_W + 4] = src[CVBS_OUT_W + 5] = ycol[CVBS_OUT_W - 1];
+    const int16_t *s = src + 3;
+    for (int x = 0; x < CVBS_OUT_W; x++) {
+        int32_t a = t0 * s[x] + t1 * (s[x - 1] + s[x + 1]) + t2 * (s[x - 2] + s[x + 2]) +
+                    t3 * (s[x - 3] + s[x + 3]);
+        ycol[x] = (int16_t)((a + 8192) >> 14);
+    }
+}
+
+/* Colour strength (Q8) for this line: rescue is grey, sharp and a clean signal full colour. */
+static inline int rk_pq_sat(void)
+{
+    if (g_pq_mode == 0) return 256;
+    if (g_pq_mode == 2) return 0;
+    return RK_PQ_ONE - g_pq.colour;
+}
+
+/* Colour level in percent of the calibrated one (cvbs_acc=1 only): 100 by default */
+static float g_chroma = 1.0f;
+
+void rk_cvbs_set_chroma_pct(unsigned pct)
+{
+    if (pct < 10u) pct = 10u;
+    if (pct > 300u) pct = 300u;
+    g_chroma = (float)pct * 0.01f;
+}
+
+unsigned rk_cvbs_chroma_pct(void)
+{
+    return (unsigned)(g_chroma * 100.0f + 0.5f);
 }
 
 static inline float fast_sinf(float x);
@@ -154,6 +327,38 @@ static int rk_acc_burst(float acc_c, float acc_s, float amp2, uint64_t start, in
     *gain = g > RK_ACC_MAX_GAIN ? RK_ACC_MAX_GAIN : g;
     return 1;
 }
+/* PAL V-switch. A PAL burst sits at 180 deg +- 45 deg from U, the sign following the line's V
+ * phase, so it turns +-90 deg from one line to the next in the free-running subcarrier frame.
+ * Returns 1 on a line whose V is inverted (burst at 225 deg): from the turn against the line
+ * before when that turn is clear, else by line parity from the last line seen. */
+static struct {
+    float c, s;
+    uint64_t start;
+    int valid, sw;
+} g_pal;
+
+static int rk_pal_switch(float acc_c, float acc_s, uint64_t start, float fs, float fsc, int line_len)
+{
+    const double cyc = (double)start * ((double)fsc / (double)fs);
+    const float ph = (float)(cyc - (double)(uint64_t)cyc) * 6.28318530717958647692f;
+    const float cr = fast_cosf(ph), sr = fast_sinf(ph);
+    const float ar = acc_c * cr - acc_s * sr, ai = -acc_s * cr - acc_c * sr;
+    int sw = 0;
+    if (g_pal.valid && start > g_pal.start && line_len > 0) {
+        const uint64_t d = start - g_pal.start;
+        const uint64_t lines = (d + (uint64_t)line_len / 2u) / (uint64_t)line_len;
+        sw = g_pal.sw ^ (int)(lines & 1u);
+        if (lines == 1u) {
+            /* Im(this x conj(previous)): +-|a||b| at a clean 90 deg turn */
+            const float cross = ai * g_pal.c - ar * g_pal.s;
+            const float mag2 = (ar * ar + ai * ai) * (g_pal.c * g_pal.c + g_pal.s * g_pal.s);
+            if (cross * cross > 0.25f * mag2) sw = cross > 0.0f;
+        }
+    }
+    g_pal.c = ar; g_pal.s = ai; g_pal.start = start; g_pal.valid = 1; g_pal.sw = sw;
+    return sw;
+}
+
 #define RK_SHED_MAX 2u       /* skip at most this many fields in a row (floor ~1/3 of fields) */
 
 /* decide render/skip for the NEXT field at a real field boundary (not for gap-ended fields) */
@@ -773,6 +978,79 @@ static void rk_track_levels(const struct rk_line_rec *r, float *blank, float *in
     g_levels.invert = r->invert;
 }
 
+/* Picture: FM clicks filled by a straight line from the good sample before to the good one after
+ * (the line's samples are all here: nothing waits). Returns the clicks (runs) repaired. */
+static unsigned rk_pq_declick(const uint8_t *src, int16_t *dst, int cnt)
+{
+    unsigned clicks = 0;
+    int j = 0;
+#if RK_NEON
+    const uint8x16_t thr = vdupq_n_u8((uint8_t)TX.first_click);
+#endif
+    while (j < cnt) {
+#if RK_NEON
+        if (j + 16 <= cnt) {
+            uint8x16_t mag = vreinterpretq_u8_s8(vabsq_s8(vld1q_s8((const int8_t *)src + j)));
+            if (vmaxvq_u8(vcgeq_u8(mag, thr)) == 0) { j += 16; continue; }
+        }
+#endif
+        if (!TX.clk[src[j]]) { j++; continue; }
+        int e = j;
+        while (e < cnt && TX.clk[src[e]]) e++;
+        const int32_t a = j ? dst[j - 1] : (e < cnt ? dst[e] : 0);
+        const int32_t b = e < cnt ? dst[e] : a;
+        const int32_t len = e - j + 1;
+        for (int t = j; t < e; t++) dst[t] = (int16_t)(a + (b - a) * (t - j + 1) / len);
+        clicks++;
+        j = e;
+    }
+    return clicks;
+}
+
+/* Picture: chroma low-pass forward and then backward (zero phase: the colour stays on its pixels
+ * instead of trailing ~2 pixels right). The pole is a shift, so the serial loop has no multiply:
+ * 1/4 per pass, 1/8 from half the level up. */
+static void rk_pq_chroma(int32_t *ucol, int32_t *vcol, int level)
+{
+    const int sh = level >= RK_PQ_ONE / 2 ? 3 : 2, rnd = 1 << (sh - 1);
+    int32_t uf = 0, vf = 0;
+    for (int x = 0; x < CVBS_OUT_W; x++) {
+        uf += (ucol[x] - uf + rnd) >> sh;
+        vf += (vcol[x] - vf + rnd) >> sh;
+        ucol[x] = uf;
+        vcol[x] = vf;
+    }
+    for (int x = CVBS_OUT_W - 1; x >= 0; x--) {
+        uf += (ucol[x] - uf + rnd) >> sh;
+        vf += (vcol[x] - vf + rnd) >> sh;
+        ucol[x] = uf;
+        vcol[x] = vf;
+    }
+}
+
+/* Picture: chroma noise is new on every line, so after the horizontal filter it still shows as
+ * coloured stripes. Blend each line's chroma with the row above it in the same field (already
+ * decoded: a recursive filter downwards, nothing waits), the more the higher the level. A row
+ * that does not follow the last one (a gap, a new field) starts fresh. */
+static struct { int32_t u[CVBS_OUT_W], v[CVBS_OUT_W]; int row; uint32_t field; } g_pq_vc = { .row = -9 };
+
+static void rk_pq_chroma_vertical(int32_t *ucol, int32_t *vcol, const struct rk_cvbs_line *v, int level)
+{
+    const int follows = (int)v->row == g_pq_vc.row + 1 && v->frames_completed == g_pq_vc.field;
+    if (follows && level > 0) {
+        /* Q14, up to 0.65; |u|, |v| <= 65535, so the product stays in 32 bits */
+        const int32_t keep = (int32_t)level * 10650 / RK_PQ_ONE;
+        for (int x = 0; x < CVBS_OUT_W; x++) {
+            ucol[x] += ((g_pq_vc.u[x] - ucol[x]) * keep + 8192) >> 14;
+            vcol[x] += ((g_pq_vc.v[x] - vcol[x]) * keep + 8192) >> 14;
+        }
+    }
+    __builtin_memcpy(g_pq_vc.u, ucol, sizeof g_pq_vc.u);
+    __builtin_memcpy(g_pq_vc.v, vcol, sizeof g_pq_vc.v);
+    g_pq_vc.row = (int)v->row;
+    g_pq_vc.field = v->frames_completed;
+}
+
 static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, int nv12, uint8_t *ny, uint8_t *nuv)
 {
     static int16_t lbuf[RK_FX_WARM + 2048 + 2], xbuf[RK_FX_WARM + 2048 + 2];
@@ -791,6 +1069,9 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
     rk_fx_tables(d, r->sample_rate_hz, is_pal);
     const float fsc = is_pal ? 4433618.75f : 3579545.45f;
     const float sc_half_f = 0.5f * fs / fsc;
+    rk_pq_field(r->v.frames_completed);
+    const int pq_on = g_pq_mode != 0, pq_level = rk_pq_line_level();
+    unsigned pq_clicks = 0;
 
     /* 1. the line's samples: FM_S8 -> Q12 radians, declick, the video LPF. Only the stretch the
      * burst and the pixels read: [lo, hi). The eight-tap FIR has no feedback
@@ -822,7 +1103,9 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
         }
 #endif
         for (; j < cnt; j++) dst[j] = (int16_t)(((int8_t)src[j] * sgn + 128) >> 8);
-        if (declick && TX.first_click <= 255) {
+        if (declick && TX.first_click <= 255 && pq_on) {
+            pq_clicks = rk_pq_declick(src, dst, cnt);
+        } else if (declick && TX.first_click <= 255) {
             j = 0;
 #if RK_NEON
             /* 16 codes at a time; a block with a click is stepped through below */
@@ -900,6 +1183,20 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
             video_span = 0.65f * (line_sync_h * 2.5f) + 0.35f * video_span;
         if (video_span < 0.04f) video_span = 0.04f;
         inv = 1.0f / video_span;
+        /* picture: the noise on the sync tip (raw samples, xs[j] = sample lo + j), as a share of
+         * the video span: half the mean squared step is the noise power of one sample */
+        int m = (st_s1 < hi ? st_s1 : hi) - lo;
+        if (m > 8) {
+            int64_t q = 0;
+            for (int j = 1; j < m; j++) {
+                int32_t dlt = xs[j] - xs[j - 1];
+                q += (int64_t)dlt * dlt;
+            }
+            const float per = (float)q / (2.0f * 16777216.0f * (float)(m - 1));
+            g_pq.acc += per * inv * inv;
+            g_pq.lines++;
+            g_pq.clicks += pq_clicks;
+        }
     }
     int32_t blank = rk_fx_round(blank_f * 4096.0f);
     if (blank > 32767) blank = 32767;
@@ -907,7 +1204,7 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
 
     /* 2. the colour burst, as rk_line_decode (amplitudes from the integer sums) */
     const int bp_s0 = r->bp_s0, bp_s1 = r->bp_s1;
-    int use_chroma = 0;
+    int use_chroma = 0, pal_vneg = 0;
     float burst_cos = 1.0f, burst_sin = 0.0f, acc_gain = 1.0f;
     if (r->enable_color && fs >= 10000000.0f && bp_s1 > bp_s0 + 12) {
         int cb0 = (int)(5.3f * us_to_s);
@@ -934,6 +1231,14 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
                 float inv_amp = 1.0f / (rr + 1e-6f);
                 burst_cos = -acc_c * inv_amp;
                 burst_sin = -acc_s * inv_amp;
+                if (is_pal) {
+                    /* back onto the mean burst axis (-U), and V the right way up */
+                    pal_vneg = rk_pal_switch(acc_c, acc_s, r->start, fs, fsc, n);
+                    const float h = 0.70710678f, sn = pal_vneg ? h : -h;
+                    const float rc = burst_cos * h - burst_sin * sn;
+                    burst_sin = burst_sin * h + burst_cos * sn;
+                    burst_cos = rc;
+                }
                 use_chroma = 1;
                 d->color_locked = 1;
             } else {
@@ -977,9 +1282,14 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
         inv *= 1.0f / (1.0f - RK_ACC_SETUP);
     }
     rk_fx_comb(lb, i0, f0, ip, fp, in, fn, blank, cc == TX.c, ycol, ccol);
+    /* picture: the level's luma low-pass, and the colour it leaves (grey: no chroma at all) */
+    const int pq_sat = rk_pq_sat();
+    if (pq_level) rk_pq_luma(ycol, pq_level);
+    if (!pq_sat) use_chroma = 0;
     struct rk_fx_mat m;
     /* cvbs_acc: the ACC gain and the calibration go into the matrix (its shift has the room) */
-    rk_fx_matrix(inv, g_acc_on && use_chroma ? acc_gain * RK_ACC_CAL : 1.0f, &m);
+    rk_fx_matrix(inv, (g_acc_on && use_chroma ? acc_gain * g_chroma * (is_pal ? RK_ACC_CAL_PAL : RK_ACC_CAL) : 1.0f) *
+                      (pq_sat < 256 ? (float)pq_sat * (1.0f / 256.0f) : 1.0f), &m);
     if (use_chroma) {
         /* 2.45 x the burst reference in Q12 (x the ACC gain), the float path's 1-pole chroma LPF
          * (0.70 / 0.30) */
@@ -997,12 +1307,21 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
         const int32_t bc2 = rk_fx_round(cg * burst_cos * 4096.0f);
         const int32_t bs2 = rk_fx_round(cg * burst_sin * 4096.0f);
         rk_fx_chroma(cc, cs, ccol, (int16_t)bc2, (int16_t)bs2, ucol, vcol);
-        int32_t uf = 0, vf = 0;
-        for (int x = 0; x < CVBS_OUT_W; x++) {
-            uf += ((ucol[x] - uf) * 9830 + 16384) >> 15;
-            vf += ((vcol[x] - vf) * 9830 + 16384) >> 15;
-            ucol[x] = uf;
-            vcol[x] = vf;
+        if (pq_on) {
+            /* PAL: V the right way up before the filters (they mix neighbouring pixels and rows) */
+            if (pal_vneg)
+                for (int x = 0; x < CVBS_OUT_W; x++) vcol[x] = -vcol[x];
+            rk_pq_chroma(ucol, vcol, pq_level);
+            rk_pq_chroma_vertical(ucol, vcol, &r->v, pq_level);
+        } else {
+            int32_t uf = 0, vf = 0;
+            const int32_t vs = pal_vneg ? -1 : 1;
+            for (int x = 0; x < CVBS_OUT_W; x++) {
+                uf += ((ucol[x] - uf) * 9830 + 16384) >> 15;
+                vf += ((vs * vcol[x] - vf) * 9830 + 16384) >> 15;
+                ucol[x] = uf;
+                vcol[x] = vf;
+            }
         }
     }
     rk_fx_yuv(ycol, use_chroma ? ucol : 0, use_chroma ? vcol : 0, &m, y8, cb8, cr8);

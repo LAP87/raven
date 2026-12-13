@@ -304,6 +304,11 @@ void raven_draw_receiver(tg_ui *ui, const raven_model *m, int sel)
     tg_ui_rect(ui, MENU_X + 32, y - 2, MENU_W - 64, 2, 0, RV_LINE);
     const char *std = m->std_setting == 1 ? "NTSC" : m->std_setting == 2 ? "PAL" : "Auto";
     row(ui, MENU_X, y, MENU_W, ROW_H, "Video standard", std, ROW_CHOICE, sel == RAVEN_RX_STD, RV_TEXT); y += ROW_H;
+    row(ui, MENU_X, y, MENU_W, ROW_H, "Picture",
+        m->picture == 1 ? "Sharp" : m->picture == 2 ? "Rescue" : "Auto",
+        ROW_CHOICE, sel == RAVEN_RX_PICTURE, RV_TEXT); y += ROW_H;
+    row(ui, MENU_X, y, MENU_W, ROW_H, "Bandwidth", m->bw20 ? "20 MHz (exp.)" : "10 MHz",
+        ROW_CHOICE, sel == RAVEN_RX_BW, RV_TEXT); y += ROW_H;
     row(ui, MENU_X, y, MENU_W, ROW_H, "Aspect ratio",
         m->aspect == 1 ? "4:3" : m->aspect == 2 ? "16:9" : "Auto",
         ROW_CHOICE, sel == RAVEN_RX_ASPECT, RV_TEXT); y += ROW_H;

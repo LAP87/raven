@@ -34,6 +34,19 @@ void rk_cvbs_set_load(int behind);
 /* Colour: ACC, phase colour killer, NTSC setup (1, default) or the old colour path (0). */
 void rk_cvbs_set_acc(int on);
 int rk_cvbs_acc(void);
+void rk_cvbs_set_chroma_pct(unsigned pct);
+unsigned rk_cvbs_chroma_pct(void);
+/* Picture: noise-adaptive filtering (docs/PICTURE-PLAN.md). Mode 0 sharp (the old pixels, bit for
+ * bit), 1 auto (the level follows the measured noise), 2 rescue (the strongest level, no colour).
+ * The level runs 0 (clean: nothing extra is computed) to RK_PQ_ONE (rescue). force >= 0 pins the
+ * level in auto (tests and calibration); -1 lets the meter drive it. */
+#define RK_PQ_ONE 256
+void rk_cvbs_set_picture(int mode);
+int rk_cvbs_picture(void);
+void rk_cvbs_force_level(int level);
+int rk_cvbs_pq_level(void);          /* the level the current field is decoded with */
+int rk_cvbs_pq_snr_cdb(void);        /* the last field's measured picture SNR, centi-dB */
+unsigned rk_cvbs_pq_clicks(void);    /* FM clicks repaired in the last field */
 /* 1 if the field that just completed was decoded (the caller should commit it to the display). */
 int rk_cvbs_last_rendered(void);
 /* Total fields skipped by the load shed. */

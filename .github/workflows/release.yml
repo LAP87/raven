@@ -39,7 +39,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld llvm qemu-user
-          python -m pip install -q numpy pytest ziglang
+          python -m pip install -q numpy pytest ziglang pillow
           echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
       - name: Host tests
         run: python -m pytest -q host/tests

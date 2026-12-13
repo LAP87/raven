@@ -294,7 +294,7 @@ def test_compare_dumps_sees_rounding_and_missing_rows():
     assert nr.compare_dumps(a, dump([(0, 0, px)]))["rows_only_one_side"] == 1
 
 
-def _bar_colour(exe, tmp_path, pal, burst_scale, acc=1):
+def _bar_colour(exe, tmp_path, pal, burst_scale, acc=1, pq=0):
     """Colour strength of the 75 % bars as a share of their correct Cb/Cr, and the largest hue
     error (degrees), with the burst and the chroma both at burst_scale x nominal."""
     import math
@@ -303,7 +303,7 @@ def _bar_colour(exe, tmp_path, pal, burst_scale, acc=1):
     src.write_bytes(nr.to_fm_s8(nr.composite(pal, 8, burst_ire=20.0, cscale=burst_scale)).tobytes())
     dump = tmp_path / "bars.dump"
     subprocess.run([str(exe), f"in={src}", "color=1", "std=" + ("pal" if pal else "ntsc"), f"acc={acc}",
-                    f"dump={dump}"], check=True, capture_output=True)
+                    f"pq={pq}", f"dump={dump}"], check=True, capture_output=True)
     d = read_dump(dump.read_bytes())
     px = np.array([d[sorted(d)[5]][r] for r in range(30, 60)])
     share, hue = [], []
@@ -332,6 +332,18 @@ def test_colour_ntsc_bars_have_their_level_and_a_weak_burst_keeps_colour(tmp_pat
     assert share == 0.0
 
 
+def test_colour_pal_bars_have_their_hue_and_level(tmp_path):
+    """PAL V-switch: the burst swings +-45 deg about -U line to line and V flips with it. Locked
+    to each line's burst without the switch, the bars came out on one axis (hue off by up to
+    134 deg: red as green, white as purple) at 0.63 of their level. The level is set to 40 % of
+    the bars' (RK_ACC_CAL_PAL, what looked right from a real PAL camera on the goggles)."""
+    exe = nr.build_host(tmp_path)
+    for scale, lo, hi in ((1.0, 0.35, 0.45), (0.5, 0.3, 0.45)):
+        share, hue = _bar_colour(exe, tmp_path, True, scale)
+        assert lo <= share <= hi, (scale, share)
+        assert hue < 10.0, (scale, hue)
+
+
 def test_colour_noise_stays_grey(tmp_path):
     from raven_analog.fmrec import read_dump
     exe = nr.build_host(tmp_path)
@@ -343,3 +355,14 @@ def test_colour_noise_stays_grey(tmp_path):
     px = np.array([d[f][r] for f in d for r in d[f]])
     coloured = np.mean(np.any((((px >> 8) & 255) != 128) | (((px >> 16) & 255) != 128), axis=1))
     assert coloured < 0.02, coloured
+
+
+def test_colour_bars_keep_their_hue_and_level_in_picture_auto(tmp_path):
+    """Picture Auto (docs/PICTURE-PLAN.md) filters the chroma with its own zero-phase and
+    vertical filters: on clean bars (level 0) the PAL V-switch and the NTSC level must hold
+    there too, within the same bounds as Sharp."""
+    exe = nr.build_host(tmp_path)
+    for pal, lo, hi in ((False, 0.85, 1.1), (True, 0.33, 0.47)):
+        share, hue = _bar_colour(exe, tmp_path, pal, 1.0, pq=1)
+        assert lo <= share <= hi, (pal, share)
+        assert hue < 10.0, (pal, hue)
