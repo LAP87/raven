@@ -378,3 +378,53 @@ The daemon enables the flag when the hook advertises `RK_FM_CAP_FAST_GAIN` and t
 is not ported (`g_gain_ok == 0`), i.e. N3. The manual five-table path (`CMD_SET_GAIN`) still
 needs the N3 `GAIN_STATE` word (the G3 `0x71248f40` is zero on N3); the fast path is the one
 in use and it is the one that works with the held window.
+
+## First picture on the N3 (2026-12-13, PC bringup)
+
+With the hook + CP loaded from the PC, `rk_analogd --ipc /data/local/tmp/raven-analog
+--live --freq 5806` runs on the A55:
+
+```
+mode=analog  demod=quadversity  quad_path=cp  freq_mhz=5806
+signal_db=-44  hsync=100  frames=406  cfg=1  stream=1
+search_hold=1  search_held=1  fast_gain=active  fast_gain_db=33
+canvas=file-argb
+```
+
+`sdr-canvas.bin` (64-byte header + 640×360 ARGB) holds a real NTSC picture with the OSD
+`R5 5806MHz FM S8 NTSC QUADFUSION`. The horizontal tearing is the 3 ms ring / CP scheduling
+(`quad_retries` and `st_gap_other`), not the AGC cycle.
+
+### IPC path
+
+`analog_conf.h` now sets `RK_ANALOG_IPC` to `TG_PATH_RUN "/raven-analog"` when a runtime
+contract is on the include path (Raven standalone: `/data/raven/run/raven-analog`;
+tinkerglass: `/data/tinkerglass/run/raven-analog`) and keeps `/dev/raven-analog` without
+one. `rk_analogd --ipc` accepts any absolute directory (the tmpfs requirement is gone), so
+`/data/local/tmp/raven-analog` works for a bench run.
+
+`analog_view.c` skips `sparrow_prepare_on_device` when the IPC directory and a 60-byte
+`l1c.cfg` exist (`sizeof SP_G3_1600_CFG == 60`, the same `struct rk_cfg` as N3). A PC
+bringup therefore only needs the N3 `l1c.cfg` (and `band4`) pre-placed; the view launches
+the daemon against the already-running hook.
+
+### Standalone runtime / VIDEO0 on N3 — install is blocked by SELinux (2026-12-13)
+
+The standalone package now builds (with NDK r27c: `raven-0.1.01-*-standalone.zip`, 875 KB,
+`tgd` + `loader.so` + `core.display/menu/background` + the mod + `rk_analogd`). The
+`rk_analogd` unit in `mod.json` needed `receiver/s2` on the include path.
+
+Installing it on the N3 0900 from the bench does **not** work as the G3 flasher does it:
+
+- `/vendor` is `ro`; a `mount -o remount,rw /vendor` succeeds from the `dji_services`
+  context (the `dji_blackbox` RCE), but `mkdir /vendor/raven` is then denied by SELinux
+  (`vendor_file` is not writable for that domain);
+- `tgd` in `/data/raven/stage/files/bin` is not executable by `dji_services`
+  (`shell_data_file` → `execute_no_trans` denied);
+- SELinux is **Enforcing** and `setenforce 0` is denied even as `dji_services`; the G3
+  flasher's "SELinux permissive (fw 1600 known addresses)" step has no N3 0900 equivalent
+  here.
+
+So the standalone/VIDEO0 path is not yet testable on this unit; the PC-bringup daemon path
+(`rk_analogd --ipc /data/local/tmp/raven-analog`) is, and it produced the picture above.
+`/vendor` was remounted back to `ro` after the attempt.

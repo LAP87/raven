@@ -74,6 +74,9 @@
           "receiver/device/rk_analogd.c",
           "receiver/device/rk_cvbs_demod.c"
         ],
+        "include": [
+          "receiver/s2"
+        ],
         "cflags": [
           "-ffreestanding",
           "-fno-builtin",
