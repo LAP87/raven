@@ -646,7 +646,7 @@ def test_analog_conf_and_scan_results_parsing():
             "  *out_freq1 = sc.e[1].freq;\n"
             "  rk_conf_t c;\n"
             "  rk_conf_parse(&c, \"band=F\\nchannel=3\\nfreq_mhz=5800\\nlocked=1\\nrf_assist=0\\nstd=pal\\nscan_all=1\\n\");\n"
-            "  if (c.band != 3 || c.channel != 3 || c.freq != 5800 || !c.locked || c.rf_assist || c.std != 2 || !c.scan_all) return -2;\n"
+            "  if (c.band != 3 || c.channel != 3 || c.freq != 5800 || !c.locked || !c.rf_assist /* RF mode is gone: always on */ || c.std != 2 || !c.scan_all) return -2;\n"
             "  if (c.aspect != 0) return -10;\n"
             "  rk_conf_parse(&c, \"aspect=4:3\\r\\n\");\n"
             "  if (c.aspect != 1) return -11;\n"
