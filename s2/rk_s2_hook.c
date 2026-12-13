@@ -111,7 +111,7 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define CMD_SET_CFG          15u  /* Raven: payload = struct rk_cfg after the request */
 #define CMD_INFO             16u  /* Raven: version, profile id, cfg state */
 #define CMD_IQ_CAPTURE_TS    17u  /* Raven: CMD_IQ_CAPTURE + a SysTick stamp taken with the stop pointer */
-#define CMD_IQ_STREAM_BLK    18u  /* Raven: continuous stream in 32 KB blocks with headers (rk_blk_hdr) */
+#define CMD_IQ_STREAM_BLK    18u  /* Raven: continuous stream with rk_blk_hdr */
 #define CMD_GATEB            20u  /* Raven: gate B. a0 = 1 arm / 0 disarm. Re-parks the analog
                                   * tune into the link-context slots every block so the stock
                                   * re-acquisition cannot steal the receiver (data-only). */
@@ -727,7 +727,7 @@ RK_COLD static uint32_t run_iq_capture(uint32_t cfg, uint32_t len, uint32_t ant_
 /* ---- Raven block stream (CMD_IQ_STREAM_BLK): QuadFusion. a0 = 3 (all four antennas), a1 = 5
  * (FM_S8: signed FM phase difference, one byte per sample, 127 codes per pi radians), a2 = bytes
  * to send (0 = 64 MB), a3 = mode flags (rk_demod_mode.h: RK_FM_IQ8X4_FLAG required).
- * Every block is RK_BLK_BYTES: a 32-byte header, then the samples. The header carries the
+ * Every 16 or 32 KiB block has a 32-byte header, then the samples. The header carries the
  * absolute index of the block's first input sample since the stream started, so the host sees
  * exactly where the stream fell behind and skipped ahead, and a SysTick stamp for the V-sync timebase.
  * Continuous across requests: the dump keeps running when a request ends, and the next request
@@ -738,8 +738,7 @@ RK_COLD static uint32_t run_iq_capture(uint32_t cfg, uint32_t len, uint32_t ant_
  * The ring is read in 32-byte bursts (four 8-byte samples, LDM) instead of one uncached word per
  * sample, which is what limited CMD_IQ_STREAM_I8 to ~10 MB/s. */
 #define RK_BLK_MAGIC  0x31424b52u   /* "RKB1" */
-#define RK_BLK_BYTES  32768u
-_Static_assert(2u * RK_BLK_BYTES == RK_OUT_BYTES, "USB ping-pong fits in the output window");
+_Static_assert(2u * RK_FM_BLOCK_MAX == RK_OUT_BYTES, "USB ping-pong fits in the output window");
 #define RK_FMT_FM_S8  5u         /* one signed phase-difference byte per IQ sample */
 struct __attribute__((packed)) rk_blk_hdr {
     uint32_t magic, seq;
@@ -988,7 +987,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
                               uint32_t decim, int continuous)
 {
     const uint32_t requested_modes = decim & (RK_FM_ASYNC_USB_FLAG | RK_FM_DMA_HALVES_FLAG | RK_FM_BENCH_FLAG |
-                                              RK_FM_IQ8X4_FLAG);
+                                              RK_FM_IQ8X4_FLAG | RK_FM_SHORT_BLOCK_FLAG);
     /* one gain for all four receivers, as upstream tinkerglass does for IQ8X4 (hook.c fg_frame) */
     const uint32_t fast = (decim & RK_FM_FAST_GAIN_FLAG) != 0;
     if (ant_sel != 3u || fmt != RK_FMT_FM_S8 || !(decim & RK_FM_IQ8X4_FLAG) || g_cfg.layout != LAYOUT_G3) {
@@ -1002,9 +1001,10 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
     uint32_t sb = 8u;     /* the IQ8X4 record stride, set by the probe */
     uint32_t ring_n = ring_len / sb;
     if (total_out_bytes == 0u) total_out_bytes = 0x04000000u;
-    uint32_t nblk = total_out_bytes / RK_BLK_BYTES;
+    const uint32_t block_bytes = rk_fm_block_bytes(requested_modes);
+    uint32_t nblk = total_out_bytes / block_bytes;
     if (nblk == 0u) nblk = 1u;
-    const uint32_t data_bytes = RK_BLK_BYTES - (uint32_t)sizeof(struct rk_blk_hdr);
+    const uint32_t data_bytes = block_bytes - (uint32_t)sizeof(struct rk_blk_hdr);
     const uint32_t nsamp = data_bytes & ~3u;   /* FM_S8: one byte a sample */
     const uint32_t nin = nsamp;
 
@@ -1085,7 +1085,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
     }
     uint32_t b = 0, padding = 0;
     g_sp.on = 0u;
-    struct odji_rsp hdr0 = { ODJI_MAGIC, CMD_IQ_STREAM_BLK, ST_OK, nblk * RK_BLK_BYTES };
+    struct odji_rsp hdr0 = { ODJI_MAGIC, CMD_IQ_STREAM_BLK, ST_OK, nblk * block_bytes };
     if (!continuous && usb_send_all(dev, (const uint8_t *)&hdr0, sizeof(hdr0)) < 0) goto stop;
 
     if (!resume) {
@@ -1209,12 +1209,12 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
         }
 
         uint32_t tcl0 = rk_dwt_cycles();
-        rk_dcache_clean((uint32_t)(uintptr_t)out, RK_BLK_BYTES);
+        rk_dcache_clean((uint32_t)(uintptr_t)out, block_bytes);
         uint32_t tu0 = rk_dwt_cycles();
         g_prof.clean_cycles += tu0 - tcl0;
         g_prof_v2.clean_cycles += tu0 - tcl0;
 
-        if (usb_send_all_profiled(dev, out, RK_BLK_BYTES,
+        if (usb_send_all_profiled(dev, out, block_bytes,
                                   &g_prof_v2.usb_cycles, &g_prof_v2.wait_cycles) < 0) goto stop;
         g_prof.usb_cycles += rk_dwt_cycles() - tu0;
         g_prof.blocks++;
@@ -1246,12 +1246,12 @@ stop:
         /* Finish a committed response on DMA failure. These wire blocks carry no samples.
          * The next window starts a new capture, so the daemon reacquires sync. */
         uint8_t *blank = g_rk_cache_on ? (uint8_t *)(uintptr_t)RK_OUT_CACHED_BASE : rk_stream_scratch();
-        memset(blank, 0, RK_BLK_BYTES);
+        memset(blank, 0, block_bytes);
         struct rk_blk_hdr *bh = (struct rk_blk_hdr *)blank;
         bh->magic = RK_BLK_MAGIC;
         bh->info = fmt | (1u << 8) | (1u << 24);
-        rk_dcache_clean((uint32_t)(uintptr_t)blank, RK_BLK_BYTES);
-        while (padding--) if (usb_send_all(dev, blank, RK_BLK_BYTES) < 0) break;
+        rk_dcache_clean((uint32_t)(uintptr_t)blank, block_bytes);
+        while (padding--) if (usb_send_all(dev, blank, block_bytes) < 0) break;
     }
     rk_cache_off();
 }
@@ -1368,7 +1368,7 @@ RK_COLD static void rk_sdr_task(void *arg)
             /* bits 8..: what this hook streams (rk_demod_mode.h): QuadFusion on the CP, G3 only */
             if (g_cfg.layout == LAYOUT_G3)
                 info[2] |= (RK_FM_CAP_QUAD | RK_FM_CAP_CACHE | RK_FM_CAP_CP_FUSION |
-                            RK_FM_CAP_FAST_GAIN) << 8;
+                            RK_FM_CAP_FAST_GAIN | RK_FM_CAP_SHORT_BLOCK) << 8;
             info[3] = XTASK_GET_TICK();
             memcpy(&info[4], k_profile_id, 32);
             send_rsp(opened, CMD_INFO, ST_OK, info, sizeof(info));

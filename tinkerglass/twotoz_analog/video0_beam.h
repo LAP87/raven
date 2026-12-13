@@ -13,7 +13,6 @@
 #include <sys/system_properties.h>
 #include <sys/wait.h>
 
-#define V0_BEAM_TOP 80u
 
 /* Measured Goggles 3 01.00.1600 output_ctrl(1) -> first VSync bimodal latencies (us) */
 #define V0_SCREEN_START_US      7870
@@ -249,6 +248,7 @@ struct v0_beam_state {
     struct rk_beam_pacer pacer;
     v0_buf_t *front;
     uint64_t ready_after, last_progress, target, last_cmd_us;
+    uint64_t completed_us, syncing_since;
     uint32_t field, aborted_field, reset, period;
     uint32_t cmd_gen, set_h, set_v, pending_op;
     unsigned next_row, height;
@@ -301,6 +301,7 @@ static void v0_beam_release_front(struct v0_beam_state *beam)
         beam->front = NULL;
     }
     beam->seed = 0;
+    beam->completed_us = 0;
     beam->target = 0;
 }
 
@@ -427,6 +428,7 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
     uint32_t reset = __atomic_load_n(&ring->reset, __ATOMIC_ACQUIRE);
     if (reset != beam->reset || (height && beam->height && height != beam->height)) {
         beam->reset = reset;
+        beam->syncing_since = now;
         v0_beam_release_front(beam);
         rk_beam_pacer_reset_signal(&beam->pacer);
         beam->height = height;
@@ -451,13 +453,21 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         beam->pending_op = V0_BEAM_CMD_NONE;
     }
     if (height != 240u && height != 288u) {
+        beam->syncing_since = 0;
         if (beam->front) v0_beam_release_front(beam);
         return;
     }
+    if (!beam->syncing_since || beam->height != height) beam->syncing_since = now;
     beam->height = height;
-
-    if (beam->pacer.fallback_whole)
+    /* Partial stripes cannot keep a stale front buffer alive indefinitely. */
+    if ((beam->front && now > (beam->completed_us ? beam->completed_us : beam->ready_after) + 200000u) ||
+        (!beam->front && now - beam->syncing_since > 3000000u)) {
+        v0_beam_stop(beam, ring);
+        beam->failed = 1;
         return;
+    }
+
+    if (beam->pacer.fallback_whole) return;
 
     /* Switch panel from stock 100 Hz (or wrong standard) to matched 59.94 / 50.00 Hz rate! */
     if (!rk_beam_clock_matches(&beam->clock, height)) {
@@ -589,14 +599,12 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             continue;
         }
 
-        if (bottom > V0_BEAM_TOP) {
+        {
             v0_buf_t *b = beam->front;
-            v0_scale_nv12_rows(s->y, s->uv, height, row, end, V0_BEAM_TOP, b->y, b->uv, b->stride);
-            unsigned luma_start = rk_scale_row_start(row, height, V0_PANEL_H);
+            v0_vshift = s->vshift;
+            v0_scale_nv12_rows(s->y, s->uv, height, row, end, 0u, b->y, b->uv, b->stride);
             unsigned luma_end = rk_scale_row_start(end, height, V0_PANEL_H);
-            if (luma_start < V0_BEAM_TOP) luma_start = V0_BEAM_TOP;
-            if (uv_top < V0_BEAM_TOP) uv_top = V0_BEAM_TOP;
-            v0_beam_flush(b->y, b->stride, luma_start, luma_end);
+            v0_beam_flush(b->y, b->stride, top, luma_end);
             v0_beam_flush(b->uv, b->stride, uv_top / 2u, bottom / 2u);
             if (v0_now_us() + RK_BEAM_POST_FLUSH_LEAD_US >=
                 rk_beam_row_time(&beam->clock, beam->target, top)) {
@@ -620,6 +628,7 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         beam->last_progress = v0_now_us();
         if (end == height) {
             beam->target = 0;
+            beam->completed_us = beam->syncing_since = beam->last_progress;
             __atomic_add_fetch(&ring->shown, 1u, __ATOMIC_RELAXED);
             if (rk_beam_pacer_finish_field(&beam->pacer, beam->clock.period_us)) {
                 v0_beam_handle_window_decision(beam, ring, height);

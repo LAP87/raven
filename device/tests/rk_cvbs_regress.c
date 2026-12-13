@@ -48,6 +48,7 @@ static fm_cvbs_demod_t g_d;
 /* per-field FNV-1a 64 over (row index, row pixels) in decode order */
 static uint64_t g_hash = 1469598103934665603ull;
 static unsigned g_rows, g_fields, g_field_color, g_last_field = ~0u;
+static int g_field_vshift;
 
 static uint64_t fnv(uint64_t h, const void *p, size_t n)
 {
@@ -91,10 +92,10 @@ static uint64_t nv12_hash(void)
 static void emit_field(void)
 {
     if (!g_rows) return;
-    printf("field n=%u rows=%u color=%u hash=%016llx nv12=%016llx pq_level=%d pq_snr_cdb=%d pq_clicks=%u\n",
+    printf("field n=%u rows=%u color=%u hash=%016llx nv12=%016llx pq_level=%d pq_snr_cdb=%d pq_clicks=%u vshift=%d\n",
            g_fields++, g_rows, g_field_color,
            (unsigned long long)(g_out_nv12 ? 0 : g_hash), (unsigned long long)nv12_hash(),
-           rk_cvbs_pq_level(), rk_cvbs_pq_snr_cdb(), rk_cvbs_pq_clicks());
+           rk_cvbs_pq_level(), rk_cvbs_pq_snr_cdb(), rk_cvbs_pq_clicks(), g_field_vshift);
     g_hash = 1469598103934665603ull;
     g_rows = g_field_color = 0;
     memset(g_have, 0, sizeof g_have);
@@ -106,6 +107,7 @@ static void field_check(const struct rk_cvbs_line *l)
         emit_field();
         g_last_field = l->frames_completed;
     }
+    g_field_vshift = l->vshift;
 }
 
 /* out=nv12: the decoder writes into this field's rows (runs before line_sink for the line) */

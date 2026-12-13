@@ -164,7 +164,7 @@ def summarize(snapshots):
     if timings:
         report["pipeline_timings"] = timings
     for key in ("q13_gate", "direct_field", "native_height", "usb_loan", "low_latency_jobs", "usb_window_blocks",
-                "s2_persistent_fm", "s2_persistent_failed", "beam_panel_hz_milli", "beam_lead_us",
+                "usb_block_bytes", "s2_persistent_fm", "s2_persistent_failed", "beam_panel_hz_milli", "beam_lead_us",
                 "beam_skew_ppm_x100", "beam_field_ns"):
         if key in first and key in last:
             report[key] = sorted({s[key] for s in snapshots if key in s})

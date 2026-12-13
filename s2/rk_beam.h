@@ -53,6 +53,7 @@
 struct rk_beam_stripe {
     uint32_t field;
     uint16_t row, height;
+    int32_t vshift;                 /* field parity, quarter field lines (rk_cvbs_line.vshift) */
     uint64_t ready_us;
     uint8_t y[RK_BEAM_WIDTH * RK_BEAM_ROWS];
     uint8_t uv[RK_BEAM_WIDTH * (RK_BEAM_ROWS / 2u)];

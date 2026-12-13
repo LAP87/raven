@@ -1,7 +1,36 @@
 # Picture: noise-adaptive decoding (Auto / Sharp / Rescue)
 
-Status: 2026-12-13, v0.1.03. Implemented and **host-tested** (synthetic FM channel, real decoder
+Status: 2026-12-13, v0.1.05. Implemented and **host-tested** (synthetic FM channel, real decoder
 source); compiled for the goggles; **not yet verified on actual Raven hardware**.
+
+## v0.1.05 Auto compared with v0.1.04
+
+On weak signals, Auto blends luma with the preceding decoded row of the same field.
+For noise levels 128 to 256, the threshold T ranges from 4 to 24 Y codes based on
+the measured SNR. Up to T, the correction is half the difference. It tapers to zero
+at 2T so a high-contrast edge stays intact. The maximum adjustment is 12 codes.
+Low-contrast horizontal detail can soften. The decoder holds one extra 640-byte
+luma row and does not wait for another line. ARM64 processes 16 pixels at a time.
+
+Below level 128, Auto uses a quarter of the preceding filtered chroma when the
+sum of the absolute U and V differences is below 10% of the video span.
+Larger colour transitions pass through unchanged by this vertical stage.
+Both vertical filters start fresh after sample gaps, skipped rows and field boundaries.
+Sharp and Rescue retain their previous filters. The receiver stays at 10 MHz.
+
+Host-tested using the NTSC photo fixture below, seed 7, with the same Sharp calibration
+on both versions. Values are PSNR in dB. Higher means less error against the source.
+
+| CNR | Y 0.1.04 | Y 0.1.05 | Colour 0.1.04 | Colour 0.1.05 |
+|---|---:|---:|---:|---:|
+| 40 dB | 34.62 | 34.64 | 38.36 | 39.02 |
+| 24 dB | 33.99 | 34.08 | 36.13 | 36.13 |
+| 16 dB | 32.15 | 33.23 | 32.23 | 32.23 |
+| 10 dB | 28.07 | 30.73 | 24.53 | 24.53 |
+
+Reproduce on each checkout with `python -m raven_analog.picture_bench --cnr 40,24,16,10 --levels ""`
+from `host/`. Check moving grass, thin branches, OSD text, colour boundaries,
+decode CPU time, frame drops and optical latency on the goggles before release.
 
 ## The problem
 
@@ -88,12 +117,76 @@ optimum (which would filter even at 40 dB).
 - Menu: Receiver → **Picture: Auto / Sharp / Rescue**, saved as `picture=` in `analog.conf`,
   sent at start (`analog_view.c`).
 
+## Scaler: cubic and field parity (v0.1.05)
+
+Every field (240 / 288 lines) was scaled to the panel's 1080 rows on its own, linear, and both
+fields of a frame landed on the same rows. Interlaced cameras film the two fields half a field
+line apart, so horizontal edges jumped by about two panel rows at 60 Hz and the eye saw 240
+lines instead of 480.
+
+- **Field parity (decoder).** A field's first rendered row measures where it sits against the
+  start of its broad V-sync pulses (`rk_field_parity`, `vp_series`): interlaced fields alternate
+  by half a line. Each line carries `vshift` in quarter field lines (+1 lower, -1 higher, 0
+  progressive or unsure); the daemon passes it in the canvas header (`rk_canvas_pq_vshift`) and
+  in every line-mode stripe. Measured on the series start, not on the decoder's own row count,
+  so it also corrects how the line counter assigns rows after a V-sync (the second field comes
+  in through the 263-line wrap, ~0.78 rows off instead of 0.5).
+- **Scaler (viewer).** The scaler draws each field a quarter line down or up (luma; chroma rows
+  stay) and interpolates with Catmull-Rom cubic, vertical on quarter phases (1/128) and
+  horizontal (1/64, the 3x path at weights 5, 50, 21, 2), in NEON with a matching C path
+  (host/tests/picture.c, also under qemu-aarch64 in CI). Line mode clamps the taps to its
+  8-row stripe, as before.
+
+Host-tested (`picture_bench.ntsc_interlaced`: 525-line interlace with burst, through the real
+decoder and both scalers, 1440 wide; contrast left per frequency, against 20 cycles):
+
+| vertical, cycles per picture height | 60 | 100 | 140 | 180 |
+|---|---|---|---|---|
+| v0.1.04 (linear, no parity), two fields averaged | 0.80 | 0.43 | 0.16 | 0.02 |
+| v0.1.05 (cubic + parity) | 0.99 | 0.66 | 0.29 | 0.05 |
+
+A soft edge across the two fields: 0.46 rows apart as decoded, 0.04 after the shift (0.53 /
+0.03 at 10 dB CNR); a progressive source gets no shift (`test_picture_quality.py`).
+
+## Luma detail in Auto (v0.1.05)
+
+Horizontal detail was lost in the decoder, not the scaler: luma is `(2 raw + prev + next) / 4`
+at half a subcarrier cycle, a notch with cos^2(pi f / 2 fsc): 0.31 left at 2.5 MHz, 0.06 at
+3 MHz. In Auto the decoder now takes the colour it has already filtered (u, v after the
+horizontal and vertical chroma filters), modulates it back onto the line's own burst-locked
+carrier (the one it demodulated with, so line timing jitter cancels) and subtracts that from
+the composite (`rk_pq_luma_detail`): luma keeps its band where there is no colour and loses only
+what the colour filters take for colour (the subcarrier itself stays out: no dot crawl). FM
+noise rises with frequency and the notch removed most of it, so the detail fades out over the
+first half of the level range, ahead of the luma low-pass. 16 x 16-bit NEON, the same integer
+steps in C. Sharp stays the v0.1.02 decoder; a weak burst (g < 512) keeps the notch.
+
+Clean grey sine, luma amplitude against the source: 2.5 MHz Sharp 0.31, Auto 1.15; 3.0 MHz 0.06
+and 0.52; at the subcarrier both ~0.
+
+The bench now scores against the source shifted by the decoder's own delay (`align()`: 1.05
+pixels, the input low-pass and the slicer): unaligned, PSNR charged that constant offset to
+every sharp edge and favoured the notch. Same photo, aligned (luma / colour PSNR, dB):
+
+| CNR | Sharp | Auto before | Auto now |
+|---|---|---|---|
+| clean | 37.99 / 33.90 | 38.52 / 39.77 | 39.07 / 39.77 |
+| 30 | | 35.42 / 37.05 | 35.48 / 37.05 |
+| 24 | 33.24 / 28.63 | 34.85 / 36.18 | 34.85 / 36.18 |
+| 16 | 28.10 / 22.02 | 33.60 / 32.25 | 33.60 / 32.25 |
+| 10 | 22.71 / 16.96 | 30.91 / 24.55 | 30.91 / 24.55 |
+
+End to end through the scaler (1440 wide, Auto), contrast at 140 cycles per picture width
+(2.7 MHz): 0.16 -> 0.77.
+
 ## On the goggles (to do)
 
 1. `analog.status` while flying out: `pq_snr_cdb` should fall smoothly, `pq_level` follow,
    `st_shed` and `st_drops` stay where Sharp has them (no sample or field is given up for this).
 2. A/B Sharp vs Auto on the same scene near and far; Rescue at the edge of range.
 3. `st_dec_pct` Auto vs Sharp: the E3T cost.
+4. Scaler: `view.stats` scale time v0.1.04 vs v0.1.05 (cubic reads four rows); a fine
+   horizontal pattern (a fence, a roof edge) should stop twittering.
 
 ## Next
 

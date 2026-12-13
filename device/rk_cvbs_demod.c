@@ -45,6 +45,13 @@ static struct {
     uint64_t last_vp_start;  /* sample index where previous >=13.5us broad pulse started */
     int      vp_armed;       /* 1 once at least one broad pulse has been seen */
     int      vp_in_broad;    /* 1 while inside the current >=13.5us broad pulse */
+    /* Field parity (docs/PICTURE-PLAN.md): vp_series is where the last run of broad pulses
+     * began (its first pulse). A field's first rendered row measures where it sits against them,
+     * phi = (line start - vp_series) / line - row, in 1/256 line: interlaced fields alternate by
+     * half a line (and by whatever the row count adds), the later one is drawn lower. */
+    uint64_t vp_series;
+    uint32_t par_field;
+    int      par_prev, vshift;
     uint64_t last_edge_samp; /* monotonic sample index of latest real H-sync falling edge */
     int      last_edge_valid;
     /* #21 auto standard from the field length: the time between V-sync trains, which does not
@@ -58,7 +65,7 @@ static struct {
     uint64_t line_start;
     uint64_t hist_w;          /* the stream sample index of the next fed sample */
     uint64_t hist_valid;      /* real samples from here (after a gap) */
-} g_st = { .click_rad = 2.4f, .declick = 1, .render = 1, .last_rendered = 1 };
+} g_st = { .click_rad = 2.4f, .declick = 1, .render = 1, .last_rendered = 1, .par_prev = -1 };
 /* Colour (cvbs_acc=1, the default): ACC, a colour killer on the burst's phase, NTSC setup. After
  * upstream tinkerglass mods/analog/view/fm_cvbs_demod.c (7c6f29f, AGPL-3.0-or-later, Zuim and
  * contributors; it credits FelipeCris, LAP87/OpenDJI PR #6, for the ACC): the FM link leaves the
@@ -1030,14 +1037,31 @@ static void rk_pq_chroma(int32_t *ucol, int32_t *vcol, int level)
 
 /* Picture: chroma noise is new on every line, so after the horizontal filter it still shows as
  * coloured stripes. Blend each line's chroma with the row above it in the same field (already
- * decoded: a recursive filter downwards, nothing waits), the more the higher the level. A row
+ * decoded: a recursive filter downwards, nothing waits). A row
  * that does not follow the last one (a gap, a new field) starts fresh. */
-static struct { int32_t u[CVBS_OUT_W], v[CVBS_OUT_W]; int row; uint32_t field; } g_pq_vc = { .row = -9 };
+static struct {
+    int32_t u[CVBS_OUT_W], v[CVBS_OUT_W];
+    int row;
+    uint32_t field;
+    uint64_t valid;
+} g_pq_vc = { .row = -9 };
 
-static void rk_pq_chroma_vertical(int32_t *ucol, int32_t *vcol, const struct rk_cvbs_line *v, int level)
+static void rk_pq_chroma_vertical(int32_t *ucol, int32_t *vcol, const struct rk_line_rec *r, int level, float inv)
 {
-    const int follows = (int)v->row == g_pq_vc.row + 1 && v->frames_completed == g_pq_vc.field;
-    if (follows && level > 0) {
+    const struct rk_cvbs_line *v = &r->v;
+    const int follows = (int)v->row == g_pq_vc.row + 1 && v->frames_completed == g_pq_vc.field &&
+                        r->valid == g_pq_vc.valid;
+    if (follows && level < RK_PQ_ONE / 2) {
+        /* Even clean composite has alternating false colour on fine luma
+         * detail. Mix a quarter of the preceding line only for similar hues. */
+        const int limit = rk_fx_round(0.10f * 4096.0f / inv);
+        for (int x = 0; x < CVBS_OUT_W; x++) {
+            int du = g_pq_vc.u[x] - ucol[x], dv = g_pq_vc.v[x] - vcol[x];
+            int similar = __builtin_abs(du) + __builtin_abs(dv) < limit;
+            ucol[x] += similar ? (du + 2) >> 2 : 0;
+            vcol[x] += similar ? (dv + 2) >> 2 : 0;
+        }
+    } else if (follows) {
         /* Q14, up to 0.65; |u|, |v| <= 65535, so the product stays in 32 bits */
         const int32_t keep = (int32_t)level * 10650 / RK_PQ_ONE;
         for (int x = 0; x < CVBS_OUT_W; x++) {
@@ -1049,6 +1073,113 @@ static void rk_pq_chroma_vertical(int32_t *ucol, int32_t *vcol, const struct rk_
     __builtin_memcpy(g_pq_vc.v, vcol, sizeof g_pq_vc.v);
     g_pq_vc.row = (int)v->row;
     g_pq_vc.field = v->frames_completed;
+    g_pq_vc.valid = r->valid;
+}
+
+/* Auto: reduce grain on similar rows, tapering to zero across contrasting
+ * edges. Keep only the preceding row of this field, never a displayed buffer. */
+static struct {
+    uint8_t y[CVBS_OUT_W];
+    unsigned next_row;
+    uint32_t field;
+    uint64_t valid;
+} g_pq_y;
+
+/* Half the difference up to t codes, then linearly less until 2t.
+ * The adjustment always points towards the previous value, so it cannot clip. */
+static void rk_pq_blend_y(uint8_t *y, const uint8_t *prev, int t)
+{
+#if RK_NEON
+    const uint8x16_t span = vdupq_n_u8((uint8_t)(2 * t));
+    for (int x = 0; x < CVBS_OUT_W; x += 16) {
+        uint8x16_t a = vld1q_u8(y + x), b = vld1q_u8(prev + x);
+        uint8x16_t d = vabdq_u8(a, b);
+        uint8x16_t delta = vshrq_n_u8(vminq_u8(d, vqsubq_u8(span, d)), 1);
+        vst1q_u8(y + x, vbslq_u8(vcgtq_u8(a, b), vsubq_u8(a, delta), vaddq_u8(a, delta)));
+    }
+#else
+    for (int x = 0; x < CVBS_OUT_W; x++) {
+        int d = (int)prev[x] - y[x];
+        int a = d < 0 ? -d : d;
+        int w = a < t ? a : 2 * t - a;
+        int delta = w > 0 ? w / 2 : 0;
+        y[x] += d < 0 ? -delta : delta;
+    }
+#endif
+}
+
+static void rk_pq_vertical_y(uint8_t *y, const struct rk_line_rec *r, int level)
+{
+    if (g_pq_mode != 1 || level < RK_PQ_ONE / 2) {
+        g_pq_y.next_row = 0;
+        return;
+    }
+    /* SNR in hundredths of a dB. Bound the maximum correction to 2..12 Y codes. */
+    const int snr = rk_cvbs_pq_snr_cdb();
+    int t = (2600 - snr) / 80;
+    if (t < 4) t = 4;
+    if (t > 24) t = 24;
+    if (r->v.row && g_pq_y.next_row == r->v.row &&
+        g_pq_y.field == r->v.frames_completed && g_pq_y.valid == r->valid) {
+        rk_pq_blend_y(y, g_pq_y.y, t);
+    }
+    __builtin_memcpy(g_pq_y.y, y, sizeof g_pq_y.y);
+    g_pq_y.next_row = r->v.row + 1;
+    g_pq_y.field = r->v.frames_completed;
+    g_pq_y.valid = r->valid;
+}
+
+/* Picture Auto: luma without the notch. rk_fx_comb's luma is (2 raw + prev + next) / 4 at half a
+ * subcarrier cycle, cos^2(pi f / 2 fsc): 0.15 left at 2.7 MHz. Instead take the filtered colour
+ * (u, v after the horizontal and vertical filters), modulate it back onto this line's own
+ * subcarrier (the burst-locked carrier rk_fx_chroma demodulated with, so line timing jitter
+ * cancels) and subtract it: luma keeps its full band where there is no colour, and loses only
+ * what the colour filters take for colour. ccol = raw - luma, so luma + ccol - colour.
+ * u, v come from u = ccol r_u (r_u = g cos, Q12), low-passed: (A g / 2) cos phi, so the colour
+ * is 2 (u r_u + v r_v) / g^2 with g^2 4096^2 = bc2^2 + bs2^2. vneg: v is the right way up for
+ * PAL, this line's carrier wants it back. */
+static void rk_pq_luma_detail(int16_t *ycol, const int16_t *ccol, const int16_t *cc, const int16_t *cs,
+                              int16_t bc2, int16_t bs2, const int32_t *ucol, const int32_t *vcol, int vneg,
+                              int level)
+{
+    /* FM noise rises with frequency and the notch took the most of it: the detail comes back
+     * in full on a clean field and fades out by half the level range */
+    const int32_t keep = level >= RK_PQ_ONE / 2 ? 0 : (RK_PQ_ONE / 2 - level) * 2;   /* of 256 */
+    const int64_t g2 = (int64_t)bc2 * bc2 + (int64_t)bs2 * bs2;
+    /* In 16 x 16 bits: the carrier normalised per line, n = r 2^24 / g^2 (|n| < 2^15 needs
+     * g > 512: a weaker burst keeps the notch), u and v / 4; colour = (u n_u + v n_v) / 2^9. */
+    if (!keep || g2 < 263169) return;
+    const int16_t bn = (int16_t)(((int64_t)bc2 << 24) / g2), sn = (int16_t)(((int64_t)bs2 << 24) / g2);
+    const int16_t vs = vneg ? -1 : 1;
+    int x = 0;
+#if RK_NEON
+    const int16x8_t vk = vdupq_n_s16((int16_t)keep);
+    for (; x + 8 <= CVBS_OUT_W; x += 8) {
+        const int16x8_t c = vld1q_s16(cc + x), s = vld1q_s16(cs + x);
+        const int16x8_t nu = vcombine_s16(vrshrn_n_s32(vmlal_n_s16(vmull_n_s16(vget_low_s16(c), bn), vget_low_s16(s), sn), 14),
+                                          vrshrn_n_s32(vmlal_high_n_s16(vmull_high_n_s16(c, bn), s, sn), 14));
+        const int16x8_t nv = vcombine_s16(vrshrn_n_s32(vmlsl_n_s16(vmull_n_s16(vget_low_s16(c), sn), vget_low_s16(s), bn), 14),
+                                          vrshrn_n_s32(vmlsl_high_n_s16(vmull_high_n_s16(c, sn), s, bn), 14));
+        const int16x8_t u = vcombine_s16(vrshrn_n_s32(vld1q_s32(ucol + x), 2), vrshrn_n_s32(vld1q_s32(ucol + x + 4), 2));
+        int16x8_t v = vcombine_s16(vrshrn_n_s32(vld1q_s32(vcol + x), 2), vrshrn_n_s32(vld1q_s32(vcol + x + 4), 2));
+        if (vneg) v = vnegq_s16(v);
+        const int16x8_t col = vcombine_s16(vqrshrn_n_s32(vmlal_s16(vmull_s16(vget_low_s16(u), vget_low_s16(nu)), vget_low_s16(v), vget_low_s16(nv)), 9),
+                                           vqrshrn_n_s32(vmlal_high_s16(vmull_high_s16(u, nu), v, nv), 9));
+        const int16x8_t k = vld1q_s16(ccol + x), y = vld1q_s16(ycol + x);
+        const int32x4_t dl = vrshrq_n_s32(vmulq_s32(vsubl_s16(vget_low_s16(k), vget_low_s16(col)), vmovl_s16(vget_low_s16(vk))), 8);
+        const int32x4_t dh = vrshrq_n_s32(vmulq_s32(vsubl_high_s16(k, col), vmovl_high_s16(vk)), 8);
+        vst1q_s16(ycol + x, vcombine_s16(vqmovn_s32(vaddw_s16(dl, vget_low_s16(y))), vqmovn_s32(vaddw_high_s16(dh, y))));
+    }
+#endif
+    for (; x < CVBS_OUT_W; x++) {
+        const int16_t nu = (int16_t)((cc[x] * bn + cs[x] * sn + 8192) >> 14);
+        const int16_t nv = (int16_t)((cc[x] * sn - cs[x] * bn + 8192) >> 14);
+        const int16_t u = (int16_t)((ucol[x] + 2) >> 2), v = (int16_t)(vs * (int16_t)((vcol[x] + 2) >> 2));
+        int32_t col = (u * nu + v * nv + 256) >> 9;
+        col = col > 32767 ? 32767 : col < -32768 ? -32768 : col;
+        const int32_t y = ycol[x] + (((ccol[x] - col) * keep + 128) >> 8);
+        ycol[x] = (int16_t)(y > 32767 ? 32767 : y < -32768 ? -32768 : y);
+    }
 }
 
 static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, int nv12, uint8_t *ny, uint8_t *nuv)
@@ -1282,9 +1413,9 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
         inv *= 1.0f / (1.0f - RK_ACC_SETUP);
     }
     rk_fx_comb(lb, i0, f0, ip, fp, in, fn, blank, cc == TX.c, ycol, ccol);
-    /* picture: the level's luma low-pass, and the colour it leaves (grey: no chroma at all) */
+    /* picture: the colour the level leaves (grey: no chroma at all); its luma low-pass below,
+     * after the luma detail is back */
     const int pq_sat = rk_pq_sat();
-    if (pq_level) rk_pq_luma(ycol, pq_level);
     if (!pq_sat) use_chroma = 0;
     struct rk_fx_mat m;
     /* cvbs_acc: the ACC gain and the calibration go into the matrix (its shift has the room) */
@@ -1312,7 +1443,8 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
             if (pal_vneg)
                 for (int x = 0; x < CVBS_OUT_W; x++) vcol[x] = -vcol[x];
             rk_pq_chroma(ucol, vcol, pq_level);
-            rk_pq_chroma_vertical(ucol, vcol, &r->v, pq_level);
+            rk_pq_chroma_vertical(ucol, vcol, r, pq_level, inv);
+            rk_pq_luma_detail(ycol, ccol, cc, cs, (int16_t)bc2, (int16_t)bs2, ucol, vcol, pal_vneg, pq_level);
         } else {
             int32_t uf = 0, vf = 0;
             const int32_t vs = pal_vneg ? -1 : 1;
@@ -1324,7 +1456,9 @@ static void rk_line_decode_fx(fm_cvbs_demod_t *d, const struct rk_line_rec *r, i
             }
         }
     }
+    if (pq_level) rk_pq_luma(ycol, pq_level);
     rk_fx_yuv(ycol, use_chroma ? ucol : 0, use_chroma ? vcol : 0, &m, y8, cb8, cr8);
+    rk_pq_vertical_y(y8, r, pq_level);
     if (nv12) {
         rk_nv12_row(&o, y8, cb8, cr8);
     } else {
@@ -1401,6 +1535,30 @@ static float rk_fs_mean(uint64_t from, uint64_t to, float fallback);
 /* The line comes from the 3.84 MS/s sync stage (rk_fs_run): its length is line_len, the level
  * windows come from the sync stage's history, and the pixel stage measures them again on its own
  * samples (relevel). */
+/* A field's first rendered row (row y, starting at g_st.line_start): its height against the field
+ * before, in quarter field lines (+ lower, - higher, 0 the same or unknown). Half the difference
+ * of the two fields' phases: each is drawn half way towards where it really is, which puts the
+ * pair a full difference apart. */
+static void rk_field_parity(const fm_cvbs_demod_t *d, int y)
+{
+    const int fresh = d->frames_completed == g_st.par_field + 1u;
+    g_st.par_field = d->frames_completed;
+    const float line = d->nom_line_samples;
+    int phi = -1;
+    if (g_st.line_start > g_st.vp_series && line > 1.0f) {
+        const float f = (float)(g_st.line_start - g_st.vp_series) / line;
+        if (f < 80.0f) phi = (int)((f - (float)y) * 256.0f + 4096.5f);   /* + 16 lines: >= 0 */
+    }
+    int shift = 0;
+    if (phi >= 0 && fresh && g_st.par_prev >= 0) {
+        int q = phi - g_st.par_prev;                      /* 1/256 line */
+        q = (q >= 0 ? q + 64 : q - 64) / 128;             /* quarter lines, half the difference */
+        if (q >= -3 && q <= 3) shift = q;
+    }
+    g_st.par_prev = phi;
+    g_st.vshift = shift;
+}
+
 static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
 {
     const int is_pal = (d->detected_std == CVBS_STD_PAL);
@@ -1453,6 +1611,7 @@ static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
     float inv_video_span = 1.0f / video_span;
 
     g_st.rendered_lines++;
+    if (d->frames_completed != g_st.par_field) rk_field_parity(d, y);
 
     struct rk_line_rec *r = rk_lq_slot();
     r->v.fb = d->fb;
@@ -1465,6 +1624,7 @@ static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
     r->v.sample_rate_hz = d->sample_rate_hz;
     r->v.edge_valid = g_st.last_edge_valid;
     r->v.edge_samp = g_st.last_edge_samp;
+    r->v.vshift = g_st.vshift;
     r->sample_rate_hz = d->sample_rate_hz;
     r->is_pal = is_pal;
     r->line_len = line_len;
@@ -1822,6 +1982,9 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
         if (!g_st.vp_in_broad && g_fs.run >= g_fs.k_broad) {
             g_st.vp_in_broad = 1;
             uint64_t p0 = now >= (uint64_t)g_fs.run ? now - (uint64_t)g_fs.run : 0u;
+            if (!g_st.vp_armed || p0 <= g_st.last_vp_start ||
+                (float)(p0 - g_st.last_vp_start) > g_fs.k_vp_hi)
+                g_st.vp_series = p0;
             if (g_st.vp_armed && p0 > g_st.last_vp_start) {
                 float dt = (float)(p0 - g_st.last_vp_start);
                 if (dt >= g_fs.k_vp_lo && dt <= g_fs.k_vp_hi) vsync_hit = 1;
@@ -1858,6 +2021,7 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
             }
             d->cur_line = 0;
             d->vsync_cooldown = 180;
+
             rk_fs_consts(d);
         }
     } else {
@@ -1986,6 +2150,8 @@ static void rk_fs_run(fm_cvbs_demod_t *d, const uint8_t *p, uint32_t n)
 void rk_cvbs_stream_begin(fm_cvbs_demod_t *d)
 {
     rk_cvbs_decode_drain();   /* queued lines belong to the stream that ends here */
+    g_pq_y.next_row = 0;
+    g_pq_vc.row = -9;
     __builtin_memset(&g_acc, 0, sizeof(g_acc));   /* the colour killer's votes and the ACC mean */
     __builtin_memset(&g_levels, 0, sizeof(g_levels));
     g_st.behind = 0;
@@ -1997,6 +2163,9 @@ void rk_cvbs_stream_begin(fm_cvbs_demod_t *d)
     g_st.last_vp_start = 0;
     g_st.vp_armed = 0;
     g_st.vp_in_broad = 0;
+    g_st.par_field = 0;
+    g_st.par_prev = -1;
+    g_st.vshift = 0;
     g_st.last_edge_samp = 0;
     g_st.last_edge_valid = 0;
     g_st.std_vs_samp = 0;

@@ -98,7 +98,7 @@ static struct {
     uint32_t pushed;
     int lease;
     int active;
-    int return_fd;
+    int return_fd, waiting_for_buffer;
     uint32_t saved_mode;
     int timing_ready;
     int timing_modified;
@@ -127,6 +127,7 @@ static void v0_observe_returns(int fd, struct rk_canvas_shared *bench)
 {
     pthread_mutex_lock(&V0.mu);
     V0.return_fd = fd;
+    V0.waiting_for_buffer = 0;
     V0.bench = bench;
     pthread_mutex_unlock(&V0.mu);
 }
@@ -146,7 +147,8 @@ static int v0_on_pop(void *inst, int8_t plane, void *fb, void *user)
             if (V0.buf[k].state == V0_QUEUED && (int32_t)(V0.buf[k].seq - seq) < 0)
                 V0.buf[k].state = V0_FREE;
         }
-        if (V0.return_fd >= 0) {
+        if (V0.waiting_for_buffer && V0.return_fd >= 0) {
+            V0.waiting_for_buffer = 0;
             uint64_t wake = 1u;
             (void)write(V0.return_fd, &wake, sizeof(wake));
         }
@@ -599,6 +601,9 @@ static int v0_present_frame(const uint32_t *argb, const struct rk_nv12_pixels *n
     for (int i = 0; i < V0_BUFS && !b; i++) {
         if (V0.buf[i].state == V0_FREE) { V0.buf[i].state = V0_OURS; b = &V0.buf[i]; }
     }
+    /* Arm under the same lock as the return callback. No eventfd traffic
+     * on the usual path where a free buffer is already available. */
+    V0.waiting_for_buffer = !b;
     pthread_mutex_unlock(&V0.mu);
     if (!b) return 1; /* plane busy; skip without blocking */
     uint64_t started = measure ? v0_now_us() : 0u;

@@ -187,6 +187,11 @@ int main(void)
     V0.buf[0].state = V0_QUEUED;
     v0_on_pop(NULL, 0, &V0, NULL);
     uint64_t wake;
+    assert(read(fd, &wake, sizeof wake) < 0 && errno == EAGAIN);
+    V0.buf[0].state = V0_QUEUED;
+    V0.waiting_for_buffer = 1;
+    v0_on_pop(NULL, 0, &V0, NULL);
+    assert(!V0.waiting_for_buffer);
     assert(read(fd, &wake, sizeof wake) == sizeof wake && wake == 1);
     assert(V0.buf[0].state == V0_FREE);
     v0_observe_returns(-1, NULL);
@@ -235,6 +240,18 @@ int main(void)
         if (b.clock_fd >= 0) close(b.clock_fd);
         close(fds[1]);
     }
+    /* A live clock with no usable stripes must also release panel timing. */
+    int stuck[2];
+    assert(pipe2(stuck, O_NONBLOCK) == 0);
+    V0.timing_modified = 1;
+    struct v0_beam_state stalled = {
+        .clock_fd = stuck[0], .cmd_fd = -1, .height = 240,
+        .syncing_since = v0_now_us() - 3100000,
+    };
+    ring.enabled = 1;
+    v0_beam_update(&stalled, &ring, 240);
+    assert(stalled.failed && !ring.enabled && restored == 5);
+    close(stuck[1]);
     return 0;
 }
 ''', extra_includes=[_viewer_stubs(tmp_path)])
