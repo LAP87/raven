@@ -5,7 +5,7 @@
   "firmware": "01.00.0900",
   "lanes": 2,
   "status": "unported",
-  "status_note": "Skeleton, not a port. Every value here was read from a live N3 0900 unit or its dumps by OpenDJI (sdr/s2_ap_hook.c TARGET_N3_0900, sdr/s2_ap_bringup_new.py) and has NOT been exercised through Raven's build. The AP half is complete enough to build the hook; bringup is still refused because the LK tbb boot bytes and the L1C scan-state stock words are unknown, and the CP half is G3-linked (0x6e500, 0x611ff000). The radio is a 2-antenna za530_lite: only RXDFE2/3 tick, so a 4-lane QuadFusion kernel cannot be used as is. See docs/N3-PORT.md.",
+  "status_note": "Skeleton, not a port. Every value here was read from a live N3 0900 unit, its dumps, or the plaintext Sparrow2 images with OpenDJI's tools (sdr/s2_ap_hook.c TARGET_N3_0900, sdr/s2_ap_bringup_new.py, artifacts/sparrow2-plaintext/l1c_bllk.bin) and has NOT been exercised through Raven's build. The AP half builds; the LK boot bytes and the band-4 expansion are filled from those sources. Still missing: the L1C scan-state stock words (l1c_runtime.stock), which live in L1C DTCM above the 64 KiB window we dumped, and the CP half, which is G3-linked (entry 0x6e500, mailbox 0x611ff000; the N3 idle loop is at 0x70003BC6). The radio is a 2-antenna za530_lite: only RXDFE2/3 tick, so the four-lane QuadFusion kernel cannot be used as is. See docs/N3-PORT.md.",
   "fingerprint": {
     "ro_build_incremental": "29024",
     "omc_check_addr": "0x88C",
@@ -26,14 +26,88 @@
   "lk": {
     "tbb_ap_byte": "0x6110bcc9",
     "tbb_ap_noj": "0x57",
-    "tbb_boot_bytes": null,
-    "tbb_boot_value": null
+    "tbb_boot_bytes": [
+      "0x6110bcca",
+      "0x6110bccb",
+      "0x6110bccc",
+      "0x6110bccd",
+      "0x6110bcce",
+      "0x6110bcd0",
+      "0x6110bcd1"
+    ],
+    "tbb_boot_value": "0x06"
   },
   "l1c_band4": {
-    "check_addr": null,
-    "check_value": null,
-    "stock": null,
-    "patches": null
+    "check_addr": "0x71047E3C",
+    "check_value": "0x0a8009eb",
+    "stock": [
+      [
+        "0x71047E30",
+        "0x09ea08ec"
+      ],
+      [
+        "0x71047E3C",
+        "0x0a8009eb"
+      ],
+      [
+        "0x71047E40",
+        "0x00575d3c"
+      ],
+      [
+        "0x71047E48",
+        "0x0ab30a81"
+      ],
+      [
+        "0x7104B054",
+        "0x08ec0888"
+      ],
+      [
+        "0x7104B058",
+        "0x0a8109eb"
+      ],
+      [
+        "0x7104B064",
+        "0x00ff0064"
+      ],
+      [
+        "0x7104B068",
+        "0x00320096"
+      ]
+    ],
+    "patches": [
+      [
+        "0x71047E30",
+        "0x00000000"
+      ],
+      [
+        "0x71047E3C",
+        "0x0ADF08EC"
+      ],
+      [
+        "0x71047E40",
+        "0x00537924"
+      ],
+      [
+        "0x71047E48",
+        "0x00000000"
+      ],
+      [
+        "0x7104B054",
+        "0x00000888"
+      ],
+      [
+        "0x7104B058",
+        "0x000008EC"
+      ],
+      [
+        "0x7104B064",
+        "0x00000064"
+      ],
+      [
+        "0x7104B068",
+        "0x000001F4"
+      ]
+    ]
   },
   "l1c_runtime": {
     "layout": "n3",

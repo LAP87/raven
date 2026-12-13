@@ -55,16 +55,18 @@ So the missing half is exactly Raven's contribution: **combine before demodulati
 | `L1C_RXDFE_DUMP_CTL` | `0x71203634` | `0x71202e64` | live |
 | `L1C_RF_CUR_NF` | `0x71248f7c` | `0x71238dac` | live |
 | scan-state slots | `0x71286ab0..c8` (5 words) | `0x7125331c` / `24` / `28` (3 words) | live |
-| LK tbb bypass | `0x6110bcc9 = 0x57` | same | live |
+| LK tbb bypass | `0x6110bcc9 = 0x57`, seven boot bytes → `0x06` | same | live (both) |
 | CP entry | `0x0006e500` | **unknown** | — |
-| L1C band-4 patch sites | `0x71047078..90`, `0x710493f4..940c` | **unknown** | — |
+| L1C band-4 patch sites | `0x71047078..90`, `0x710493f4..940c` | `0x71047E30..48`, `0x7104B054..68` | image |
 | UI auto-object (`libew_gls`) | build `38460` | `0x640c730` (`0900`) | static |
 | `omc_slot` / fingerprint word | `0x898` / `0x894` (`0x0000a625`) | `0x890` / `0x88C` (`0x00028781`) | live |
 
 The AP half of `s2/profiles/n3_0900.json` is complete: `profiles complete n3_0900` exits 0
-and `profiles header n3_0900` emits the real N3 symbols, so the hook can be built. The
-remaining `null`s are deliberate: the LK tbb boot bytes, the L1C scan-state stock words and
-the band-4 stock words, so `profiles cfg` refuses and bringup stays blocked.
+and `profiles header n3_0900` emits the real N3 symbols, so the hook can be built. The LK
+boot bytes and the band-4 expansion (check word, the eight patch sites **and their stock
+words**) are filled from the plaintext `l1c_bllk` image and the live bringup sequence. The
+only remaining `null` is `l1c_runtime.stock`, so `profiles cfg` refuses and bringup stays
+blocked — deliberately, because a hook that cannot be configured must not be pushed.
 
 ## Hard problem 1: two antennas, not four
 
@@ -138,25 +140,46 @@ Each step has a stop criterion; do not continue past a failed one.
 5. **Native presentation.** `ANALOG` in the N3 `libew_gls` menu (`0900` auto-object
    `0x640c730`) and the `VIDEO0` plane on `zv300`. Stop: analog under the DJI OSD, stock
    digital restored on exit.
-6. **Band 4 expansion.** Unknown L1C band table on N3; without it the receiver tunes
-   `5725–5874 MHz` only.
+6. **Band 4 expansion.** Done on paper: the check word, the eight sites and their stock
+   words are in the profile (see below). It still has to be exercised through the hook.
 
-## Measured, but not in the profile yet
+## What the dumps filled in
 
-Two things are live-verified on N3 `0900` and deliberately left out of the JSON, because
-the profile format wants a value at *every* site before it will touch anything:
+The plaintext Sparrow2 images (`artifacts/sparrow2-plaintext/`) close most of the gap. The
+L1C image is addressed linearly: `l1c_bllk.bin` offset == address − `0x71000000`, and the
+band-4 check word `0x0a8009eb` sits exactly at `0x47E3C`, which pins the mapping.
 
-- **LK tbb redirect.** `mb 0x6110bcc9 0x57` plus the data-partition tbb entries
-  (`r5` in `{2,3,4,5,6,8,9}`) to `0x06`, the same sequence the G3 profile carries. The
-  `tbb_ap_byte`/`tbb_ap_noj` pair is already in the profile; the seven boot bytes are not,
-  because nobody has re-read them from an N3 `0900` boot image in this repo.
-- **Band 4 expansion.** Check word `0x71047E3C == 0x0a8009eb`; eight patch sites at
-  `0x71047E30`, `0x71047E3C`, `0x71047E40`, `0x71047E48`, `0x7104B054`, `0x7104B058`,
-  `0x7104B064`, `0x7104B068`, with the values `0x00000000`, `0x0ADF08EC`, `0x00537924`,
-  `0x00000000`, `0x00000888`, `0x000008EC`, `0x00000064`, `0x000001F4`. The *stock* words
-  at those seven other sites have not been captured, and `band4_stock()` is what stops a
-  patch from landing on the wrong build. Without it, the receiver tunes `5725–5874 MHz`
-  only, which is the honest default.
+| Address | Stock word (from the image) | Patch |
+| --- | --- | --- |
+| `0x71047E30` | `0x09ea08ec` | `0x00000000` |
+| `0x71047E3C` | `0x0a8009eb` | `0x0ADF08EC` |
+| `0x71047E40` | `0x00575d3c` | `0x00537924` |
+| `0x71047E48` | `0x0ab30a81` | `0x00000000` |
+| `0x7104B054` | `0x08ec0888` | `0x00000888` |
+| `0x7104B058` | `0x0a8109eb` | `0x000008EC` |
+| `0x7104B064` | `0x00ff0064` | `0x00000064` |
+| `0x7104B068` | `0x00320096` | `0x000001F4` |
+
+Those stock words are what `band4_stock()` checks before writing, so the expansion is now
+gated by the build it was derived from instead of landing blind.
+
+The LK redirect is the seven data-partition tbb bytes (`0x6110bcca..d1`) → `0x06`, the same
+sequence the live bringup runs after `mb 0x6110bcc9 0x57`.
+
+## The CP idle loop, from `cp_bllk`
+
+`cp_bllk.bin` is the CP image at `0x70000000`, and the stock idle word `0xe7fdbf30`
+(`wfi` + `b .`) sits at offset `0x3BC6` — so on N3 the CP parks at **`0x70003BC6`**, not
+the G3's `0x70004118`. The branch encoding, the free ITCM area for the image (the G3 uses
+`0x6e500`) and the mailbox page still have to be worked out, but the one address the
+loader must patch is known.
+
+## What is still open
+
+- `l1c_runtime.stock`: the scan-state words at `0x7125331c/24/28`. They are L1C **DTCM**,
+  and the DTCM dump we have stops at 64 KiB while these sit at `+0x5331c`. One `dw
+  0x7125331c 12` on a live unit fills them.
+- The CP link map and the entry area (see above).
 
 ## What is not verified
 
