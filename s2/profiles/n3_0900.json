@@ -21,7 +21,10 @@
     "dev_find_name": "0x0000e4cd",
     "dev_open_id": "0x0000e529",
     "dev_read": "0x0000e555",
-    "dev_write": "0x0000e5e1"
+    "dev_write": "0x0000e5e1",
+    "bulk_write": "0x0000b139",
+    "pool_get": "0x000279df",
+    "req_release": "0x00027aaf"
   },
   "cp": {
     "entry": "0x0006e500",
@@ -168,16 +171,18 @@
   },
   "gain": {
     "fast_bus": "0x52008800",
+    "fast_bus_go": "0x52100000",
     "fast_gain_word": "0x71273d4c",
     "fast_table_ptr": "0x71273d84",
     "fast_table_min": "0x73002b54",
     "fast_table_max": "0x73003000",
-    "chains": 2,
+    "chains": 0,
+    "gain_state": "0x7124c4f4",
     "table_base": "0x7127da2c",
     "table_count": 5,
     "table_stride": "0x13c",
     "stock_a": "0x0aec1900",
     "stock_b": ["0x06121e2d", "0x06121e2d", "0x06121e2d", "0x06121e28", "0x06121e2d"],
-    "note": "Live 2026-12-13: the five gain-control tables are at 0x7127da2c + i*0x13c with the same stock words as G3; the fast-gain table pointer is at 0x71273d84 (points into 0x73002b54..0x73003000) and the two live chains' gain words are at 0x71273d4c/0x71273d50 (gain byte 21, step 0). Only RXDFE2/3 are clocked, so the fast-gain loop covers 2 chains; the RF bus at 0x52008800 acks a page-0 and a gain write, and writing gain byte 0x10 instead of 0x15 lowers RXDFE2 power."
+    "note": "Live 2026-12-13: bidirectional test proved direct 0x25xx/0x2dxx RF bus writes on 0x52008800/0x52009000 do not change N3 RXDFE2/3 gain, so chains=0 disables hook fast-gain. Instead, the five L1C gain tables at 0x7127da2c + i*0x13c (same stock words as G3) drop a clipped 5806 MHz signal from 0x28ac59 -> 0x47b at 0 dB -> 0x1ac at -20 dB (eLNA off) and are driven by rk_analogd via clean search_hold release/re-hold (direct write of 1 to 0x7124c4f4 triggers L1C assert 0x232/0x2123)."
   }
 }

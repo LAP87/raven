@@ -579,7 +579,8 @@ def test_profiles_gain_sites():
 
     assert int(str(n3["fast_gain_word"]), 0) == 0x71273D4C
     assert int(str(n3["fast_table_ptr"]), 0) == 0x71273D84
-    assert int(n3["chains"]) == 2
+    assert int(n3["chains"]) == 0
+    assert int(str(n3["gain_state"]), 0) == 0x7124C4F4
     assert int(str(n3["table_base"]), 0) == 0x7127DA2C
     assert int(str(n3["stock_a"]), 0) == 0x0AEC1900
     assert [int(str(x), 0) for x in n3["stock_b"]] == \
@@ -606,15 +607,18 @@ def test_profile_header_emits_gain():
 
     n3 = macros(profiles.load("n3_0900").header())
     assert n3["RK_GAIN_BUS"] == 0x52008800
+    assert n3["RK_GAIN_GO"] == 0x52100000
     assert n3["RK_GAIN_WORD"] == 0x71273D4C
     assert n3["RK_GAIN_TABLE_PTR"] == 0x71273D84
-    assert n3["RK_GAIN_CHAINS"] == 2
+    assert n3["RK_GAIN_CHAINS"] == 0
     assert n3["RK_GAIN_TABLE_BASE"] == 0x7127DA2C
     assert n3["RK_GAIN_STOCK_A"] == 0x0AEC1900
     assert n3["RK_GAIN_STOCK_B0"] == 0x06121E2D
     assert n3["RK_GAIN_STOCK_B3"] == 0x06121E28
 
     g3 = macros(profiles.load("g3_1600").header())
+    assert g3["RK_GAIN_BUS"] == 0x52008800
+    assert g3["RK_GAIN_GO"] == 0x52100000
     assert g3["RK_GAIN_WORD"] == 0x7126C028
     assert g3["RK_GAIN_CHAINS"] == 4
 

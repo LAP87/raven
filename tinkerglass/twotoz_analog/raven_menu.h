@@ -29,7 +29,7 @@
 #define VM_AFTER_TUNE(vm) ((void)0)
 #endif
 
-#define VM_IDLE_CLOSE_MS   15000
+#define VM_IDLE_CLOSE_MS   45000
 #define VM_REFRESH_MS      250
 #define VM_GOGGLES_MS      8000
 #define VM_KEYS_CLOSED     "28"                       /* OK */
@@ -81,7 +81,7 @@ struct view_menu {
 
 enum { VM_SCR_MENU, VM_SCR_SCAN, VM_SCR_GRID, VM_SCR_RX, VM_SCR_DIAG, VM_SCR_ABOUT };
 #define VM_SCAN_POLL_MS    200
-#define VM_SCAN_TIMEOUT_MS 40000
+#define VM_SCAN_TIMEOUT_MS 90000
 #define VM_AUTO_SHOW_MS 3000
 #define VM_NOVIDEO_MS   1000
 #define VM_SIGNAL_MS    500     /* signal-only changes redraw at most this often */
@@ -348,6 +348,7 @@ static void vm_scan_poll(struct view_menu *vm, uint64_t now)
     }
     if (now - vm->scan_t0 > VM_SCAN_TIMEOUT_MS) {
         vm_scan_cancel(vm);
+        vm->last_key_ms = now;
         vm_scan_msg(vm, "No scan result (timeout).");
         return;
     }

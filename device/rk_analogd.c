@@ -1026,7 +1026,8 @@ static int stream_pause(void)
 #define GAIN_MIN       (-40)
 #define GAIN_MAX       20
 #define GAIN_TABLES    5u
-#define GAIN_STATE     0x71248f40u    /* the held search's state: 2; 1 opens a new window */
+#define GAIN_STATE_G3  0x71248f40u    /* G3 1600 held search's state: 2; 1 opens a new window */
+#define GAIN_STATE_N3  0u             /* N3 0900: direct state poke trips L1C assert 0x232/0x2123; re-hold instead */
 #define GAIN_LOOK      (SAMPLE_RATE / 40u)   /* 25 ms between decisions */
 #define GAIN_SETTLE    (SAMPLE_RATE / 8u)    /* the change on its way: not counted */
 #define GAIN_FAST_SETTLE (SAMPLE_RATE / 64u)
@@ -1039,7 +1040,10 @@ static int stream_pause(void)
 #define GAIN_FINE_DB   36             /* a level above this gains nothing from more gain */
 #define GAIN_BINS      160
 #define GAIN_BIN0      (-60)          /* bins: dB at a gain of 0 */
-static const u32 k_gain_addr[GAIN_TABLES] = { 0x71277468u, 0x712775a4u, 0x712776e0u, 0x7127781cu, 0x71277958u };
+static const u32 k_gain_addr_g3[GAIN_TABLES] = { 0x71277468u, 0x712775a4u, 0x712776e0u, 0x7127781cu, 0x71277958u };
+static const u32 k_gain_addr_n3[GAIN_TABLES] = { 0x7127da2cu, 0x7127db68u, 0x7127dca4u, 0x7127dde0u, 0x7127df1cu };
+static const u32 *g_gain_addr = k_gain_addr_g3;
+static u32 g_gain_state = GAIN_STATE_G3;
 static const u32 k_gain_a = 0x0aec1900u;            /* .. .. g0 g1 (stock -20, 10) */
 static const u32 k_gain_b[GAIN_TABLES] = { 0x06121e2du, 0x06121e2du, 0x06121e2du, 0x06121e28u, 0x06121e2du };
 static int g_gain_ok;                 /* the tables are this firmware's */
@@ -1081,12 +1085,12 @@ static u32 gain_msg_fill(struct gain_msg *m, int db, int open)
     u32 n = 0, g = (u32)(u8)(s8)db;
     for (u32 i = 0; i < GAIN_TABLES; i++) {
         int stock = db == GAIN_NONE;
-        m->kv[n][0] = k_gain_addr[i];
+        m->kv[n][0] = g_gain_addr[i];
         m->kv[n++][1] = stock ? k_gain_a : (k_gain_a & 0xffffu) | g << 16 | g << 24;
-        m->kv[n][0] = k_gain_addr[i] + 4u;
+        m->kv[n][0] = g_gain_addr[i] + 4u;
         m->kv[n++][1] = stock ? k_gain_b[i] : (k_gain_b[i] & ~0xffu) | g;
     }
-    if (open) { m->kv[n][0] = GAIN_STATE; m->kv[n++][1] = 1u; }
+    if (open && g_gain_state) { m->kv[n][0] = g_gain_state; m->kv[n++][1] = 1u; }
     m->q = (struct odji_req){ ODJI_MAGIC, CMD_W32_BATCH, n, 0, 0, 0 };
     return n;
 }
@@ -1135,17 +1139,32 @@ static int gain_frame(u32 code, u32 ns, int now)
 
 static void gain_reset_loop(void) { __builtin_memset(&G, 0, sizeof(G)); }
 
-/* Main thread, idle (no stream): are these the tables we know? */
-static int gain_check(void)
+/* Main thread, idle (no stream): are these the tables we know (G3 1600 or N3 0900)? */
+static int gain_check_set(const u32 *addrs)
 {
     struct odji_rsp rsp;
     for (u32 i = 0; i < GAIN_TABLES; i++) {
         u32 w[2] = { 0, 0 };
-        if (s2_cmd(CMD_R32, k_gain_addr[i], 2, 0, 0, NULL, 0, &rsp, w, sizeof(w), 1000) != 0 || rsp.status)
+        if (s2_cmd(CMD_R32, addrs[i], 2, 0, 0, NULL, 0, &rsp, w, sizeof(w), 1000) != 0 || rsp.status)
             return 0;
         if ((w[0] & 0xffffu) != (k_gain_a & 0xffffu) || (w[1] & ~0xffu) != (k_gain_b[i] & ~0xffu)) return 0;
     }
     return 1;
+}
+
+static int gain_check(void)
+{
+    if (gain_check_set(k_gain_addr_g3)) {
+        g_gain_addr = k_gain_addr_g3;
+        g_gain_state = GAIN_STATE_G3;
+        return 1;
+    }
+    if (gain_check_set(k_gain_addr_n3)) {
+        g_gain_addr = k_gain_addr_n3;
+        g_gain_state = GAIN_STATE_N3;
+        return 1;
+    }
+    return 0;
 }
 
 /* Main thread, idle: write gain db now (GAIN_NONE: stock). */
@@ -1361,6 +1380,26 @@ static void reader_main(void)
                 }
                 sti(&g_gain_now, want);
                 g_gain_changes++;
+                if (!g_gain_state && ldi(&g_search_held)) {
+                    /* N3: apply the new table via a clean release + re-hold (avoids L1C assert) */
+                    static struct odji_req hreq;
+                    struct odji_rsp hrsp;
+                    u8 hb = 0;
+                    for (u32 hval = 0; hval < 2u; hval++) {
+                        hreq = (struct odji_req){ ODJI_MAGIC, CMD_SEARCH_HOLD, hval, 0, 0, 0 };
+                        g_cap_out = (struct usbdevfs_urb){ .type = USBDEVFS_URB_TYPE_BULK, .endpoint = EP_OUT,
+                                                          .buffer = &hreq, .buffer_length = (int)sizeof(hreq) };
+                        if (sys_ioctl(g_usb, USBDEVFS_SUBMITURB, &g_cap_out) < 0) { r = -1; break; }
+                        g_cap_out_busy = 1;
+                        if (cap_read_exact(&reader, &hrsp, sizeof(hrsp), now_ms() + 2000u) < 0 ||
+                            hrsp.magic != ODJI_MAGIC || hrsp.cmd != CMD_SEARCH_HOLD || hrsp.len > 1u ||
+                            (hrsp.len && cap_read_exact(&reader, &hb, hrsp.len, now_ms() + 2000u) < 0)) {
+                            r = -1;
+                            break;
+                        }
+                    }
+                    if (r < 0) break;
+                }
                 if (cap_send_stream_request() < 0) { r = -1; break; }
                 next = 1;
             }
@@ -1789,11 +1828,15 @@ static int tune_to(u32 mhz)
     dc_cal_set(1);
     if (!g_gain_ok) g_gain_ok = gain_check();
     sti(&g_search_hold_cap, (hook_caps() & RK_FM_CAP_SEARCH_HOLD) != 0u);
-    search_hold_set(1);       /* after gain_check: the hold needs our gain control (or N3) */
     gain_reset_loop();
-    {   /* held: this write also opens the window the hold keeps, with our gain */
+    {   /* N3 (g_gain_state == 0): write initial gain before holding so search_hold settles into it */
         int g0 = gain_initial();
-        if (g_gain_ok && gain_write_idle(g0) == 0) sti(&g_gain_want, g0);
+        if (g_gain_ok && !g_gain_state && gain_write_idle(g0) == 0) sti(&g_gain_want, g0);
+    }
+    search_hold_set(1);       /* after gain_check: the hold needs our gain control (or N3) */
+    {   /* G3 held: this write also opens the window the hold keeps, with our gain */
+        int g0 = gain_initial();
+        if (g_gain_ok && g_gain_state && gain_write_idle(g0) == 0) sti(&g_gain_want, g0);
     }
     reset_video();
     return 0;
@@ -1975,7 +2018,7 @@ static void scan_list(const u16 *list, u32 n, int all)
     for (u32 i = 0; i < MAX_SCAN; i++) g_scan[i].probed = 0;
     write_scan_file(all, 100u, 0, "scan-progress.txt", 0, n);
     scan_keepalive();
-    if (s2_ensure() != 0 || !g_cfg_sent) { error = 1; goto done; }
+    if (pause_video() != 0 || s2_ensure() != 0 || !g_cfg_sent) { error = 1; goto done; }
     struct odji_rsp rsp; u32 rb = 0;
     if (s2_cmd(CMD_SET_BW, 4u, 0, 0, 0, NULL, 0, &rsp, &rb, 4, 3000) != 0 || rsp.status) {
         error = 2;
@@ -1983,6 +2026,11 @@ static void scan_list(const u16 *list, u32 n, int all)
     }
     if (g_bw_cur != 4u) sti(&g_search_held, 0);
     g_bw_cur = 4u;                      /* scans measure at 10 MHz; the tune after sets it back */
+    /* Hold a single constant gain (+10 dB) across all 3 L1C search slots during scan so
+     * channels aren't randomly measured across stock's [-20, +10, +45] dB sweep. */
+    if (g_gain_ok && gain_write_idle(10) == 0)
+        sti(&g_gain_want, 10);
+    search_hold_set(0);                 /* release hold so each CMD_SCAN_CH capture gets a live RX window */
     for (u32 i = 0; i < n && !g_quit && g_scan_n < MAX_SCAN; i++) {
         u32 nf = mhz_to_nf(list[i]);
         if (!nf) continue;

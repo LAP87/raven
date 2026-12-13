@@ -20,7 +20,10 @@
     "dev_find_name": "0x0000e311",
     "dev_open_id": "0x0000e36d",
     "dev_read": "0x0000e399",
-    "dev_write": "0x0000e425"
+    "dev_write": "0x0000e425",
+    "bulk_write": "0x0000ae01",
+    "pool_get": "0x00021bd9",
+    "req_release": "0x00021ca9"
   },
   "cp": {
     "entry": "0x0006e500",
@@ -170,6 +173,7 @@
   },
   "gain": {
     "fast_bus": "0x52008800",
+    "fast_bus_go": "0x52100000",
     "fast_gain_word": "0x7126c028",
     "fast_table_ptr": "0x7126c0e0",
     "fast_table_min": "0x73002b54",

@@ -156,13 +156,19 @@ static int v0_on_pop(void *inst, int8_t plane, void *fb, void *user)
     return 0;
 }
 
-/* The lease line: "<pid> alpha=255 keys=C,C..." in a fixed 64 bytes, so a rewrite never leaves
- * a tail. keys: the button codes core.display keeps from DJI's UI while it is not busy. */
+/* The lease line: "<pid> alpha=N keys=C,C..." in a fixed 64 bytes, so a rewrite never leaves
+ * a tail. keys: the button codes core.display keeps from DJI's UI while it is not busy.
+ * Default alpha=255 keeps DJI's OSD over VIDEO0 (G3 with native_ui); RK_GUI_ALPHA=0 hides the
+ * stock OSD completely while keeping dji_glasses and omc_keys (5D joystick) alive. */
 static ssize_t v0_lease_line(int fd, const char *keys)
 {
     char line[64];
     memset(line, ' ', sizeof line);
-    int n = snprintf(line, sizeof line, "%d alpha=255 keys=%s", (int)getpid(), keys ? keys : "");
+    const char *ae = getenv("RK_GUI_ALPHA");
+    int alpha = (ae && *ae) ? atoi(ae) : 255;
+    if (alpha < 0) alpha = 0;
+    if (alpha > 255) alpha = 255;
+    int n = snprintf(line, sizeof line, "%d alpha=%d keys=%s", (int)getpid(), alpha, keys ? keys : "");
     if (n < 0 || n >= (int)sizeof line - 1) return -1;
     line[n] = ' ';
     line[sizeof line - 1] = '\n';

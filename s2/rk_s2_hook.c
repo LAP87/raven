@@ -341,7 +341,7 @@ RK_COLD static uint32_t set_bw_code(uint32_t bw)
  * (RXDFE0 is idle on N3); wait for a STRONG window before arming/probing the picture stream.
  * The daemon fences the later DEAD phases from the per-block level; only the start is gated. */
 #define N3_RX_PWR_REG   0x52043018u
-#define N3_RX_PWR_MIN   0x00020000u
+#define N3_RX_PWR_MIN   0x00000040u
 
 static void wait_active_rx_phase(uint32_t max_ms)
 {
@@ -445,6 +445,7 @@ RK_COLD static uint32_t search_hold(uint32_t settle)
  * alone and reports itself off: rk_analogd's own loop takes over. */
 #ifndef RK_GAIN_BUS
 #define RK_GAIN_BUS          0u
+#define RK_GAIN_GO           0u
 #define RK_GAIN_WORD         0u
 #define RK_GAIN_TABLE_PTR    0u
 #define RK_GAIN_TABLE_MIN    0u
@@ -480,7 +481,7 @@ static int rf_write(uint32_t i, uint32_t word)
     const uint32_t bus = RF_BUS(i);
     REG32(bus + RF_BUS_ACK) = 2u;       /* a done bit left over would pass for this write */
     REG32(bus + RF_BUS_WORD) = word;
-    REG32(bus + RF_BUS_GO) = (((0x52100000u + 0x1000u * (i >> 1)) >> 8) << 1) | 1u;
+    REG32(bus + RF_BUS_GO) = (((RK_GAIN_GO + 0x1000u * (i >> 1)) >> 8) << 1) | 1u;
     for (uint32_t k = 0; k < 2000u; k++)
         if (REG32(bus + RF_BUS_DONE) & 2u) { REG32(bus + RF_BUS_ACK) = 2u; return 1; }
     return 0;
@@ -637,7 +638,7 @@ RK_COLD static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
     if (cur == nf && ms > 0u) {
         VTASK_DELAY(35); /* RFIC PLL/AGC settle after CUR_NF updates (OpenDJI measurement) */
     }
-    if (was_held && cur == nf) (void)search_hold(0u);
+    if (was_held) (void)search_hold(0u);
     if (out_ms) *out_ms = ms;
     return cur;
 }
@@ -947,8 +948,9 @@ static uint64_t rk_dma_observe(struct rk_dma_cursor *cursor, uint32_t sample, ui
 static void rk_dma_wait(uint32_t *start)
 {
     uint32_t now = rk_dwt_cycles();
-    /* Poll briefly for the current cache line/span to complete. Yield when it stalls. */
-    if (!g_prof.cpt || now - *start >= g_prof.cpt / 10u) {
+    /* Poll briefly for the current DMA burst/span to complete. Yield when it truly stalls
+     * (1/3 tick ~0.33 ms avoids giving up a whole 1-2 ms tick on normal DMA burst cadence). */
+    if (!g_prof.cpt || now - *start >= g_prof.cpt / 3u) {
         VTASK_DELAY(1);
         *start = rk_dwt_cycles();
         g_prof_v2.wait_cycles += *start - now;
@@ -1188,7 +1190,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
 #endif
         if (b == nblk) break;
         uint32_t blk_c0 = rk_dwt_cycles();
-        uint32_t blk_in_done = 0u, blk_out_done = 0u;
+        uint32_t blk_in_done = 0u, blk_out_done = 0u, blk_resyncs = 0u;
         uint64_t pw = 0u;
         struct rk_blk_hdr *h = (struct rk_blk_hdr *)out;
         uint8_t *dst = out + sizeof(struct rk_blk_hdr);
@@ -1212,19 +1214,26 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             if (backlog * sb > g_prof.max_backlog_bytes)
                 g_prof.max_backlog_bytes = (uint32_t)(backlog * sb);
             if (backlog > ring_n * 3u / 4u) {
-                /* behind: the ring is being overwritten under us. A header describes one
-                 * contiguous run, so a gap that lands mid-block ends the block (dma_failed
-                 * below). At a block boundary there is nothing to cut: resync and continue,
-                 * which is what makes the short N3 ring survive its first-job stall. */
+                /* behind: the ring is being overwritten under us. Resync cleanly to a fresh
+                 * point near the write pointer, drop any in-flight CP chunk so it cannot write
+                 * into the restarted block, and flag `skipped` on this block's header instead
+                 * of aborting the whole USB request. Cap retries per block so we never loop. */
                 uint64_t to = (wnow - ring_n / 4u) & ~(uint64_t)7u;
                 if (to >= rd_abs) {
-                    if (blk_in_done != 0u) skipped = 1u;
+                    if (g_cp.count) {
+                        uint64_t drop = 0u;
+                        if (!rk_cp_drain(&drop)) goto dma_failed;
+                        rk_cp_begin();
+                    }
+                    skipped = 1u;
                     rd_pos = (wr_s + ring_n - (uint32_t)(wnow - to)) % ring_n;
                     rd_abs = to;
                     backlog = wnow - rd_abs;
                     blk_in_done = blk_out_done = 0u;
                     pw = 0u;
                     g_prof.overruns++;
+                    RK_CP_COUNT(RK_CP_D_OVERRUN);
+                    if (++blk_resyncs > 4u) goto dma_failed;
                 }
             }
             uint32_t until_end = ring_n - rd_pos;
@@ -1245,19 +1254,11 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
                 h->tick = st[0]; h->cvr = st[1];
                 h->nsamp = nsamp;
                 h->info = fmt | (1u << 8) | ((skipped ? 1u : 0u) << 24) | (agc_code << 25);
-                if (skipped) {
-                    RK_CP_COUNT(RK_CP_D_OVERRUN);
-                    goto dma_failed;
-                }
+                skipped = 0u;
             }
 
-            /* the AP's own reads of the ring (the gain look); the CP drops its own lines */
-            uint32_t tc0 = rk_dwt_cycles();
-            rk_dcache_inv(ring_base + rd_pos * sb, want * sb);
+            /* CP reads and invalidates its own ring lines inside rk_cp_serve; AP never reads the ring. */
             uint32_t tc1 = rk_dwt_cycles();
-            g_prof.inv_cycles += tc1 - tc0;
-            g_prof_v2.inv_cycles += tc1 - tc0;
-
             uint32_t pos = rd_pos;
             if (!rk_cp_push(ring_base, ring_n, &pos, want, sb / 4u, dst + blk_out_done, &pw)) goto dma_failed;
             blk_out_done += want;
@@ -1331,13 +1332,17 @@ RK_COLD static void do_scan_ch(void *opened, const struct odji_req *req)
 {
     uint32_t nf = req->a0 & 0xffffu;
     if (!is_valid_5g_nf(nf)) { uint32_t e = ST_BAD_NF; send_rsp(opened, CMD_SCAN_CH, e, &e, 4u); return; }
+    int was_held = g_search_held;
+    if (was_held) search_release();
     uint32_t lock_ms = 0u;
     uint32_t cur = tune_5g_sync(nf, &lock_ms);
     uint32_t cap_len = req->a1 ? req->a1 : 0x0003c000u;
     if (cap_len > 0x000f0000u) cap_len = 0x000f0000u;
     uint32_t dst = rk_iq_dst();
     uint32_t st = 0u;
-    cap_len = run_iq_capture(0x00103100u, cap_len, 0x0cu, 2u, 80u, &st, NULL);
+    uint32_t scan_to = g_cfg.layout == LAYOUT_N3 ? 180u : 80u;
+    cap_len = run_iq_capture(0x00103100u, cap_len, 0x0cu, 2u, scan_to, &st, NULL);
+    if (was_held) (void)search_hold(0u);
     uint32_t valid = (st & 1u) ? cap_len : ((st > dst) ? (st - dst) & ~7u : 0u);
     if (valid > cap_len) valid = cap_len;
     uint32_t nsamp = valid / 8u;

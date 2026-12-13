@@ -85,6 +85,8 @@ static int vm_keys_open(struct view_menu *vm)
 
 static int vm_busy(const struct view_menu *vm)
 {
+    const char *a = getenv("RK_GUI_ALPHA");
+    if (a && *a && atoi(a) == 0) return 0;   /* DJI GUI hidden: invisible dialogs must not steal keys */
     return access(vm->busy_path, F_OK) == 0;
 }
 

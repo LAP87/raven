@@ -139,6 +139,14 @@ class Profile:
             if not v & 1:
                 raise ValueError(f"ap.{k}=0x{v:x} is not a Thumb address (bit0 must be 1)")
             lines.append(f"#define RK_AP_{k.upper():<18} 0x{v:08x}u")
+        for k in ("bulk_write", "pool_get", "req_release"):
+            v = self.ap(k)
+            if v is not None:
+                if not v & 1:
+                    raise ValueError(f"ap.{k}=0x{v:x} is not a Thumb address (bit0 must be 1)")
+                lines.append(f"#define RK_AP_{k.upper():<18} 0x{v:08x}u")
+            else:
+                lines.append(f"#define RK_AP_{k.upper():<18} 0x00000000u")
         sh = self.data.get("search_hold") or {}
         sh_addr = _h(sh.get("branch_addr")) or 0
         sh_stock = _h(sh.get("stock_word")) or 0
@@ -157,6 +165,7 @@ class Profile:
         # the daemon/port notes; the hook's fast path only needs the words + table.
         g = self.data.get("gain") or {}
         g_bus = _h(g.get("fast_bus")) or 0
+        g_go = _h(g.get("fast_bus_go")) or (0x52100000 if g_bus else 0)
         g_word = _h(g.get("fast_gain_word")) or 0
         g_ptr = _h(g.get("fast_table_ptr")) or 0
         g_min = _h(g.get("fast_table_min")) or 0
@@ -173,6 +182,7 @@ class Profile:
             raise ValueError(f"profile {self.id}: gain fast addresses are not 4-byte aligned")
         lines.extend([
             f"#define RK_GAIN_BUS          0x{g_bus:08x}u",
+            f"#define RK_GAIN_GO           0x{g_go:08x}u",
             f"#define RK_GAIN_WORD         0x{g_word:08x}u",
             f"#define RK_GAIN_TABLE_PTR    0x{g_ptr:08x}u",
             f"#define RK_GAIN_TABLE_MIN    0x{g_min:08x}u",

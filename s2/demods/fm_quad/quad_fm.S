@@ -61,6 +61,10 @@
     str r8, [sp]
     ldr r12, [sp, #44]
     ldm r3, {r4-r7}
+    .if \avg == 0
+    orrs r9, r4, r5
+    beq .Lhi2_start\@
+    .endif
 .Lloop\@:
     pld [r0, #(96 + 96 * \avg)]
     sample8 r3, \avg
@@ -68,6 +72,31 @@
     str r3, [r12]
     add sp, #8
     pop.w {r4-r11, pc}
+    .if \avg == 0
+.Lhi2_start\@:
+    // Chains 0/1 have zero weights (N3: RXDFE0/1 unclocked): skip low half and keep bias in r4.
+    mov r4, r8
+    adds r0, r0, #4
+.Lhi2\@:
+    pld [r0, #96]
+    ldr.w r9, [r0], #8
+    sxtb16 r11, r9
+    sxtb16 r9, r9, ror #8
+    smuad r3, r11, r6
+    smuad r10, r11, r7
+    smuad r11, r9, r7
+    smlad r10, r9, r6, r10
+    subs r2, r2, #1
+    sub.w r3, r3, r11
+    lsl.w r10, r10, #10
+    pkhtb r3, r10, r3, asr #6
+    qadd16 r3, r3, r4
+    str.w r3, [r1], #4
+    bne .Lhi2\@
+    str r3, [r12]
+    add sp, #8
+    pop.w {r4-r11, pc}
+    .endif
 .Lempty\@:
     bx lr
 .size \name, .-\name

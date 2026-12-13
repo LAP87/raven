@@ -27,9 +27,11 @@
 #define RK_USB_POOL_N        5u
 #define RK_USB_POOL_MAX      32768u
 #define RK_USB_POOL_STOCK    2048u
+#ifndef RK_AP_BULK_WRITE
 #define RK_AP_BULK_WRITE     0x0000ae01u /* f_bulk.c bulk_write, fw 1600 build 38460 */
 #define RK_AP_POOL_GET       0x00021bd9u /* (pool, ticks) -> request or NULL */
 #define RK_AP_REQ_RELEASE    0x00021ca9u /* (request) -> back to its own pool */
+#endif
 
 typedef void *(*rk_pool_get_fn)(void *pool, uint32_t ticks);
 typedef void  (*rk_req_release_fn)(void *req);
@@ -66,6 +68,7 @@ static uint32_t rk_mpu_attr(uint32_t a)
  * [2] MPU attr of our buffers, [3] of the stock buffers. */
 static uint32_t rk_usb_pool_set(void *dev, uint32_t bytes, uint32_t out[4])
 {
+    if (!RK_AP_BULK_WRITE || !RK_AP_POOL_GET || !RK_AP_REQ_RELEASE) return ST_FORBIDDEN;
     uint8_t *bulk = (uint8_t *)dev - 0x1cu;
     uint8_t *wrap = *(uint8_t **)(bulk + 0xb4u);
     if ((*(uint32_t **)((uint8_t *)dev + 4u))[3] != RK_AP_BULK_WRITE || !wrap ||
