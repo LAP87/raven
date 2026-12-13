@@ -17,7 +17,7 @@
 #include "tg_ui.h"
 
 /* ---- tokens (RAVEN) --------------------------------------------------------- */
-#define RAVEN_VERSION "v0.1.02"
+#define RAVEN_VERSION "v0.1.03"
 
 #define RV_RED        0xffed0101u  /* the "RA" of the wordmark */
 #define RV_INK        0xff13181eu  /* the "VEN" of the wordmark */
