@@ -415,7 +415,9 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
     }
 
     int known = sp_word_is(logf, tty, SP_START_SLOT, SP_START_WORD);
-    known = known && sp_word_is(logf, tty, RK_CP_IDLE_GLOBAL, RK_CP_IDLE_STOCK);
+    /* The word at the branch site: the G3 `wfi` itself (0x4118) or the N3 `b.n` (0x3bc8).
+     * Reading the N3 idle address 0x3bc6 directly would be an unaligned `dw`. */
+    known = known && sp_word_is(logf, tty, RK_CP_IDLE_BRANCH_AT, RK_CP_IDLE_STOCK);
     for (size_t i = 0; known && i < SP_BAND4_N; i++)
         known = sp_word_is(logf, tty, SP_BAND4[i].addr, SP_BAND4[i].stock);
     if (!known) { sp_log(logf, "fingerprint mismatch; aborting hook load"); goto out; }
@@ -467,18 +469,23 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
         if (!verified) goto out;
         for (unsigned off = 0; off < sizeof(struct rk_cp_job); off += 4u)
             if (sp_set_word(logf, tty, RK_CP_MAILBOX + off, 0) < 0) goto out;
-        /* The CP idles in `wfi` (0x4118) + `b 0x4118` (0x411a) and wakes at 0x411a, the second
-         * halfword. Writing the 32-bit B.W in one store let the CP run its second half (0xb9f2)
-         * on its own: `cbnz r2` into stock code. So first park the CP on 0x4118 with `b .`
-         * (0x411a stays the stock branch back), then write the B.W while it spins there. */
+        /* G3: the CP idles in `wfi` (0x4118) + `b 0x4118` (0x411a) and wakes at 0x411a, the
+         * second halfword. Writing the 32-bit B.W in one store let the CP run its second half
+         * (0xb9f2) on its own: `cbnz r2` into stock code. So first park the CP on 0x4118 with
+         * `b .` (0x411a stays the stock branch back), then write the B.W while it spins there.
+         * N3: the `wfi` is at 0x3bc6 and is only halfword-aligned, so LK `mw` cannot write the
+         * B.W there. The following `b.n` at 0x3bc8 is 4-aligned and the whole B.W fits in that
+         * one store; the CP falls through `wfi` into it, so no park step is needed. */
         if (access("/data/local/tmp/rk_cp_nopatch", F_OK) == 0)
             sp_log(logf, "CP image loaded, stock idle loop kept: CP code never runs (rk_cp_nopatch)");
         else {
-            if (sp_set_word(logf, tty, RK_CP_IDLE_GLOBAL, RK_CP_IDLE_PARK) < 0 ||
-                !sp_word_is(logf, tty, RK_CP_IDLE_GLOBAL, RK_CP_IDLE_PARK)) goto out;
-            usleep(20000);   /* any interrupt brings the CP out of wfi and onto the spin */
-            if (sp_set_word(logf, tty, RK_CP_IDLE_GLOBAL, RK_CP_IDLE_BRANCH) < 0 ||
-                !sp_word_is(logf, tty, RK_CP_IDLE_GLOBAL, RK_CP_IDLE_BRANCH)) goto out;
+            if (RK_CP_IDLE_BRANCH_AT == RK_CP_IDLE_GLOBAL) {
+                if (sp_set_word(logf, tty, RK_CP_IDLE_BRANCH_AT, RK_CP_IDLE_PARK) < 0 ||
+                    !sp_word_is(logf, tty, RK_CP_IDLE_BRANCH_AT, RK_CP_IDLE_PARK)) goto out;
+                usleep(20000);   /* any interrupt brings the CP out of wfi and onto the spin */
+            }
+            if (sp_set_word(logf, tty, RK_CP_IDLE_BRANCH_AT, RK_CP_IDLE_BRANCH) < 0 ||
+                !sp_word_is(logf, tty, RK_CP_IDLE_BRANCH_AT, RK_CP_IDLE_BRANCH)) goto out;
         }
     }
     if (sp_fb_send(logf, fd, NULL, hook, hook_n) < 0) goto out;

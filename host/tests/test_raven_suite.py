@@ -189,6 +189,29 @@ def test_quad8_layout_matches_iq8x4_and_rejects_iq16_words(quad_lib):
     assert quad_lib.quad8_layout_matches(_u32p(np.zeros(n * 2, dtype=np.uint32)), 2) == 0
 
 
+def test_quad8_layout_accepts_the_n3_dead_low_pair(quad_lib):
+    """N3 0900: ant_mask 0x0f gives IQ8X4 with chains 0/1 exactly zero (stock clocks only
+    RXDFE2/3). The gate accepts that as two live chains, the kernel gives the dead pair zero
+    weight, and a merely-constant (not zero) low half is still refused."""
+    n = 1024
+    chains, _ = _fm_scene(n, [0.0, 0.0, 30.0, 25.0], noise=6.0, seed=7)
+    chains[:, 0] = 0.0
+    chains[:, 1] = 0.0
+    rec = _iq8_records(chains)
+    assert quad_lib.quad8_layout_matches(_u32p(rec), 2) == 1
+
+    # The dead half must be exactly zero, not a constant DC (that could hide a real signal).
+    bad = chains.copy()
+    bad[:, 0] = 5.0
+    assert quad_lib.quad8_layout_matches(_u32p(_iq8_records(bad)), 2) == 0
+
+    # ...and the weight estimator must not let the dead pair win the reference through bias.
+    st = QuadState()
+    quad_lib.quad8_weights(ctypes.byref(st), _u32p(rec), n, 2)
+    assert st.weights[0] == 0 and st.weights[1] == 0
+    assert st.weights[2] != 0 or st.weights[3] != 0
+
+
 def test_quad8_fusion_beats_the_best_single_chain(quad_lib):
     """Coherent IQ8X4 fusion (estimator + the scalar model of the Thumb-2 kernel) against the
     same path fed with only the strongest chain. Expected: ~10*log10(sum SNR / best SNR)."""
@@ -536,6 +559,19 @@ def test_profiles_cfg_blob_60_bytes():
     assert p.can_build_hook()
     assert len(p.cfg_blob()) == 60
 
+    # N3: LAYOUT_N3 = 1, three scan slots and the rest zero-padded to the 5-word ABI.
+    n3 = profiles.load("n3_0900")
+    blob = n3.cfg_blob()
+    assert len(blob) == 60
+    assert int.from_bytes(blob[0:4], "little") == 0x46434B52   # "RKCF"
+    assert int.from_bytes(blob[4:8], "little") == 1            # LAYOUT_N3
+    slots = [int.from_bytes(blob[20 + 4 * i:24 + 4 * i], "little") for i in range(5)]
+    assert slots[:3] == [0x7125331C, 0x71253324, 0x71253328]
+    assert slots[3:] == [0, 0]
+    stock = [int.from_bytes(blob[40 + 4 * i:44 + 4 * i], "little") for i in range(5)]
+    assert stock[:3] == [0x00050402, 0x0A000200, 0x00010856]
+    assert stock[3:] == [0, 0]
+
 
 def _cp_macros(header: str) -> dict[str, int]:
     macros: dict[str, int] = {}
@@ -552,6 +588,7 @@ G3_CP_FROZEN = {
     "RK_CP_ENTRY": 0x0006e500,
     "RK_CP_GLOBAL_ENTRY": 0x7006e500,
     "RK_CP_IDLE_GLOBAL": 0x70004118,
+    "RK_CP_IDLE_BRANCH_AT": 0x70004118,
     "RK_CP_IDLE_STOCK": 0xe7fdbf30,
     "RK_CP_IDLE_BRANCH": 0xb9f2f06a,
     "RK_CP_IDLE_PARK": 0xe7fde7fe,
@@ -570,12 +607,46 @@ G3_CP_MPU_FROZEN = {
 }
 
 
+def _thumb_b_w(here: int, target: int) -> int:
+    """Thumb-2 32-bit `b.w` encoding (PC+4 relative), for the CP idle branch checks."""
+    off = target - (here + 4)
+    s = (off >> 24) & 1
+    i1 = (off >> 23) & 1
+    i2 = (off >> 22) & 1
+    imm10 = (off >> 12) & 0x3FF
+    imm11 = (off >> 1) & 0x7FF
+    j1 = 1 ^ (i1 ^ s)
+    j2 = 1 ^ (i2 ^ s)
+    return (((0x8000 | (j1 << 13) | (1 << 12) | (j2 << 11) | imm11) << 16)
+            | (0xF000 | (s << 10) | imm10))
+
+
+def test_cp_idle_branch_encodes_the_profile_entry():
+    """RK_CP_IDLE_BRANCH must be the `b.w` from RK_CP_IDLE_BRANCH_AT to RK_CP_ENTRY, and the
+    branch site must be 4-aligned (LK `mw` only writes aligned words). On the N3 the site is
+    the `b.n` at 0x...3bc8, not the `wfi` at 0x...3bc6."""
+    sys.path.insert(0, str(ROOT / "host"))
+    from raven_analog import profiles
+
+    for pid in ("g3_1600", "n3_0900"):
+        m = _cp_macros(profiles.load(pid).cp_header())
+        assert m["RK_CP_IDLE_BRANCH_AT"] % 4 == 0, pid
+        assert m["RK_CP_IDLE_BRANCH"] == _thumb_b_w(m["RK_CP_IDLE_BRANCH_AT"],
+                                                   m["RK_CP_ENTRY"]), pid
+    # The two firmware need different sites: the G3 idle word is aligned, the N3 is not.
+    g3 = _cp_macros(profiles.load("g3_1600").cp_header())
+    n3 = _cp_macros(profiles.load("n3_0900").cp_header())
+    assert g3["RK_CP_IDLE_BRANCH_AT"] == g3["RK_CP_IDLE_GLOBAL"]
+    assert n3["RK_CP_IDLE_BRANCH_AT"] == n3["RK_CP_IDLE_GLOBAL"] + 2
+
+
 def test_profiles_cp_constants_complete():
     """Both profiles fill every CP value the image, hook and loader use (schema check)."""
     sys.path.insert(0, str(ROOT / "host"))
     from raven_analog import profiles
 
-    required = ("RK_CP_ENTRY", "RK_CP_GLOBAL_ENTRY", "RK_CP_IDLE_GLOBAL", "RK_CP_IDLE_STOCK",
+    required = ("RK_CP_ENTRY", "RK_CP_GLOBAL_ENTRY", "RK_CP_IDLE_GLOBAL", "RK_CP_IDLE_BRANCH_AT",
+                "RK_CP_IDLE_STOCK",
                 "RK_CP_IDLE_BRANCH", "RK_CP_IDLE_PARK", "RK_CP_MAILBOX", "RK_CP_DIAG",
                 "RK_CP_MPU_DUMP", "RK_CP_OUTPUT", "RK_CP_STACK", "RK_CP_STACK_LENGTH",
                 "RK_CP_ITCM_ORIGIN", "RK_CP_ITCM_LENGTH", "RK_CP_RING_BASE", "RK_CP_RING_END",
@@ -598,8 +669,9 @@ def test_profiles_cp_constants_complete():
     n3 = _cp_macros(profiles.load("n3_0900").cp_header())
     assert n3["RK_CP_ENTRY"] == 0x0006e500 and n3["RK_CP_ITCM_LENGTH"] == 0x1b00
     assert n3["RK_CP_IDLE_GLOBAL"] == 0x70003bc6      # stock `wfi; b` (docs/CP-PORT-N3.md §5)
-    assert n3["RK_CP_IDLE_STOCK"] == 0xe7fdbf30
-    assert n3["RK_CP_IDLE_BRANCH"] == 0xbc9bf06a      # b.w 0x6e500 from 0x3bc6
+    assert n3["RK_CP_IDLE_BRANCH_AT"] == 0x70003bc8   # the 4-aligned `b.n`, not the `wfi`
+    assert n3["RK_CP_IDLE_STOCK"] == 0x0000e7fd       # stock word at the branch site
+    assert n3["RK_CP_IDLE_BRANCH"] == 0xbc9af06a      # b.w 0x6e500 from 0x3bc8 (PC+4)
     assert n3["RK_CP_IDLE_PARK"] == 0xe7fde7fe
     assert n3["RK_CP_RING_BASE"] == 0x73340000 and n3["RK_CP_RING_END"] == 0x733c0000
     assert n3["RK_CP_MPU_R13_RBAR"] == 0x7330001d and n3["RK_CP_MPU_R13_RASR"] == 0x1302c327

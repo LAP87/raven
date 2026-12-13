@@ -1,11 +1,11 @@
 # Goggles N3 port notes (`zv300`, fw `01.00.0900`)
 
-**Status: investigation only.** `s2/profiles/n3_0900.json` is a skeleton with
-`"status": "unported"`; `profiles complete n3_0900` exits 1, `profiles cfg` refuses, and
-bringup must refuse it too. Nothing in this document has been run through Raven's build.
-Every number below was read from a live N3 on `01.00.0900` (build `29024`) or from its
-firmware dumps with the MIT-licensed [OpenDJI](https://github.com/LAP87/OpenDJI) tools
-(`sdr/s2_ap_hook.c`, `findings/`). Raven's own measurements are all G3 `01.00.1600`.
+**Status: bench bringup (2026-12-13).** The hook + CP fusion image load, the AP enumerates
+`2ca3:1020`, `CMD_SET_CFG` (layout `n3`) is accepted, a 5806 MHz tune locks in 56–69 ms and
+`CMD_IQ_STREAM_BLK` returns real FM-S8 blocks with the CP fusing. `s2/profiles/n3_0900.json`
+carries `"status": "bringup"`. It is **not** `ported`: the stock L1C2 search/AGC cycle still
+mutes the receiver and can overrun the short N3 ring, so the picture tears. See
+“Bench bringup 2026-12-13” below and `docs/CP-PORT-N3.md` for the two porting fixes.
 
 ## Why this is not a profile clone
 
@@ -119,21 +119,16 @@ Three ways forward for the two-live-chain case, in order of how much they change
 The CP budget on N3 is unmeasured. G3 numbers do not transfer: different `cp.img`,
 different link map, and (probably) the same M7 clock.
 
-## Hard problem 2: the CP image is G3-linked
+## Hard problem 2: the CP image is G3-linked — **resolved 2026-12-13**
 
 `RK_CP_ENTRY 0x0006e500`, the mailbox at `0x611ff000`, the two output slots at
 `0x611f0000`, the private stack page at `0x611fe000` and the MPU regions 13–15 are all
-fixed by `s2/rk_cp_fusion.ld` and verified against the G3 `cp.img`. On the N3:
-
-- the entry point has to come out of the N3 `cp_bllk` (OpenDJI has plaintext CP dumps and
-  the loader map: `0x70000000` CP load address, global alias of `0x200xxxxx`);
-- the mailbox page and the output slots must be re-verified: they are "free" on G3 because
-  stock's CP does not use them, which is a property of that build;
-- the linker script needs its own memory map, and the job ABI (`struct rk_cp_job`, 56 B)
-  must land where the AP hook expects it.
-
-Until that exists, an N3 build can only run the AP half (hook + phase), which is exactly
-what OpenDJI already does.
+fixed by `s2/rk_cp_fusion.ld`. On the N3 they were verified against the plaintext
+`cp_bllk` and the live die: the entry is free, the mailbox/output/stack pages are unused,
+and `RK_CP_READY` (`0x52434631`) appears after the branch. The one thing that did **not**
+port is the idle patch address: LK `mw` silently refuses the halfword-aligned `wfi` at
+`0x70003bc6`. The branch is now written to the 4-aligned `b.n` at `0x70003bc8`; see
+`docs/CP-PORT-N3.md` §5 and the profile's `cp.idle_branch_at`.
 
 ## Hard problem 3: the quiet window moves
 
@@ -277,3 +272,52 @@ precision, and leaves the overload question to the gain/AGC work.
 Numbers and tooling: OpenDJI (MIT), `sdr/s2_ap_hook.c` `TARGET_N3_0900` and the `findings/`
 tree. No code was copied into this repository; the CVBS decoder that already runs on N3
 is the same MIT file vendored under `third_party/opendji/`.
+
+## Bench bringup 2026-12-13 (fw `01.00.0900`, build `29024`, `za530_lite`)
+
+Measured on the bench unit, RAM-only, with OpenDJI's bringup loading Raven's images:
+
+```
+# build (from host/)
+python -m raven_analog.s2build hook      --profile n3_0900   # 17,952 B of 24,576
+python -m raven_analog.s2build cp-fusion --profile n3_0900   #  2,544 B of  6,912
+
+# load (OpenDJI sdr/s2_ap_bringup_new.py, which now verifies the CP image and the branch)
+python3 sdr/s2_ap_bringup_new.py --allow-size-mismatch \
+  --hook build/rk_s2_hook_n3_0900_fm_quad.bin \
+  --cp   build/rk_cp_fusion_n3_0900.bin
+```
+
+| Step | Result |
+| --- | --- |
+| AP enumerate | `2ca3:1020` at 5000 Mbps, `s2_usb3_ctl ping` → `PONG` |
+| CP fusion | mailbox `0x611ff000 = 0x52434631` (`RK_CP_READY`) |
+| `CMD_SET_CFG` | status 1, layout 1 (`LAYOUT_N3`), three slots accepted |
+| `CMD_TUNE_5G(0x0a3c)` | locks in 56–69 ms, `cur_nf` reads `0x0a3c` (bits 31:16) |
+| `CMD_SET_BW(4)` | `0x00040402` (bw 4 in bits 23:16, low `0x0402` kept) |
+| `CMD_IQ_STREAM_BLK` | real FM-S8 blocks, `info=0x00ab0105`, CP jobs 65, ~29.6k cycles/job |
+
+### Two fixes this needed
+
+1. **CP idle branch site.** `RK_CP_IDLE_GLOBAL 0x70003bc6` is the `wfi`, which is only
+   halfword-aligned; LK `mw` refuses it (`unaligned address, cannot modify`) and the write
+   was a silent no-op. The following `b.n` at `0x70003bc8` is 4-aligned and the whole
+   32-bit `b.w 0x7006e500` fits in one store. The profile now carries
+   `cp.idle_branch_at` (G3 `0x70004118`, N3 `0x70003bc8`) and `cp.idle_branch`
+   (`0xbc9af06a`, PC+4 relative). The G3 keeps its park step; the N3 does not need one
+   because the CP falls through `wfi` into the `b.n`.
+2. **Two live chains.** With `ant_mask 0x0f` the dump engine writes IQ8X4 with chains 0/1
+   **exactly zero** (stock clocks only RXDFE2/3). `quad8_layout_matches` used to refuse a
+   constant lane; it now accepts exactly the “whole low half zero, high half live” case
+   (an IQ16 word has a uniform low byte and is still refused) and `quad8_weights` marks an
+   all-zero chain dead so its bias cannot win the reference. The four-lane kernel then
+   combines the two live chains unchanged.
+
+### Remaining blocker
+
+The stock L1C2 search/AGC cycle (STRONG → WEAK → DEAD, ~0.6 s, measured in
+`N3-GATING.md`) still mutes the receiver. A stream gets real blocks and then either the
+DMA pointer leaves the ring or a CP job outlasts the 3 ms ring (360 KiB), which the hook
+now survives only at block boundaries. A stable picture needs the L1C2 code patch at
+`0x7302a25e`/`0x7302a2be` (or the re-arm at `0x7302a2f0`) applied at LK time, as the
+gating note describes.

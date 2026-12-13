@@ -16,6 +16,16 @@ Confidence legend: **[V]** verified from the image bytes / a decoder,
 **[I]** inferred from the findings or same-die reasoning, **[U]** unknown,
 must be measured on the die.
 
+> **Bench correction 2026-12-13 (measured, fw 0900):** the branch word must be
+> written to the **4-aligned `b.n` at `0x70003bc8`**, not to the `wfi` at
+> `0x70003bc6`. LK's `mw` only writes 4-aligned words and silently refuses the
+> unaligned address, so the original “park then branch at 0x3bc6” was a no-op and
+> the CP never ran Raven's image. The whole 32-bit `b.w 0x7006e500` fits in the
+> single aligned word at `0x3bc8`; the CP falls through `wfi` into it, so the N3
+> needs no park step. Encoding is PC+4 relative: **`0xbc9af06a`**. The profile
+> now carries `cp.idle_branch_at` for this. See `docs/N3-PORT.md`
+> “Bench bringup 2026-12-13”.
+
 > Correction to the brief: `431,892 B = 0x69714`, not `0x696D4`
 > (`0x696D4 = 431,828`). So `0x6e500` is `0x4DEC` (19,948 B) above the image
 > end, not `0x4E2C`. Everything else in the brief checks out.

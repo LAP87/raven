@@ -83,9 +83,22 @@ uint32_t quad8_weights(struct quad_state *state, const uint32_t *rec,
     unsigned interval = samples / POINTS;
     unsigned step = interval * stride_words;
     const uint32_t *sample = rec + (interval / 2) * stride_words;
+    /* An unclocked chain (N3: RXDFE0/1) is an exact zero half. Mark it dead and give it a
+     * zero probe: the bias alone would otherwise look like a strong constant "signal" and
+     * could win the reference. Dead chains then get zero weights and add no bias. */
+    unsigned dead = 0u;
+    for (unsigned a = 0; a < 4; ++a) {
+        unsigned any = 0u;
+        for (unsigned k = 0; k < POINTS; ++k) {
+            uint32_t word = sample[k * step + (a >> 1)] >> (16u * (a & 1u));
+            if ((uint8_t)word || (uint8_t)(word >> 8)) { any = 1u; break; }
+        }
+        if (!any) dead |= 1u << a;
+    }
     for (unsigned k = 0; k < POINTS; ++k) {
         for (unsigned a = 0; a < 4; ++a) {
             uint32_t word = sample[k * step + (a >> 1)] >> (16u * (a & 1u));
+            if (dead & (1u << a)) { probes[k][a] = 0u; continue; }
             int32_t i = (int32_t)(int8_t)word * 256 + quad8_bias_q8;
             int32_t q = (int32_t)(int8_t)(word >> 8) * 256 + quad8_bias_q8;
             probes[k][a] = pack(i, q);
@@ -351,8 +364,16 @@ int quad8_layout_matches(const uint32_t *words, unsigned stride)
     for (unsigned b = 0; b < 8; ++b)
         if (magnitude[b] > high) high = magnitude[b];
     quad8_layout_high = high;
+    /* Two live chains (N3 0900): stock clocks only RXDFE2/3, so an ant_mask 0x0f record
+     * carries chains 0/1 as an exact zero half. Accept that only when the whole low half is
+     * zero (changes and magnitude), not merely constant: an IQ16 word's low bytes are a
+     * uniform ~64, so it can never pass. The kernel skips the dead pair (quad8_weights). */
+    unsigned low_dead = 1u;
+    for (unsigned b = 0; b < 4u; ++b)
+        if (changes[b] >= 8u || magnitude[b] != 0u) low_dead = 0u;
     for (unsigned b = 0; b < 8; ++b) {
         quad8_layout_why = 3u + b;
+        if (low_dead && b < 4u) continue;
         if (changes[b] < 8)
             return 0;
     }
@@ -368,6 +389,7 @@ int quad8_layout_matches(const uint32_t *words, unsigned stride)
     }
     for (unsigned pair = 0; pair < 6; ++pair) {
         quad8_layout_why = 16u + pair;
+        if (low_dead && pair == 0u) continue;   /* chains 0/1 are both the zero half */
         if (identical[pair] >= 60)
             return 0;
     }

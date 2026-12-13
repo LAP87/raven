@@ -96,6 +96,7 @@ def build(profile: str | None = None, verbose: bool = True, out: Path | None = N
     with tempfile.TemporaryDirectory(prefix="rk_s2_") as tmp:
         t = Path(tmp)
         (t / "profile_gen.h").write_text(prof.header(), newline="\n")
+        (t / "rk_ring_gen.h").write_text(prof.ring_header(), newline="\n")
         (t / "rk_cp_gen.h").write_text(prof.cp_header(), newline="\n")
         (t / "demod_gen.h").write_text(f'#include "{(QUAD / "demod.c").as_posix()}"\n', newline="\n")
         angle = t / "quad_angle.c"

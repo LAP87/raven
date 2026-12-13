@@ -4,8 +4,8 @@
   "product": "e3t_zv300",
   "firmware": "01.00.0900",
   "lanes": 2,
-  "status": "unported",
-  "status_note": "Skeleton, not a port: every address is verified on an N3 0900 (build 29024, radio variant za530_lite) or read from its plaintext images, but nothing here has been run through Raven, and the CP half is specified but not run (entry 0x6e500, mailbox 0x611ff000; the N3 CP parks at 0x70003BC6). The hardware has four antennas (FCC Ant0-Ant3, 2T4R) but stock firmware clocks two (RXDFE2/3), so the profile asks for a two-lane build; the capture format follows the chain count (0x0c -> dual IQ16, 0x0f -> IQ8X4 with the dead pair zeroed). All four profile parts are filled. Keep status unported until someone runs it.",
+  "status": "bringup",
+  "status_note": "Bench bringup 2026-12-13 (fw 01.00.0900, build 29024, za530_lite): the hook + CP fusion image load and the AP enumerates 2ca3:1020; CMD_SET_CFG (LAYOUT_N3) is accepted; a 5806 MHz tune locks in 56-69 ms; CMD_IQ_STREAM_BLK returns real FM-S8 blocks with the CP fusing (RK_CP_READY set, 65 jobs, ~29.6k CP cycles/job). Two porting fixes were required and are in this tree: (1) the CP idle branch must be written at the 4-aligned `b.n` at 0x70003bc8, not the unaligned `wfi` at 0x70003bc6 (LK `mw` silently refuses unaligned writes); (2) the IQ8X4 gate now accepts the N3 record with chains 0/1 exactly zero (stock clocks only RXDFE2/3) and the kernel gives the dead pair zero weight. Not `ported`: the stock L1C2 search/AGC cycle (STRONG/WEAK/DEAD, ~0.6 s) still mutes the receiver and can overrun the 3 ms N3 ring, so the picture tears; that needs the L1C2 code patch described in docs/N3-PORT.md. Four antennas are in hardware (FCC ZV300, 2T4R) but stock clocks two (RXDFE2/3).",
   "fingerprint": {
     "ro_build_incremental": "29024",
     "omc_check_addr": "0x88C",
@@ -27,9 +27,10 @@
     "entry": "0x0006e500",
     "global_entry": "0x7006e500",
     "idle_global": "0x70003bc6",
-    "idle_stock": "0xe7fdbf30",
+    "idle_branch_at": "0x70003bc8",
+    "idle_stock": "0x0000e7fd",
     "idle_park": "0xe7fde7fe",
-    "idle_branch": "0xbc9bf06a",
+    "idle_branch": "0xbc9af06a",
     "mailbox": "0x611ff000",
     "output": "0x611f0000",
     "diag": "0x611ff040",
@@ -151,5 +152,11 @@
     "dump_cfg": "0x00103100",
     "status": "upstream",
     "note": "The stock post-filter word, the only one the L1C2 overlay writes; the same engine takes it on N3 0900. The format follows the selected chain count: two chains -> int16 lanes, three or four -> IQ8X4 (measured; chains 0/1 arrive as zero when they are not clocked)."
+  },
+  "ap_ring": {
+    "base": "0x73340000",
+    "length": "0x5a000",
+    "out_base": "0x7339a000",
+    "out_length": "0x10000"
   }
 }

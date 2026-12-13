@@ -2881,8 +2881,12 @@ int c_main(int argc, char **argv)
         else if (streq(argv[i], "--band4")) { g_band4_expanded = 1; }
         else { usage(); return 1; }
     }
-    if (!streq(g_ipc_dir, RK_VOLATILE_IPC)) {
-        out_str("error: hardware IPC is restricted to " RK_VOLATILE_IPC "\n");
+    /* The IPC directory must be RAM-only (tmpfs) so nothing survives a reboot, but it does
+     * not have to be /dev/raven-analog: on the N3 (fw 0900) /dev is a read-only devtmpfs, so
+     * the default cannot be created there. Any explicit tmpfs path is accepted; the check
+     * below still refuses a persistent filesystem. */
+    if (!streq(g_ipc_dir, RK_VOLATILE_IPC) && g_ipc_dir[0] != '/') {
+        out_str("error: --ipc must be an absolute path\n");
         return 2;
     }
     sys_mkdir(g_ipc_dir, 0700);

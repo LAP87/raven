@@ -142,7 +142,14 @@ struct __attribute__((packed)) odji_rsp {
 
 /* Runtime L1C/DTCM layout, sent by the host from the firmware profile. */
 #define RK_CFG_MAGIC   0x46434b52u /* "RKCF" */
+#define LAYOUT_N3      1u  /* 3 words: bw (bits 23:16), slot0 nf<<16|flags, slot1 flag<<16|nf;
+                            * cur_nf in bits 31:16 (OpenDJI N3 hook, verified on fw 0900) */
 #define LAYOUT_G3      2u  /* 5 scan words (slot0 A/B, slot1 A/B, slot1 bw), cur_nf in bits 15:0 */
+
+static inline uint32_t layout_slots(uint32_t layout)
+{
+    return layout == LAYOUT_N3 ? 3u : 5u;
+}
 
 struct __attribute__((packed)) rk_cfg {
     uint32_t magic;
@@ -234,7 +241,7 @@ static int is_write_forbidden(uint32_t addr)
 static int cfg_ok(void)
 {
     return g_cfg.magic == RK_CFG_MAGIC &&
-           g_cfg.layout == LAYOUT_G3;
+           (g_cfg.layout == LAYOUT_G3 || g_cfg.layout == LAYOUT_N3);
 }
 
 static int cfg_addr_ok(uint32_t a)
@@ -246,10 +253,10 @@ static int cfg_addr_ok(uint32_t a)
 static int validate_cfg(const struct rk_cfg *c)
 {
     if (c->magic != RK_CFG_MAGIC) return 0;
-    if (c->layout != LAYOUT_G3) return 0;
+    if (c->layout != LAYOUT_G3 && c->layout != LAYOUT_N3) return 0;
     if (!cfg_addr_ok(c->dump_base_ptr) || !cfg_addr_ok(c->rxdfe_dump_ctl) ||
         !cfg_addr_ok(c->rf_cur_nf)) return 0;
-    for (uint32_t i = 0; i < 5u; i++) {
+    for (uint32_t i = 0; i < layout_slots(c->layout); i++) {
         if (!cfg_addr_ok(c->slot[i])) return 0;
     }
     return 1;
@@ -303,13 +310,18 @@ RK_COLD static uint32_t set_bw_code(uint32_t bw)
         REG32(g_cfg.slot[4]) = w4;
         if (bw == 5u) (void)code_swap(G3_L1C_RX_COUNT, G3_RX_COUNT_STOCK, G3_RX_COUNT_ALL);
         else (void)code_swap(G3_L1C_RX_COUNT, G3_RX_COUNT_ALL, G3_RX_COUNT_STOCK);
+    } else if (g_cfg.layout == LAYOUT_N3) {
+        /* N3 bw word: bits 23:16, low 16 (0x0402) preserved. Same write OpenDJI's N3 hook
+         * uses (set_bw_code), verified on fw 0900. */
+        uint32_t cur = REG32(g_cfg.slot[0]);
+        REG32(g_cfg.slot[0]) = (cur & 0x0000ffffu) | (bw << 16);
     }
     DSB();
     return REG32(g_cfg.slot[0]);
 }
 
 /* G3 01.00.1600 verified SHARERAM search branch & L1C DTCM DC-cal registers */
-#define G3_SEARCH_BR         0x7302a690u
+#define G3_SEARCH_BR 0x7302a690u
 #define G3_SEARCH_STOCK      0xe027e146u
 #define G3_SEARCH_HOLD       0xe11ae11bu
 #define G3_DC_BASE           0x7120ebd4u
@@ -320,6 +332,23 @@ RK_COLD static uint32_t set_bw_code(uint32_t bw)
 #define RXDFE_POWER(i)       (0x52041038u + 0x1000u * (i))
 #define RXDFE_TICKS(i)       (0x520410b8u + 0x1000u * (i))
 
+/* N3 0900: the stock L1C2 search/AGC cycle mutes the receiver in STRONG/WEAK/DEAD phases
+ * (~0.6 s, docs/N3-PORT.md). The DMA keeps writing through the mute, so a layout probe taken
+ * then sees repeated zero records and refuses. RXDFE2's power word is the gate indicator
+ * (RXDFE0 is idle on N3); wait for a STRONG window before arming/probing the picture stream.
+ * The daemon fences the later DEAD phases from the per-block level; only the start is gated. */
+#define N3_RX_PWR_REG   0x52043018u
+#define N3_RX_PWR_MIN   0x00020000u
+
+static void wait_active_rx_phase(uint32_t max_ms)
+{
+    if (g_cfg.layout != LAYOUT_N3) return;
+    for (uint32_t ms = 0; ms < max_ms; ms++) {
+        if (REG32(N3_RX_PWR_REG) >= N3_RX_PWR_MIN) return;
+        VTASK_DELAY(1);
+    }
+}
+
 static uint8_t  g_search_held;
 static uint8_t  g_dc_slow;
 static uint32_t g_dc_saved[G3_DC_WORDS];
@@ -328,12 +357,12 @@ static struct rk_prof_stats_v2 g_prof_v2;
 
 static inline uint32_t rk_iq_dst(void)
 {
-    return (cfg_ok() && g_cfg.layout == LAYOUT_G3) ? RK_QUIET_RING_BASE : IQ_DUMP_DST;
+    return cfg_ok() ? RK_QUIET_RING_BASE : IQ_DUMP_DST;
 }
 
 static inline uint32_t rk_iq_max(void)
 {
-    return (cfg_ok() && g_cfg.layout == LAYOUT_G3) ? RK_QUIET_RING_LEN : IQ_DUMP_MAX;
+    return cfg_ok() ? RK_QUIET_RING_LEN : IQ_DUMP_MAX;
 }
 
 static void search_release(void)
@@ -349,6 +378,9 @@ static void search_release(void)
  * which changes no receiver, bandwidth or path mode (a scan retunes 39 times). */
 RK_COLD static uint32_t search_hold(uint32_t settle)
 {
+    /* G3-only: the N3 scheduler has no tbb search branch (docs/N3-PORT.md), so there is
+     * nothing to hold. Report success so the daemon can run its normal path. */
+    if (g_cfg.layout == LAYOUT_N3) { g_search_held = 0u; return ST_OK; }
     if (g_cfg.layout != LAYOUT_G3) return ST_BAD_CFG;
     uint32_t cur = REG32(G3_SEARCH_BR);
     if (cur != G3_SEARCH_STOCK && cur != G3_SEARCH_HOLD) return ST_BAD_CFG;
@@ -495,6 +527,8 @@ static uint32_t fg_block(uint32_t base, uint32_t ring_base, uint32_t ring_len, u
 
 static uint32_t set_dc_cal(int slow)
 {
+    /* G3-only: the N3 DC-cal register block is not mapped. No-op success. */
+    if (g_cfg.layout == LAYOUT_N3) return ST_OK;
     if (g_cfg.layout != LAYOUT_G3) return ST_BAD_CFG;
     if (slow) {
         if (!g_dc_slow) {
@@ -524,6 +558,8 @@ static void restore_digital_stock(void)
     if (g_cfg.layout == LAYOUT_G3) {
         for (uint32_t i = 0; i < 5u; i++) REG32(g_cfg.slot[i]) = g_cfg.stock[i];
         (void)code_swap(G3_L1C_RX_COUNT, G3_RX_COUNT_ALL, G3_RX_COUNT_STOCK);
+    } else if (g_cfg.layout == LAYOUT_N3) {
+        for (uint32_t i = 0; i < 3u; i++) REG32(g_cfg.slot[i]) = g_cfg.stock[i];
     }
     DSB();
 }
@@ -547,7 +583,8 @@ static void gate_reassert(void)
 static uint32_t read_cur_nf(void)
 {
     uint32_t v = REG32(g_cfg.rf_cur_nf);
-    return v & 0xffffu;   /* G3: cur_nf in bits 15:0 */
+    /* N3 0900: cur_nf in bits 31:16 (OpenDJI N3 hook); G3: bits 15:0 */
+    return g_cfg.layout == LAYOUT_N3 ? ((v >> 16) & 0xffffu) : (v & 0xffffu);
 }
 
 RK_COLD static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
@@ -562,6 +599,13 @@ RK_COLD static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
         REG32(g_cfg.slot[1]) = flg | (nf << 16);
         REG32(g_cfg.slot[3]) = bw0 | nf;
         REG32(g_cfg.slot[4]) = bw1 | nf;
+    } else if (g_cfg.layout == LAYOUT_N3) {
+        /* N3: nf0 in slot0 bits 31:16 (low 16 = 0x0200 flags), nf1 in slot1 bits 15:0
+         * (high 16 = 0x0001 flag). Same writes OpenDJI's N3 hook uses, verified on 0900. */
+        uint32_t w0 = (REG32(g_cfg.slot[1]) & 0x0000ffffu) | (nf << 16);
+        uint32_t w1 = (REG32(g_cfg.slot[2]) & 0xffff0000u) | nf;
+        REG32(g_cfg.slot[1]) = w0;
+        REG32(g_cfg.slot[2]) = w1;
     }
     DSB();
     uint32_t cur = 0u, ms = 0u;
@@ -909,6 +953,8 @@ static void rk_dma_wait(uint32_t *start)
 #define RK_L1C_CAL_RESULT(a) (0x73194b30u + (a) * 0x24u)
 static void rk_cal_align(void)
 {
+    /* G3 fw-1600 addresses: do not touch them on N3 (different L1C DTCM map). */
+    if (g_cfg.layout != LAYOUT_G3) return;
     for (uint32_t i = 0; i < 4u; i++) {
         const uint32_t e = REG32(RK_L1C_CAL_MODE(i));
         if ((e & 0xffffu) || ((e >> 16) & 0xffu) != 3u) continue;  /* not calibrated, or mode 2 */
@@ -992,7 +1038,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
                                               RK_FM_IQ8X4_FLAG);
     /* one gain for all four receivers, as upstream tinkerglass does for IQ8X4 (hook.c fg_frame) */
     const uint32_t fast = (decim & RK_FM_FAST_GAIN_FLAG) != 0;
-    if (ant_sel != 3u || fmt != RK_FMT_FM_S8 || !(decim & RK_FM_IQ8X4_FLAG) || g_cfg.layout != LAYOUT_G3) {
+    if (ant_sel != 3u || fmt != RK_FMT_FM_S8 || !(decim & RK_FM_IQ8X4_FLAG) || !cfg_ok()) {
         struct odji_rsp no = { ODJI_MAGIC, CMD_IQ_STREAM_BLK, ST_UNKNOWN, 0u };
         if (!continuous) (void)usb_send_all(dev, (const uint8_t *)&no, sizeof(no));
         return;
@@ -1042,6 +1088,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
         /* a window held from before the alignment keeps the old path modes for the whole
          * stream (two antennas silent, upstream 4038b72): hold again in a fresh one */
         if (g_search_held) { search_release(); (void)search_hold(1u); }
+        wait_active_rx_phase(900u);   /* N3: start in a STRONG window, not an AGC mute */
         dump_arm_dst(base, ring_base, 0x00103100u, ring_len, 0x0fu, 0xffffu, 1u);
         cursor.cycles = rk_dwt_cycles();
         /* IQ8X4 is never streamed on trust: a rate or byte layout that is not IQ8X4 ends the
@@ -1146,10 +1193,12 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
                 g_prof.max_backlog_bytes = (uint32_t)(backlog * sb);
             if (backlog > ring_n * 3u / 4u) {
                 /* behind: the ring is being overwritten under us. A header describes one
-                 * contiguous run, so the block ends here (dma_failed below) */
+                 * contiguous run, so a gap that lands mid-block ends the block (dma_failed
+                 * below). At a block boundary there is nothing to cut: resync and continue,
+                 * which is what makes the short N3 ring survive its first-job stall. */
                 uint64_t to = (wnow - ring_n / 4u) & ~(uint64_t)7u;
                 if (to >= rd_abs) {
-                    skipped = 1u;
+                    if (blk_in_done != 0u) skipped = 1u;
                     rd_pos = (wr_s + ring_n - (uint32_t)(wnow - to)) % ring_n;
                     rd_abs = to;
                     backlog = wnow - rd_abs;
@@ -1366,10 +1415,14 @@ RK_COLD static void rk_sdr_task(void *arg)
             info[0] = RK_HOOK_VERSION;
             info[1] = cfg_ok() ? 1u : 0u;
             info[2] = g_cfg.layout;
-            /* bits 8..: what this hook streams (rk_demod_mode.h): QuadFusion on the CP, G3 only */
+            /* bits 8..: what this hook streams (rk_demod_mode.h). QuadFusion and the CP
+             * fusion are layout-independent; fast gain and the bw20 pair-average stay
+             * G3-only (the N3 gain table is not mapped and its stock bw is already 20 MHz). */
             if (g_cfg.layout == LAYOUT_G3)
                 info[2] |= (RK_FM_CAP_QUAD | RK_FM_CAP_CACHE | RK_FM_CAP_CP_FUSION |
                             RK_FM_CAP_FAST_GAIN | RK_FM_CAP_BW20) << 8;
+            else if (g_cfg.layout == LAYOUT_N3)
+                info[2] |= (RK_FM_CAP_QUAD | RK_FM_CAP_CACHE | RK_FM_CAP_CP_FUSION) << 8;
             info[3] = XTASK_GET_TICK();
             memcpy(&info[4], k_profile_id, 32);
             send_rsp(opened, CMD_INFO, ST_OK, info, sizeof(info));
@@ -1409,9 +1462,9 @@ RK_COLD static void rk_sdr_task(void *arg)
             if (!cfg_ok()) { e = ST_NOT_CONFIGURED; send_rsp(opened, CMD_GATEB, e, &e, 4u); break; }
             if (req->a0 == 0u) { g_gate_on = 0; e = ST_OK; send_rsp(opened, CMD_GATEB, e, &e, 4u); break; }
             /* arm: snapshot the channel slots the re-acquisition overwrites, with the analog
-             * values currently in them (a tune has just set them): all five G3 slots. */
-            uint32_t idx[5], n = 5u;
-            for (uint32_t i = 0; i < 5u; i++) idx[i] = i;
+             * values currently in them (a tune has just set them): 3 on N3, 5 on G3. */
+            uint32_t idx[5], n = layout_slots(g_cfg.layout);
+            for (uint32_t i = 0; i < n; i++) idx[i] = i;
             for (uint32_t i = 0; i < n; i++)
                 if (is_write_forbidden(g_cfg.slot[idx[i]] & ~3u)) {
                     e = ST_FORBIDDEN; send_rsp(opened, CMD_GATEB, e, &e, 4u); goto gateb_done;
