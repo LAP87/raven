@@ -97,6 +97,7 @@ static struct {
     pthread_mutex_t mu;
     uint32_t pushed;
     int lease;
+    int gui_hidden;               /* the GUI plane was hidden directly (no core.display here) */
     int active;
     int return_fd, waiting_for_buffer;
     uint32_t saved_mode;
@@ -185,6 +186,34 @@ static int v0_lease_keys(const char *keys)
     return v0_lease_line(V0.lease, V0.lease_keys) == 64 ? 0 : -1;
 }
 
+/* The N3 RAM trial runs analog_view on its own: core.display is not in this process, so nobody
+ * would acknowledge the GUI lease. Hide DJI's GUI plane directly with the same blending_set
+ * core.display uses (alpha 0, per-pixel alpha off), and put it back on exit. */
+static int v0_gui_hide_direct(void)
+{
+    if (V0.gui_hidden) return 0;
+    if (!V0H.blending_set || !V0.disp) return -1;
+    int ok = 0;
+    for (int plane = 5; plane <= 6; plane++) {          /* GRAP0/GRAP1: the stock GUI planes */
+        v0_blend_t b = { .enable = 1, .global_alpha = 1, .alpha = 0,
+                         .order = (uint8_t)(plane == 6 ? 1 : 2) };
+        if (V0H.blending_set(V0.disp, (int8_t)plane, &b) == 0) ok = 1;
+    }
+    if (ok) V0.gui_hidden = 1;
+    return ok ? 0 : -1;
+}
+
+static void v0_gui_restore_direct(void)
+{
+    if (!V0.gui_hidden) return;
+    for (int plane = 5; plane <= 6; plane++) {
+        v0_blend_t b = { .enable = 1, .global_alpha = 0, .alpha = 255,
+                         .order = (uint8_t)(plane == 6 ? 1 : 2) };
+        (void)V0H.blending_set(V0.disp, (int8_t)plane, &b);
+    }
+    V0.gui_hidden = 0;
+}
+
 static int v0_lease_take(void)
 {
     const char *root = getenv("TG_RUN_ROOT");
@@ -215,15 +244,20 @@ static int v0_lease_take(void)
             if (access(V0.ack_path, F_OK) == 0) { V0.lease = fd; return 0; }
             usleep(20000);
         }
+        /* No core.display here (N3 RAM trial). Try to hide the GUI ourselves; if the plane is
+         * owned by DJI's UI that fails, and the video still presents when the UI is not drawing
+         * over it (the flasher stops the stock UI for the trial). Never abort on the lease. */
+        (void)v0_gui_hide_direct();
         unlink(V0.lease_path);
         close(fd);
-        return v0_fail("GUI acknowledgement", ETIMEDOUT);
+        return 0;
     }
     return v0_fail("open GUI lease", EAGAIN);
 }
 
 static void v0_lease_give(void)
 {
+    v0_gui_restore_direct();
     if (V0.lease < 0) return;
     unlink(V0.lease_path);
     close(V0.lease);
@@ -349,6 +383,7 @@ static void v0_retire_beam_front(v0_buf_t *front)
 
 static void v0_close_plane(void)
 {
+    v0_gui_restore_direct();      /* before the display handle goes away */
     if (V0.disp) {
         v0_restore_panel_mode();
         if (V0.plane >= 0) V0H.release_plane(V0.disp, V0.plane);

@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/system_properties.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -292,12 +293,51 @@ static int request_receiver(const char *command)
     return rc;
 }
 
+/* The N3 receiver can need a moment after the Sparrow2 hook load / dji_sdrs_agent restart before
+ * CMD_TUNE_5G answers: the first tune then times out (-4). Re-send the same tune a few times, a
+ * couple of seconds apart, instead of failing on the first error. */
+#define TUNE_TRIES   8
+#define TUNE_RETRY_S 2
+
+#ifdef RK_N3
+/* The N3 RAM trial runs analog_view on its own. DJI's UI owns the GUI plane that would cover
+ * VIDEO0, and another process cannot change that plane's blending, so stop the stock UI for the
+ * session and start it again on exit. When the mod launches us from inside dji_glasses (TG_MOD_ID
+ * is set) the UI is our parent and stays. */
+static int g_ui_stopped;
+static void stock_ui_stop(void)
+{
+    if (getenv("TG_MOD_ID")) return;
+    char st[32] = "";
+    __system_property_get("init.svc.dji_glasses", st);
+    if (strcmp(st, "running") && strcmp(st, "stopping")) return;
+    __system_property_set("ctl.stop", "dji_glasses");
+    for (int i = 0; i < 30; i++) {
+        __system_property_get("init.svc.dji_glasses", st);
+        if (strcmp(st, "running") && strcmp(st, "stopping")) break;
+        usleep(100000);
+    }
+    g_ui_stopped = 1;
+}
+static void stock_ui_restore(void)
+{
+    if (!g_ui_stopped) return;
+    __system_property_set("dji.glasses_service", "1");
+    __system_property_set("ctl.start", "dji_glasses");
+    g_ui_stopped = 0;
+}
+#else
+static void stock_ui_stop(void) {}
+static void stock_ui_restore(void) {}
+#endif
+
 struct menu_start {
     int start_frequency;
     pid_t pid;
     time_t started;
     int tune_sent;
     time_t tune_sent_at;
+    int tune_tries;
     time_t frame_wait_since;
     int demod_ready;
     int exited;
@@ -510,8 +550,16 @@ static const char *waiting_message(int canvas, struct menu_start *start, time_t 
     start->demod_ready = 1;
     if (mode == 0) {
         if ((start->tune_sent || start->scan_only) && tune_error) {
-            snprintf(receiver_error, sizeof receiver_error, "Sparrow tune failed (%d).", tune_error);
-            return receiver_failed(start, 110, receiver_error);
+            if (!start->scan_only && start->tune_tries < TUNE_TRIES &&
+                now - start->tune_sent_at >= TUNE_RETRY_S) {
+                start->tune_tries++;
+                start->tune_sent = 0;      /* build and send the same tune again below */
+            } else if (!start->scan_only && start->tune_tries < TUNE_TRIES) {
+                return "Waiting for the tuner...";
+            } else {
+                snprintf(receiver_error, sizeof receiver_error, "Sparrow tune failed (%d).", tune_error);
+                return receiver_failed(start, 110, receiver_error);
+            }
         }
         if (start->scan_only)
             return "Ready to scan. Choose a channel to start video.";
@@ -881,6 +929,8 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     uint32_t last_field = 0;
     uint32_t retried_seq = 0;
 
+    stock_ui_stop();      /* N3: own VIDEO0 (no-op when the mod runs us inside dji_glasses) */
+
     struct v0_beam_state beam = {.clock_fd = -1, .cmd_fd = -1};
     unsigned beam_height = 0u;
     uint32_t beam_shown = 0u;
@@ -1178,6 +1228,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         fprintf(stderr, "Stock radio recovery failed. See rk_analogd.log.\n");
         if (!*failure) snprintf(failure, sizeof failure, "RX111  Stock radio recovery failed.");
     }
+    stock_ui_restore();
     (void)stop_requested(); /* consume any trailing stop.req before freeing view.lock */
     close_shared_canvas();
     write_view_status(*failure ? "error" : "stopped", failure);
@@ -1364,6 +1415,7 @@ int main(int argc, char **argv)
             rc = -1;
         }
     }
+    stock_ui_restore();
     tg_ui_close(ui);
     close_shared_canvas();
     close(lock_fd);
