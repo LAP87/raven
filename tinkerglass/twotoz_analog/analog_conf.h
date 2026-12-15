@@ -85,7 +85,7 @@ typedef struct {
     int aspect;     /* 0 Auto, 1 4:3, 2 16:9 */
     int topbar;     /* OSD Mode: 0 off, 1 auto, 2 classic (default), 3 rapid */
     int picture;    /* docs/PICTURE-PLAN.md: 0 auto (default), 1 sharp, 2 rescue */
-    int low_latency; /* Receiver > Low latency (beam racing): 0 off, 1 on (default) */
+    int low_latency; /* Receiver > Low latency (beam racing): 0 off (default), 1 on */
 } rk_conf_t;
 
 static inline const char *rk_picture_name(int picture)
@@ -270,7 +270,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     c->aspect = 0;
     c->topbar = 2;
     c->picture = 0;
-    c->low_latency = 1;
+    c->low_latency = 0;
     if (!text) return;
 
     const char *b = rk_kv_find(text, "band");
@@ -308,7 +308,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     const char *pq = rk_kv_find(text, "picture");
     if (pq && !strncmp(pq, "sharp", 5)) c->picture = 1;
     else if (pq && !strncmp(pq, "rescue", 6)) c->picture = 2;
-    c->low_latency = rk_kv_int(text, "low_latency", 1) ? 1 : 0;
+    c->low_latency = rk_kv_int(text, "low_latency", 0) ? 1 : 0;
 }
 
 static inline int rk_conf_load(rk_conf_t *c)
