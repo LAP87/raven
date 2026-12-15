@@ -270,16 +270,33 @@ static void rk_pq_luma(int16_t *ycol, int level)
     if (k <= 0) return;
     rk_pq_tables();
     const int32_t t0 = g_pq_taps[k][0], t1 = g_pq_taps[k][1], t2 = g_pq_taps[k][2], t3 = g_pq_taps[k][3];
-    /* In-place 7-tap symmetric filter using 3-element lookbehind (zero stack copy). */
-    int32_t m3 = ycol[0], m2 = ycol[0], m1 = ycol[0];
-    const int32_t last = ycol[CVBS_OUT_W - 1];
-    for (int x = 0; x < CVBS_OUT_W; x++) {
-        const int32_t cur = ycol[x];
-        const int32_t p1 = (x + 1 < CVBS_OUT_W) ? ycol[x + 1] : last;
-        const int32_t p2 = (x + 2 < CVBS_OUT_W) ? ycol[x + 2] : last;
-        const int32_t p3 = (x + 3 < CVBS_OUT_W) ? ycol[x + 3] : last;
-        int32_t a = t0 * cur + t1 * (m1 + p1) + t2 * (m2 + p2) + t3 * (m3 + p3);
-        m3 = m2; m2 = m1; m1 = cur;
+    /* Edge-padded L1-hot buffer avoids loop-carried dependencies and enables branchless 8-wide NEON. */
+    int16_t src[CVBS_OUT_W + 6];
+    __builtin_memcpy(src + 3, ycol, CVBS_OUT_W * sizeof(int16_t));
+    src[0] = src[1] = src[2] = ycol[0];
+    src[CVBS_OUT_W + 3] = src[CVBS_OUT_W + 4] = src[CVBS_OUT_W + 5] = ycol[CVBS_OUT_W - 1];
+    const int16_t *s = src + 3;
+    int x = 0;
+#if RK_NEON
+    for (; x + 8 <= CVBS_OUT_W; x += 8) {
+        int16x8_t c0 = vld1q_s16(s + x);
+        int16x8_t m1 = vld1q_s16(s + x - 1), p1 = vld1q_s16(s + x + 1);
+        int16x8_t m2 = vld1q_s16(s + x - 2), p2 = vld1q_s16(s + x + 2);
+        int16x8_t m3 = vld1q_s16(s + x - 3), p3 = vld1q_s16(s + x + 3);
+        int32x4_t al = vmull_n_s16(vget_low_s16(c0), (int16_t)t0);
+        int32x4_t ah = vmull_high_n_s16(c0, (int16_t)t0);
+        al = vmlal_n_s16(vmlal_n_s16(al, vget_low_s16(m1), (int16_t)t1), vget_low_s16(p1), (int16_t)t1);
+        ah = vmlal_high_n_s16(vmlal_high_n_s16(ah, m1, (int16_t)t1), p1, (int16_t)t1);
+        al = vmlal_n_s16(vmlal_n_s16(al, vget_low_s16(m2), (int16_t)t2), vget_low_s16(p2), (int16_t)t2);
+        ah = vmlal_high_n_s16(vmlal_high_n_s16(ah, m2, (int16_t)t2), p2, (int16_t)t2);
+        al = vmlal_n_s16(vmlal_n_s16(al, vget_low_s16(m3), (int16_t)t3), vget_low_s16(p3), (int16_t)t3);
+        ah = vmlal_high_n_s16(vmlal_high_n_s16(ah, m3, (int16_t)t3), p3, (int16_t)t3);
+        vst1q_s16(ycol + x, vcombine_s16(vrshrn_n_s32(al, 14), vrshrn_n_s32(ah, 14)));
+    }
+#endif
+    for (; x < CVBS_OUT_W; x++) {
+        int32_t a = t0 * s[x] + t1 * (s[x - 1] + s[x + 1]) + t2 * (s[x - 2] + s[x + 2]) +
+                    t3 * (s[x - 3] + s[x + 3]);
         ycol[x] = (int16_t)((a + 8192) >> 14);
     }
 }

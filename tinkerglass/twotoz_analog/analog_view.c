@@ -998,8 +998,17 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
 
     int return_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     v0_observe_returns(return_fd, NULL);
-    while (!stop_requested()) {
-        receiver_running(start);
+    uint64_t last_housekeep_us = 0u, last_osd_us = 0u;
+    int cached_paused = 0;
+    while (1) {
+        uint64_t loop_us = v0_now_us();
+        int housekeep_due = !beam.front || !last_housekeep_us || (loop_us - last_housekeep_us >= 100000u);
+        if (housekeep_due) {
+            last_housekeep_us = loop_us;
+            if (stop_requested()) break;
+            receiver_running(start);
+            cached_paused = start->demod_ready ? list_paused() : 0;
+        }
         vstats.loops++;
 #ifndef RK_NO_RAVEN_MENU
         vstats.menu_allowed = v0_menu_allowed();
@@ -1008,7 +1017,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         vm_poll_keys(&vm, vstats.menu_allowed);
         vstats.menu_open = vm.open;
 #endif
-        view_stats_tick(&vstats);
+        if (housekeep_due) view_stats_tick(&vstats);
 #ifndef RK_NO_RAVEN_MENU
         if (vm.want_exit) {
             fprintf(stderr, "menu: exit to digital\n");
@@ -1022,14 +1031,16 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 beam.frames = shared_canvas->frames;
             }
         }
-        int state = aspect.crop ? RAVEN_CROPPED :
-            (!shared_canvas || beam.failed || beam.pacer.fallback_whole || (V0.active && beam.clock_fd < 0))
-                ? RAVEN_FALLBACK : beam.front && beam.completed_us &&
-                  v0_now_us() - beam.completed_us < 100000u ? RAVEN_ACTIVE : RAVEN_SYNCING;
-        if (vm.m.beam_state != state) { vm.m.beam_state = state; vm.dirty = 1; }
-        vm_render(&vm);
+        if (housekeep_due || vm.dirty || vm.open) {
+            int state = aspect.crop ? RAVEN_CROPPED :
+                (!shared_canvas || beam.failed || beam.pacer.fallback_whole || (V0.active && beam.clock_fd < 0))
+                    ? RAVEN_FALLBACK : beam.front && beam.completed_us &&
+                      loop_us - beam.completed_us < 100000u ? RAVEN_ACTIVE : RAVEN_SYNCING;
+            if (vm.m.beam_state != state) { vm.m.beam_state = state; vm.dirty = 1; }
+            vm_render(&vm);
+        }
 #endif
-        if (start->demod_ready && list_paused()) {
+        if (start->demod_ready && cached_paused) {
             if (V0.active) {
                 v0_beam_stop(&beam, shared_canvas ? &shared_canvas->beam : NULL);
                 beam_height = 0u;
@@ -1050,11 +1061,14 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         if (frame_watch >= 0) drain_canvas_watch(&frame_watch);
         uint32_t previous_sequence = shared_sequence;
         int status = start->demod_ready ? read_canvas(&shown) : -1;
-        update_osd();
-        #ifndef RK_NO_RAVEN_MENU
-        vm_osd(&vm, osd_ready ? &osd_state : NULL);
-        if (vm.ready || !vm_topbar_visible(&vm)) v0_osd = NULL;   /* the RAVEN bar replaces the old OSD */
-        #endif
+        if (!beam.front || !last_osd_us || (loop_us - last_osd_us >= 100000u)) {
+            last_osd_us = loop_us;
+            update_osd();
+            #ifndef RK_NO_RAVEN_MENU
+            vm_osd(&vm, osd_ready ? &osd_state : NULL);
+            if (vm.ready || !vm_topbar_visible(&vm)) v0_osd = NULL;   /* the RAVEN bar replaces the old OSD */
+            #endif
+        }
         if (native_frame) {
             unsigned mode = 2;
 #ifndef RK_NO_RAVEN_MENU
