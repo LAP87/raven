@@ -1017,7 +1017,10 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         if (use_beam != vm.m.beam) {
             use_beam = vm.m.beam;
             if (!use_beam) v0_beam_stop(&beam, shared_canvas ? &shared_canvas->beam : NULL);
-            else if (V0.active && shared_canvas && !aspect.crop) v0_beam_start(&beam, allow_panel_sync);
+            else if (V0.active && shared_canvas && !aspect.crop) {
+                v0_beam_start(&beam, allow_panel_sync);
+                beam.frames = shared_canvas->frames;
+            }
         }
         int state = aspect.crop ? RAVEN_CROPPED :
             (!shared_canvas || beam.failed || beam.pacer.fallback_whole || (V0.active && beam.clock_fd < 0))
@@ -1067,7 +1070,10 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             /* Beam deadlines refer to uncropped panel rows. Zoom needs full fields. */
             if (use_beam && shared_canvas && V0.active && !!was_cropped != !!aspect.crop) {
                 if (aspect.crop) v0_beam_stop(&beam, &shared_canvas->beam);
-                else v0_beam_start(&beam, allow_panel_sync);
+                else {
+                    v0_beam_start(&beam, allow_panel_sync);
+                    beam.frames = shared_canvas->frames;
+                }
             }
         }
         if (use_beam && !aspect.crop && V0.active && shared_canvas && start->demod_ready) {
@@ -1088,7 +1094,10 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     if (!stop_peek()) snprintf(failure, sizeof failure, "%s", v0_error);
                     break;
                 }
-                if (use_beam && shared_canvas && !aspect.crop) v0_beam_start(&beam, allow_panel_sync);
+                if (use_beam && shared_canvas && !aspect.crop) {
+                    v0_beam_start(&beam, allow_panel_sync);
+                    beam.frames = shared_canvas->frames;
+                }
             }
             struct timespec now = {0};
             clock_gettime(CLOCK_MONOTONIC, &now);

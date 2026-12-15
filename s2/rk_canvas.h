@@ -11,8 +11,8 @@
 #define RK_CANVAS_HEIGHT 360u
 #define RK_CANVAS_MAGIC 0x5244534fu
 #define RK_NV12_MAGIC 0x3231564eu
-/* decoder working field + ready field + published front + an older field the viewer still pins */
-#define RK_CANVAS_SLOTS 4u
+/* decoder working field + prev hold + published front + whole-field pin + beam zero-copy pin */
+#define RK_CANVAS_SLOTS RK_BEAM_CANVAS_SLOTS
 #define RK_CANVAS_FIELD_TAG 0x31444c46u /* FLD1 */
 #define RK_CANVAS_FIELD_SEQ 0u
 #define RK_CANVAS_FIELD_META 1u
@@ -187,7 +187,8 @@ static inline unsigned rk_canvas_reserve(const struct rk_canvas_shared *shared, 
             continue;
         unsigned front = __atomic_load_n(&shared->front, __ATOMIC_SEQ_CST);
         unsigned reader = __atomic_load_n(&shared->reader, __ATOMIC_SEQ_CST);
-        if (slot != front && slot != reader) return slot;
+        unsigned beam_reader = __atomic_load_n(&shared->beam.reader_slot, __ATOMIC_SEQ_CST);
+        if (slot != front && slot != reader && slot != beam_reader) return slot;
         __atomic_store_n(&reserved[i], 0u, __ATOMIC_SEQ_CST);
     }
     return 0u;

@@ -816,6 +816,7 @@ static int begin_direct_field(void)
         unsigned shared = rk_canvas_reserve(g_shared_canvas, g_canvas_reserved);
         if (!shared) return -1;
         g_field_work = (int)shared - 1;
+        __atomic_add_fetch(&g_shared_canvas->beam.slot_gen[g_field_work], 1u, __ATOMIC_SEQ_CST);
         memset(g_field_written, 0, sizeof(g_field_written));
     }
     return g_field_work;
@@ -895,9 +896,9 @@ static void beam_update_camera_rate(const struct rk_cvbs_line *l, unsigned row, 
     }
 }
 
-/* The chroma row is complete after its second luma row. Publish native-height
- * stripes from the decode slot while that slot belongs exclusively to us. */
-static void beam_offer_row(const struct rk_cvbs_line *l, const struct rk_nv12_pixels *pixels,
+/* The chroma row is complete after its second luma row. Publish a zero-copy
+ * ready-row watermark descriptor referencing the growing NV12 decode slot directly. */
+static void beam_offer_row(const struct rk_cvbs_line *l, unsigned slot_idx,
                            unsigned row, unsigned height, u32 field)
 {
     if (g_beam_enabled && (height == 240u || height == 288u))
@@ -927,12 +928,13 @@ static void beam_offer_row(const struct rk_cvbs_line *l, const struct rk_nv12_pi
     }
     unsigned first = g_beam_row - RK_BEAM_ROWS;
     stripe->field = g_beam_field;
+    stripe->slot = (u16)(slot_idx + 1u);
+    stripe->slot_gen = __atomic_load_n(&g_shared_canvas->beam.slot_gen[slot_idx], __ATOMIC_RELAXED);
     stripe->row = (u16)first;
+    stripe->end = (u16)g_beam_row;
     stripe->height = (u16)height;
     stripe->vshift = l->vshift;
     stripe->ready_us = now_us();
-    memcpy(stripe->y, pixels->y + first * RK_CANVAS_WIDTH, sizeof(stripe->y));
-    memcpy(stripe->uv, pixels->uv + first / 2u * RK_CANVAS_WIDTH, sizeof(stripe->uv));
     rk_beam_submit(&g_shared_canvas->beam);
     if (g_beam_row == height) g_beam_growing = 0;
     u64 wake = 1u;
@@ -946,7 +948,7 @@ static void scale_decoded_line(const struct rk_cvbs_line *l)
     g_field_vshift = l->vshift;
     if (g_field_work < 0 || row >= l->out_h || row >= sizeof(g_field_written) || !g_field_written[row])
         return;
-    beam_offer_row(l, direct_field_pixels((unsigned)g_field_work), row, l->out_h, l->frames_completed);
+    beam_offer_row(l, (unsigned)g_field_work, row, l->out_h, l->frames_completed);
 }
 
 /* Fill the rows this field missed (see above), hold the field as the next one's source. */
@@ -1552,9 +1554,13 @@ static void wake_main_loop(void)
     }
 }
 
+static u32 g_canvas_seq;
+static u32 g_disp_direct_seq;
+
 /* A field is complete and every one of its lines decoded: hand it to the display. Runs where
  * the sink runs (the decode thread with async field ends, else the sync thread after the drain).
- * The counters it writes (st_fields, st_shed, g_canvas_no_slot) have this one writer. */
+ * In shared-canvas viewer mode, publishes directly to shared->front and signals g_canvas_event
+ * without an extra pipe wakeup + nice-0 main-thread hop. */
 static void field_done(u32 frames_completed, unsigned out_h, int rendered, u64 rx_us)
 {
     if (g_beam_growing && frames_completed != g_beam_source_frame) beam_break_field();
@@ -1572,6 +1578,32 @@ static void field_done(u32 frames_completed, unsigned out_h, int rendered, u64 r
         g_disp_slot_height[nx] = out_h;
         g_disp_slot_vshift[nx] = g_field_vshift;
         g_disp_rx_us[nx] = rx_us;
+        if (g_canvas_viewer && g_shared_canvas && __atomic_load_n(&S.live, __ATOMIC_RELAXED) &&
+            __atomic_load_n(&S.mode, __ATOMIC_RELAXED) == MODE_ANALOG && ldi(&g_stream_synced)) {
+            u32 slot = (u32)nx + 1u;
+            struct rk_canvas_header *header = &g_shared_canvas->frames[nx].hdr;
+            header->magic = RK_NV12_MAGIC;
+            header->w = RK_CANVAS_WIDTH;
+            header->h = out_h;
+            header->seq = __atomic_add_fetch(&g_canvas_seq, 1u, __ATOMIC_RELAXED);
+            header->mode = MODE_ANALOG;
+            header->freq_mhz = __atomic_load_n(&S.freq_mhz, __ATOMIC_RELAXED);
+            header->signal_db = __atomic_load_n(&S.dbm, __ATOMIC_RELAXED);
+            header->ant_sel = __atomic_load_n(&S.ant, __ATOMIC_RELAXED) + 1u;
+            header->hsync_score = 100u;
+            header->published_ms = now_ms();
+            header->reserved[RK_CANVAS_FIELD_SEQ] = seq;
+            header->reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
+            header->reserved[RK_CANVAS_PQ] = rk_canvas_pq(rk_cvbs_picture(), rk_cvbs_pq_level(), g_field_vshift);
+            rk_canvas_set_rx_us(header, g_bench ? rx_us : 0u);
+            rk_canvas_publish(g_shared_canvas, slot);
+            rk_canvas_release_slot(g_canvas_reserved, slot);
+            u64 wake = 1u;
+            (void)sys_write(g_canvas_event, &wake, sizeof(wake));
+            st_rel(&g_disp_direct_seq, seq);
+            st_rel(&g_disp_seq, seq);
+            return;
+        }
         unsigned old = __atomic_exchange_n(&g_canvas_ready, (unsigned)nx + 1u, __ATOMIC_SEQ_CST);
         rk_canvas_release_slot(g_canvas_reserved, old);
         st_rel(&g_disp_seq, seq);
@@ -2386,7 +2418,7 @@ static void scan_keepalive(void)
     header->magic = RK_NV12_MAGIC;
     header->w = CW;
     header->h = h;
-    header->seq = ++g_canvas_seq;
+    header->seq = __atomic_add_fetch(&g_canvas_seq, 1u, __ATOMIC_RELAXED);
     header->mode = MODE_SCANNING;
     header->freq_mhz = S.freq_mhz;
     header->signal_db = S.dbm;
@@ -2437,7 +2469,7 @@ static void render_canvas(void)
     header->magic = RK_NV12_MAGIC;
     header->w = CW;
     header->h = height;
-    header->seq = ++g_canvas_seq;
+    header->seq = __atomic_add_fetch(&g_canvas_seq, 1u, __ATOMIC_RELAXED);
     header->mode = S.mode;
     header->freq_mhz = S.freq_mhz;
     header->signal_db = S.dbm;
@@ -3344,9 +3376,19 @@ int c_main(int argc, char **argv)
             if (S.live && sq != rendered_seq && nu - last_render >= RENDER_MIN_US) {
                 rendered_seq = sq;
                 last_render = nu;
-                render_canvas();
-                S.t_render += now_us() - nu; S.n_frames++;
-                S.frames++;
+                if (g_canvas_viewer && ld_acq(&g_disp_direct_seq) == sq) {
+                    /* Field already published directly by field_done(); only refresh OSD state. */
+                    struct rk_osd_state *osd = &g_shared_canvas->osd;
+                    rk_osd_write_begin(osd);
+                    osd_state(osd, 1u, S.std);
+                    rk_osd_write_end(osd);
+                    S.n_frames++;
+                    S.frames++;
+                } else {
+                    render_canvas();
+                    S.t_render += now_us() - nu; S.n_frames++;
+                    S.frames++;
+                }
             } else if (S.live && now_ms() - last_field_ms > 300u && nu - last_render >= 200000u) {
                 last_render = nu;          /* no fields: keep the canvas fresh (NO VIDEO / hold) */
                 render_canvas();

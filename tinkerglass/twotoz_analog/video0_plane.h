@@ -690,7 +690,8 @@ static struct v0_filter v0_filter_g;
 
 struct v0_scale_job {
     const uint8_t *src_y, *src_uv;
-    unsigned height, first, end;
+    const uint8_t *base_y, *base_uv; /* optional full-field base pointers for zero-copy lookahead */
+    unsigned height, first, end, avail_end;
     unsigned top[2], bottom[2];   /* output rows per plane */
     unsigned split;               /* luma rows [top[0], split) go to the helper */
     uint8_t *y_plane, *uv_plane;
@@ -704,9 +705,10 @@ static void v0_scale_plane(const struct v0_scale_job *j, unsigned uv, unsigned f
 {
     if (from >= to) return;
     v0_resample_cached(&v0_filter_g, uv ? j->src_uv : j->src_y, j->height >> uv, j->first >> uv,
-                       j->end >> uv, j->end >> uv, from, to, uv, uv ? j->uv_plane : j->y_plane,
+                       j->end >> uv, j->avail_end >> uv, from, to, uv, uv ? j->uv_plane : j->y_plane,
                        j->stride, j->layers, v0_active, v0_blend,
-                       j->cache ? &j->cache[uv] : NULL, j->gen, NULL);
+                       j->cache ? &j->cache[uv] : NULL, j->gen,
+                       uv ? j->base_uv : j->base_y);
 }
 
 static struct {
@@ -752,12 +754,14 @@ static int v0_scale_one_thread;
 static void v0_scale_nv12_rows_cached(const uint8_t *src_y, const uint8_t *src_uv,
                                       unsigned height, unsigned first, unsigned end, unsigned top_mask,
                                       uint8_t *y_plane, uint8_t *uv_plane, uint32_t stride,
-                                      struct v0_row_cache cache[2], uint32_t gen)
+                                      struct v0_row_cache cache[2], uint32_t gen,
+                                      const uint8_t *base_y, const uint8_t *base_uv, unsigned avail_end)
 {
     v0_filter_init(&v0_filter_g, v0_width);
     struct v0_layers layers = {v0_osd, v0_menu_take(), v0_marker_active()};
-    struct v0_scale_job j = { src_y, src_uv, height, first, end, {0, 0}, {0, 0}, 0,
-                              y_plane, uv_plane, stride, &layers, cache, gen };
+    struct v0_scale_job j = { src_y, src_uv, base_y, base_uv, height, first, end,
+                              avail_end > end ? avail_end : end,
+                              {0, 0}, {0, 0}, 0, y_plane, uv_plane, stride, &layers, cache, gen };
     for (unsigned uv = 0; uv <= 1; ++uv) {
         unsigned h = height >> uv, panel = V0_PANEL_H >> uv;
         unsigned top = rk_scale_row_start(first >> uv, h, panel);
@@ -792,7 +796,7 @@ static void v0_scale_nv12_rows(const uint8_t *src_y, const uint8_t *src_uv,
                                uint8_t *y_plane, uint8_t *uv_plane, uint32_t stride)
 {
     v0_scale_nv12_rows_cached(src_y, src_uv, height, first, end, top_mask,
-                              y_plane, uv_plane, stride, NULL, 0u);
+                              y_plane, uv_plane, stride, NULL, 0u, NULL, NULL, end);
 }
 
 /* present-step timings (us, summed; view.stats prints and clears them) */

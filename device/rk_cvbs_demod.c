@@ -270,14 +270,16 @@ static void rk_pq_luma(int16_t *ycol, int level)
     if (k <= 0) return;
     rk_pq_tables();
     const int32_t t0 = g_pq_taps[k][0], t1 = g_pq_taps[k][1], t2 = g_pq_taps[k][2], t3 = g_pq_taps[k][3];
-    int16_t src[CVBS_OUT_W + 6];
-    for (int x = 0; x < CVBS_OUT_W; x++) src[x + 3] = ycol[x];
-    src[0] = src[1] = src[2] = ycol[0];
-    src[CVBS_OUT_W + 3] = src[CVBS_OUT_W + 4] = src[CVBS_OUT_W + 5] = ycol[CVBS_OUT_W - 1];
-    const int16_t *s = src + 3;
+    /* In-place 7-tap symmetric filter using 3-element lookbehind (zero stack copy). */
+    int32_t m3 = ycol[0], m2 = ycol[0], m1 = ycol[0];
+    const int32_t last = ycol[CVBS_OUT_W - 1];
     for (int x = 0; x < CVBS_OUT_W; x++) {
-        int32_t a = t0 * s[x] + t1 * (s[x - 1] + s[x + 1]) + t2 * (s[x - 2] + s[x + 2]) +
-                    t3 * (s[x - 3] + s[x + 3]);
+        const int32_t cur = ycol[x];
+        const int32_t p1 = (x + 1 < CVBS_OUT_W) ? ycol[x + 1] : last;
+        const int32_t p2 = (x + 2 < CVBS_OUT_W) ? ycol[x + 2] : last;
+        const int32_t p3 = (x + 3 < CVBS_OUT_W) ? ycol[x + 3] : last;
+        int32_t a = t0 * cur + t1 * (m1 + p1) + t2 * (m2 + p2) + t3 * (m3 + p3);
+        m3 = m2; m2 = m1; m1 = cur;
         ycol[x] = (int16_t)((a + 8192) >> 14);
     }
 }
@@ -971,9 +973,104 @@ static void rk_fx_yuv(const int16_t *ycol, const int32_t *ucol, const int32_t *v
     }
 }
 
+/* Fused BT.709 matrix + NV12 4:2:0 subsampling: writes luma directly to o->y and interleaved
+ * rounded-mean chroma directly to o->uv (eliminates y8/cb8/cr8 intermediate buffers and memcpy). */
+static void rk_fx_yuv_nv12(const int16_t *ycol, const int32_t *ucol, const int32_t *vcol,
+                           const struct rk_fx_mat *m, struct rk_nv12_out *o)
+{
+    int x = 0;
+#if RK_NEON
+    const int32x4_t sh = vdupq_n_s32(-m->shift), half = vdupq_n_s32(m->half);
+    const int32x4_t y16 = vdupq_n_s32(16), y235 = vdupq_n_s32(235), c128 = vdupq_n_s32(128);
+    const int32x4_t c16 = vdupq_n_s32(16), c240 = vdupq_n_s32(240);
+    const uint8x8_t m128 = vdup_n_u8(128);
+#define RK_FX_LEVEL(acc, base, lo, hi) \
+    vminq_s32(hi, vmaxq_s32(lo, vaddq_s32(base, vshlq_s32(vaddq_s32(acc, half), sh))))
+    for (; x + 16 <= CVBS_OUT_W; x += 16) {
+        uint8x8_t bv_lo, bv_hi, cv_lo, cv_hi;
+        for (int g = 0; g < 2; g++) {
+            const int xg = x + g * 8;
+            int16x8_t yy = vld1q_s16(ycol + xg);
+            int32x4_t al = vmull_n_s16(vget_low_s16(yy), (int16_t)m->ky);
+            int32x4_t ah = vmull_high_n_s16(yy, (int16_t)m->ky);
+            int32x4_t bl = vdupq_n_s32(0), bh = bl, cl = bl, ch = bl;
+            if (ucol) {
+                int32x4_t ul = vld1q_s32(ucol + xg), uh = vld1q_s32(ucol + xg + 4);
+                int32x4_t vl = vld1q_s32(vcol + xg), vh = vld1q_s32(vcol + xg + 4);
+                al = vmlaq_n_s32(vmlaq_n_s32(al, ul, m->ku), vl, m->kv);
+                ah = vmlaq_n_s32(vmlaq_n_s32(ah, uh, m->ku), vh, m->kv);
+                bl = vmlaq_n_s32(vmulq_n_s32(ul, m->bu), vl, m->bv);
+                bh = vmlaq_n_s32(vmulq_n_s32(uh, m->bu), vh, m->bv);
+                cl = vmlaq_n_s32(vmulq_n_s32(ul, m->ru), vl, m->rv);
+                ch = vmlaq_n_s32(vmulq_n_s32(uh, m->ru), vh, m->rv);
+            }
+            uint16x8_t l = vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(RK_FX_LEVEL(al, y16, y16, y235))),
+                                        vmovn_u32(vreinterpretq_u32_s32(RK_FX_LEVEL(ah, y16, y16, y235))));
+            vst1_u8(o->y + xg, vmovn_u16(l));
+            if (ucol) {
+                uint16x8_t b = vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(RK_FX_LEVEL(bl, c128, c16, c240))),
+                                            vmovn_u32(vreinterpretq_u32_s32(RK_FX_LEVEL(bh, c128, c16, c240))));
+                uint16x8_t c = vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(RK_FX_LEVEL(cl, c128, c16, c240))),
+                                            vmovn_u32(vreinterpretq_u32_s32(RK_FX_LEVEL(ch, c128, c16, c240))));
+                if (!g) { bv_lo = vmovn_u16(b); cv_lo = vmovn_u16(c); }
+                else    { bv_hi = vmovn_u16(b); cv_hi = vmovn_u16(c); }
+            }
+        }
+        uint8x8x2_t uv;
+        if (ucol) {
+            uint8x16_t b16 = vcombine_u8(bv_lo, bv_hi);
+            uint8x16_t c16v = vcombine_u8(cv_lo, cv_hi);
+            uv.val[0] = vget_low_u8(vrhaddq_u8(vuzp1q_u8(b16, b16), vuzp2q_u8(b16, b16)));
+            uv.val[1] = vget_low_u8(vrhaddq_u8(vuzp1q_u8(c16v, c16v), vuzp2q_u8(c16v, c16v)));
+        } else {
+            uv.val[0] = m128;
+            uv.val[1] = m128;
+        }
+        if (o->top) {
+            uint8x8x2_t h = vld2_u8(o->hist + x);
+            uv.val[0] = vrhadd_u8(h.val[0], uv.val[0]);
+            uv.val[1] = vrhadd_u8(h.val[1], uv.val[1]);
+        } else if (o->hist) {
+            vst2_u8(o->hist + x, uv);
+        }
+        vst2_u8(o->uv + x, uv);
+    }
+#undef RK_FX_LEVEL
+#endif
+    for (; x + 2 <= CVBS_OUT_W; x += 2) {
+        int32_t yy0 = ycol[x],     u0 = ucol ? ucol[x]     : 0, v0 = vcol ? vcol[x]     : 0;
+        int32_t yy1 = ycol[x + 1], u1 = ucol ? ucol[x + 1] : 0, v1 = vcol ? vcol[x + 1] : 0;
+        o->y[x]     = (uint8_t)rk_fx_level(m->ky * yy0 + m->ku * u0 + m->kv * v0, m, 16, 16, 235);
+        o->y[x + 1] = (uint8_t)rk_fx_level(m->ky * yy1 + m->ku * u1 + m->kv * v1, m, 16, 16, 235);
+        uint32_t cb, cr;
+        if (ucol) {
+            uint32_t cb0 = rk_fx_level(m->bu * u0 + m->bv * v0, m, 128, 16, 240);
+            uint32_t cb1 = rk_fx_level(m->bu * u1 + m->bv * v1, m, 128, 16, 240);
+            uint32_t cr0 = rk_fx_level(m->ru * u0 + m->rv * v0, m, 128, 16, 240);
+            uint32_t cr1 = rk_fx_level(m->ru * u1 + m->rv * v1, m, 128, 16, 240);
+            cb = (cb0 + cb1 + 1u) >> 1;
+            cr = (cr0 + cr1 + 1u) >> 1;
+        } else {
+            cb = 128u;
+            cr = 128u;
+        }
+        if (o->top) {
+            o->uv[x]     = (uint8_t)((o->hist[x]     + cb + 1u) >> 1);
+            o->uv[x + 1] = (uint8_t)((o->hist[x + 1] + cr + 1u) >> 1);
+        } else {
+            o->uv[x]     = (uint8_t)cb;
+            o->uv[x + 1] = (uint8_t)cr;
+            if (o->hist) {
+                o->hist[x]     = (uint8_t)cb;
+                o->hist[x + 1] = (uint8_t)cr;
+            }
+        }
+    }
+}
+
 /* One NV12 row: luma as is, each horizontal chroma pair as its rounded mean; an odd row with
  * its even partner in g_uv_hist writes the rounded mean of both rows' pairs. */
-static void rk_nv12_row(struct rk_nv12_out *o, const uint8_t *y8, const uint8_t *cb8, const uint8_t *cr8)
+static __attribute__((unused)) void rk_nv12_row(struct rk_nv12_out *o, const uint8_t *y8, const uint8_t *cb8, const uint8_t *cr8)
 {
     __builtin_memcpy(o->y, y8, CVBS_OUT_W);
     int k = 0;
@@ -1779,11 +1876,12 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
         }
     }
     if (pq_level) rk_pq_luma(ycol, pq_level);
-    rk_fx_yuv(ycol, use_chroma ? ucol : 0, use_chroma ? vcol : 0, &m, y8, cb8, cr8);
-    rk_pq_vertical_y(y8, r, pq_level);
     if (nv12) {
-        rk_nv12_row(&o, y8, cb8, cr8);
+        rk_fx_yuv_nv12(ycol, use_chroma ? ucol : 0, use_chroma ? vcol : 0, &m, &o);
+        rk_pq_vertical_y(o.y, r, pq_level);
     } else {
+        rk_fx_yuv(ycol, use_chroma ? ucol : 0, use_chroma ? vcol : 0, &m, y8, cb8, cr8);
+        rk_pq_vertical_y(y8, r, pq_level);
         for (int x = 0; x < CVBS_OUT_W; x++)
             row[x] = (uint32_t)y8[x] | (uint32_t)cb8[x] << 8 | (uint32_t)cr8[x] << 16;
     }

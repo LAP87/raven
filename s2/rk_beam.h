@@ -15,6 +15,7 @@
 #define RK_BEAM_WIDTH              640u
 #define RK_BEAM_ROWS               8u
 #define RK_BEAM_SLOTS              16u
+#define RK_BEAM_CANVAS_SLOTS       5u
 #define RK_BEAM_PANEL_W            1920u
 #define RK_BEAM_PANEL_ROWS         1080u
 #define RK_BEAM_PIXEL_KHZ          237600u
@@ -50,19 +51,21 @@
 #define RK_BEAM_MAX_WARM_PPM_X100  2500u   /* <= 25.00 ppm thermal warm-up */
 #define RK_BEAM_RATE_PAIRS         60u     /* 60 two-field pairs (~2-2.4 s) */
 
+/* Zero-copy ready-row watermark descriptor referencing the growing NV12 canvas slot. */
 struct rk_beam_stripe {
     uint32_t field;
-    uint16_t row, height;
+    uint32_t slot_gen;              /* slot generation when published (guards against reuse) */
+    uint16_t row, end, height, slot;/* 1-based NV12 slot in rk_canvas_shared->frames[] */
     int32_t vshift;                 /* field parity, quarter field lines (rk_cvbs_line.vshift) */
     uint64_t ready_us;
-    uint8_t y[RK_BEAM_WIDTH * RK_BEAM_ROWS];
-    uint8_t uv[RK_BEAM_WIDTH * (RK_BEAM_ROWS / 2u)];
 };
 
 /* One decoder producer and one VIDEO0 consumer. A full ring drops incoming
- * work. Bytes remain immutable until the consumer advances read. */
+ * work. Descriptors remain immutable until the consumer advances read. */
 struct rk_beam_ring {
     uint32_t enabled, write, read, overflow, invalid_field;
+    uint32_t reader_slot;           /* 1-based NV12 slot pinned by beam consumer (0 = none) */
+    uint32_t slot_gen[RK_BEAM_CANVAS_SLOTS]; /* bumped whenever daemon reserves a slot */
     uint32_t shown, misses, reset;
     uint32_t late_stripes, panel_syncs, panel_hz_milli;
     int32_t  lead_us;
