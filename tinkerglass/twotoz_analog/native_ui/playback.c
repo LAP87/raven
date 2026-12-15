@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "playback.h"
+#include "record.h"
 #include "stock_ui.h"
 
 #define SCENE_PLAY 3
@@ -51,9 +52,11 @@ static void hold(int on)
     if (!on) {
         if (g_fd >= 0) close(g_fd);
         g_fd = -1;
+        record_invalidate_bg_cache();
         TG_LOG(H, TG_INFO, "album playback ended: resuming VIDEO0");
         return;
     }
+    record_invalidate_bg_cache();
     if (g_fd < 0) g_fd = open(g_pause_lock, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     int r = -1, ms = 0;
     for (; g_fd >= 0 && (r = flock(g_fd, LOCK_EX | LOCK_NB)) != 0 && ms < 200; ms += 10) usleep(10000);
