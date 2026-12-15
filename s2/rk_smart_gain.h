@@ -1,0 +1,206 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later
+ * Raven SmartGain — fast predictive block-driven AGC for Sparrow2 8-bit IQ8X4.
+ *
+ * Conceptual inspiration: C5VRX KEEL-1 (github.com/Twotoz/C5VRX main/gain.c, main/gain.h):
+ * time-indexed peak memory, bounded predictive steps toward calibrated headroom, attack
+ * memory/heat to suppress boundary hunting, and fast sustained-low reacquisition.
+ * All thresholds, 8-bit IQ8X4 clipping limits, and timing constants are Raven-native
+ * (16*log2 amplitude codes at 0.376 dB/code, 2 dB RFIC steps, 15.36 MS/s FM_S8 blocks).
+ *
+ * Pure header: compiles on both the Sparrow2 ARM968 hook and host PC tests. */
+#ifndef RK_SMART_GAIN_H
+#define RK_SMART_GAIN_H
+#include <stdint.h>
+
+#define RK_SG_STEP_DB        2           /* RFIC gain table step (dB) */
+#define RK_SG_STEPS          44u         /* gain table entries: 0 = highest gain */
+#define RK_SG_CODES_PER_STEP 5u          /* ~2.0 dB / 0.376 dB/code */
+
+/* Block level codes (16 log2 amplitude on the ring's 16-bit scale, 0.376 dB/code) */
+#define RK_SG_HARD           169u        /* chip limit (~1600): immediate emergency attack */
+#define RK_SG_TOP            167u        /* ~1390: immediate predictive attack */
+#define RK_SG_HIGH           164u        /* ~1200: gentle attack after RK_SG_HIGH_N */
+#define RK_SG_AIM            158u        /* ~950: target headroom (~4.1 dB below chip limit) */
+#define RK_SG_LOW            153u        /* ~760: deadband floor (4.1 dB deadband [153..164]) */
+
+/* Real 8-bit IQ8X4 clipping thresholds (signed int8_t samples in [-128, +127]) */
+#define RK_SG_PEAK_HARD      126u        /* hitting 8-bit rail (+-126..128) */
+#define RK_SG_PEAK_TOP       120u        /* near 8-bit rail (~95% full-scale) */
+#define RK_SG_CLIP_HARD      3u          /* >= 3 clipped probes -> emergency attack */
+#define RK_SG_CLIP_TOP       1u          /* >= 1 clipped probe -> fast attack */
+
+/* Bounded step limits per write */
+#define RK_SG_MIN_HARD_DOWN  6           /* >= 12 dB down on hard clip (compressed amplitude) */
+#define RK_SG_MIN_TOP_DOWN   3           /* >= 6 dB down on near-rail clip */
+#define RK_SG_MAX_DOWN       10          /* <= 20 dB down in one write */
+#define RK_SG_MAX_UP         4           /* <= +8 dB up in one write */
+
+/* Timing windows (in 15.36 MS/s input samples) */
+#define RK_SG_HIGH_N         30000u      /* ~2.0 ms sustained high before gentle step down */
+#define RK_SG_RELEASE_N      90000u      /* ~5.9 ms sustained low before first predictive step up */
+#define RK_SG_UP_N           30000u      /* ~2.0 ms between subsequent steps up while still low */
+#define RK_SG_HEAT_WIN_N     500000u     /* ~32.5 ms: attack after a rise marks that row hot */
+#define RK_SG_HEAT_DECAY_N   2000000u    /* ~130 ms per unit of heat decay */
+#define RK_SG_HEAT_MAX       4u
+#define RK_SG_HEAT_BREAK     16u         /* ~6 dB below RK_SG_LOW overrides heat (no lockout) */
+#define RK_SG_PEAK_SLOTS     6u          /* ~12.8 ms peak memory at 32 KiB blocks */
+
+struct rk_smartgain {
+    int32_t  d;                          /* steps down from window start (lower = higher gain) */
+    int32_t  min, max;                   /* table limits */
+    uint32_t high, low;                  /* sustained high/low sample counters */
+    uint32_t settle;                     /* optional settling samples to ignore */
+    uint32_t since_up;                   /* samples elapsed since last gain increase */
+    uint32_t heat_decay;                 /* samples elapsed toward next heat decay */
+    int32_t  hot_d;                      /* recently overloaded gain step after a rise */
+    uint8_t  heat;                       /* attack-memory penalty [0..RK_SG_HEAT_MAX] */
+    uint8_t  peak_n;                     /* valid entries in peak[] [0..RK_SG_PEAK_SLOTS] */
+    uint8_t  peak_i;                     /* ring write index */
+    uint8_t  peak[RK_SG_PEAK_SLOTS];     /* recent block level codes */
+};
+
+static inline void rk_smartgain_init(struct rk_smartgain *g, int32_t min, int32_t max)
+{
+    g->d = 0;
+    g->min = min;
+    g->max = max;
+    g->high = 0u;
+    g->low = 0u;
+    g->settle = 0u;
+    g->since_up = RK_SG_HEAT_WIN_N;
+    g->heat_decay = 0u;
+    g->hot_d = min - 1;
+    g->heat = 0u;
+    g->peak_n = 0u;
+    g->peak_i = 0u;
+    for (uint32_t i = 0; i < RK_SG_PEAK_SLOTS; i++) g->peak[i] = 0u;
+}
+
+static inline void rk_smartgain_settle(struct rk_smartgain *g, uint32_t samples)
+{
+    g->settle = samples;
+}
+
+/* Rebase stored peak memory when gain changes by `by` steps (positive = less gain). */
+static inline void rk_smartgain_rebase_peaks(struct rk_smartgain *g, int32_t by)
+{
+    int32_t delta = -by * (int32_t)RK_SG_CODES_PER_STEP;
+    for (uint32_t i = 0; i < g->peak_n; i++) {
+        int32_t v = (int32_t)g->peak[i] + delta;
+        g->peak[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+    }
+}
+
+/* Process one settled block of n samples at level code lv and real 8-bit ADC clip telemetry.
+ * Returns steps to change by (positive: less gain, negative: more gain), already added to g->d. */
+static inline int32_t rk_smartgain_block_ex(struct rk_smartgain *g, uint32_t n, uint32_t lv,
+                                            uint32_t clip_cnt, uint32_t peak_mag)
+{
+    if (g->settle > 0u) {
+        g->settle = g->settle > n ? g->settle - n : 0u;
+        return 0;
+    }
+
+    const int real_hard = (lv >= RK_SG_HARD) || (clip_cnt >= RK_SG_CLIP_HARD) || (peak_mag >= RK_SG_PEAK_HARD);
+    const int real_top  = (lv >= RK_SG_TOP)  || (clip_cnt >= RK_SG_CLIP_TOP)  || (peak_mag >= RK_SG_PEAK_TOP);
+
+    /* Update time-indexed peak memory and find recent peak (O(RK_SG_PEAK_SLOTS)). */
+    uint8_t lv8 = (uint8_t)(lv > 255u ? 255u : lv);
+    if (real_hard && lv8 < RK_SG_HARD) lv8 = (uint8_t)RK_SG_HARD;
+    else if (real_top && lv8 < RK_SG_TOP) lv8 = (uint8_t)RK_SG_TOP;
+    g->peak[g->peak_i] = lv8;
+    g->peak_i = (uint8_t)((g->peak_i + 1u) % RK_SG_PEAK_SLOTS);
+    if (g->peak_n < RK_SG_PEAK_SLOTS) g->peak_n++;
+    uint32_t recent_peak = 0u;
+    for (uint32_t i = 0; i < g->peak_n; i++) {
+        if (g->peak[i] > recent_peak) recent_peak = g->peak[i];
+    }
+
+    /* Advance timers (saturating). */
+    if (g->since_up < RK_SG_HEAT_WIN_N) {
+        g->since_up = (g->since_up + n >= RK_SG_HEAT_WIN_N) ? RK_SG_HEAT_WIN_N : g->since_up + n;
+    }
+    if (g->heat > 0u && !real_top && lv < RK_SG_HIGH) {
+        g->heat_decay += n;
+        if (g->heat_decay >= RK_SG_HEAT_DECAY_N) {
+            g->heat--;
+            g->heat_decay = 0u;
+        }
+    }
+
+    /* High / low evidence with sparse-outlier tolerance on non-clipping blocks. */
+    if (lv >= RK_SG_HIGH || real_top) {
+        g->high += n;
+        g->low = 0u;
+    } else {
+        g->high = 0u;
+        if (lv < RK_SG_LOW) g->low += n;
+        else g->low >>= 1; /* single non-clipping bump inside deadband doesn't wipe low history */
+    }
+
+    int32_t by = 0;
+    if (real_hard) {
+        int32_t pred = lv > RK_SG_AIM ? (int32_t)(((lv - RK_SG_AIM) * 3u + 15u) >> 4) : RK_SG_MIN_HARD_DOWN;
+        by = pred < RK_SG_MIN_HARD_DOWN ? RK_SG_MIN_HARD_DOWN : pred;
+        if (by > RK_SG_MAX_DOWN) by = RK_SG_MAX_DOWN;
+    } else if (real_top) {
+        int32_t pred = lv > RK_SG_AIM ? (int32_t)(((lv - RK_SG_AIM) * 3u + 15u) >> 4) : RK_SG_MIN_TOP_DOWN;
+        by = pred < RK_SG_MIN_TOP_DOWN ? RK_SG_MIN_TOP_DOWN : pred;
+        if (by > RK_SG_MAX_DOWN) by = RK_SG_MAX_DOWN;
+    } else if (g->high >= RK_SG_HIGH_N) {
+        int32_t pred = lv > RK_SG_AIM ? (int32_t)(((lv - RK_SG_AIM) * 3u + 15u) >> 4) : 1;
+        by = pred < 1 ? 1 : (pred > 2 ? 2 : pred);
+    } else if (g->low >= RK_SG_RELEASE_N && recent_peak < RK_SG_LOW) {
+        /* Sustained low confirmed by peak memory: bounded predictive step up toward RK_SG_AIM. */
+        uint32_t under = RK_SG_AIM > recent_peak ? RK_SG_AIM - recent_peak : 1u;
+        int32_t up = (int32_t)((under * 3u + 4u) >> 4);
+        if (up < 1) up = 1;
+        if (up > RK_SG_MAX_UP) up = RK_SG_MAX_UP;
+        int32_t target_d = g->d - up;
+
+        /* Attack-memory guard: avoid immediate return to a row that just overloaded after a rise,
+         * unless convincing weaker input (>6 dB below RK_SG_LOW) proves a real level drop. */
+        if (g->heat > 0u && target_d <= g->hot_d) {
+            if (recent_peak + RK_SG_HEAT_BREAK < RK_SG_LOW) {
+                g->heat = 0u;
+                g->heat_decay = 0u;
+            } else {
+                target_d = g->hot_d + 1;
+            }
+        }
+        if (target_d < g->d) {
+            by = target_d - g->d;
+            g->low = RK_SG_RELEASE_N > RK_SG_UP_N ? RK_SG_RELEASE_N - RK_SG_UP_N : 0u;
+        }
+    }
+
+    /* Clamp to valid RFIC gain table bounds. */
+    if (g->d + by > g->max) by = g->max - g->d;
+    if (g->d + by < g->min) by = g->min - g->d;
+
+    if (by > 0) {
+        /* Record attack memory if we overloaded shortly after a gain increase. */
+        if (g->since_up < RK_SG_HEAT_WIN_N) {
+            if (g->heat == 0u || g->d > g->hot_d) g->hot_d = g->d;
+            g->heat = (uint8_t)(g->heat + 2u > RK_SG_HEAT_MAX ? RK_SG_HEAT_MAX : g->heat + 2u);
+            g->heat_decay = 0u;
+        }
+        g->high = 0u;
+        g->low = 0u;
+    } else if (by < 0) {
+        g->since_up = 0u;
+    }
+
+    if (by != 0) {
+        g->d += by;
+        rk_smartgain_rebase_peaks(g, by);
+    }
+    return by;
+}
+
+static inline int32_t rk_smartgain_block(struct rk_smartgain *g, uint32_t n, uint32_t lv)
+{
+    return rk_smartgain_block_ex(g, n, lv, 0u, 0u);
+}
+
+#endif
