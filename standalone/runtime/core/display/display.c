@@ -602,10 +602,16 @@ static bg_supp g_bgs;
 static int bg_get_opacity(void *ctx) { return U.get_opacity(ctx); }
 static void bg_set_opacity(void *ctx, int v) { U.set_opacity(ctx, v); }
 
+static int64_t bg_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 /* every round of the UI's loop: the busy state, and the background's suppression */
 static void ui_tick(void) {
     static unsigned round;
-    if (++round % 3) return;
+    if (!g_bgs.fading && (++round % 3)) return;
     void *root = __atomic_load_n(&g_root, __ATOMIC_RELAXED);
     if (!root || ui_load() <= 0) return;
     if (root != g_ul_root) ui_find_layers(root);
@@ -614,9 +620,9 @@ static void ui_tick(void) {
     __atomic_store_n(&g_ui_busy, busy, __ATOMIC_RELAXED);
     if (!g_ul_bg || !U.get_opacity || !U.set_opacity) return;
     int was = g_bgs.suppressed;
-    bgsupp_tick(&g_bgs, __atomic_load_n(&g_bg_want, __ATOMIC_RELAXED), g_ul_bg, bg_get_opacity, bg_set_opacity);
+    bgsupp_tick_ms(&g_bgs, __atomic_load_n(&g_bg_want, __ATOMIC_RELAXED), bg_now_ms(), g_ul_bg, bg_get_opacity, bg_set_opacity);
     if (was != g_bgs.suppressed)
-        TG_LOG(H, TG_INFO, "background %s (opacity %d)", g_bgs.suppressed ? "suppressed" : "restored", g_bgs.saved);
+        TG_LOG(H, TG_INFO, "background %s (opacity %d)", g_bgs.suppressed ? "fading out" : "restored", g_bgs.saved);
 }
 
 /* ---- screenshot ----------------------------------------------------------- */

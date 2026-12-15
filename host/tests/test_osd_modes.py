@@ -275,3 +275,61 @@ int main(void) {
     _zig_cc(src, exe, extra_flags=[f"-I{tmp_path}"])
     res = subprocess.run([str(exe)], capture_output=True, text=True)
     assert res.returncode == 0, f"failed:\n{res.stdout}\n{res.stderr}"
+
+
+def test_background_fade_out_and_restore(tmp_path):
+    """Verifies smooth background opacity fade-out on analog entry and exact restore on exit."""
+    src = tmp_path / "test_bgsupp.c"
+    exe = tmp_path / ("test_bgsupp.exe" if sys.platform == "win32" else "test_bgsupp")
+    src.write_text(r"""
+#include <assert.h>
+#include <stdint.h>
+#include "bgsupp.h"
+
+static int fake_op = 255;
+static int get_op(void *layer) { (void)layer; return fake_op; }
+static void set_op(void *layer, int v) { (void)layer; fake_op = v; }
+
+int main(void) {
+    bg_supp s = {0};
+    int dummy = 1;
+
+    /* Start suppression at t=1000: remembers 255 and starts fading (does not snap to 0) */
+    bgsupp_tick_ms(&s, 1, 1000, &dummy, get_op, set_op);
+    assert(s.suppressed == 1 && s.fading == 1 && s.saved == 255);
+    assert(fake_op == 255);
+
+    /* Monotonic fade-out over BGSUPP_FADE_MS */
+    int prev = fake_op;
+    for (int dt = 50; dt < BGSUPP_FADE_MS; dt += 50) {
+        bgsupp_tick_ms(&s, 1, 1000 + dt, &dummy, get_op, set_op);
+        assert(s.fading == 1);
+        assert(fake_op <= prev && fake_op > 0);
+        prev = fake_op;
+    }
+
+    /* Completes at BGSUPP_FADE_MS -> opacity 0, fading stops */
+    bgsupp_tick_ms(&s, 1, 1000 + BGSUPP_FADE_MS, &dummy, get_op, set_op);
+    assert(s.fading == 0 && fake_op == 0);
+
+    /* UI changes opacity while suppressed -> remembered for restore, layer stays 0 */
+    fake_op = 200;
+    bgsupp_tick_ms(&s, 1, 2000, &dummy, get_op, set_op);
+    assert(s.saved == 200 && fake_op == 0);
+
+    /* Leaving analog restores remembered opacity */
+    bgsupp_tick_ms(&s, 0, 2500, &dummy, get_op, set_op);
+    assert(s.suppressed == 0 && s.fading == 0 && fake_op == 200);
+
+    /* Aborting mid-fade restores original saved opacity */
+    bgsupp_tick_ms(&s, 1, 3000, &dummy, get_op, set_op);
+    bgsupp_tick_ms(&s, 1, 3200, &dummy, get_op, set_op);
+    assert(s.fading == 1 && fake_op > 0 && fake_op < 200);
+    bgsupp_tick_ms(&s, 0, 3250, &dummy, get_op, set_op);
+    assert(s.suppressed == 0 && s.fading == 0 && fake_op == 200);
+    return 0;
+}
+""")
+    _zig_cc(src, exe, extra_flags=[f"-I{ROOT / 'standalone' / 'runtime' / 'core' / 'display'}"])
+    res = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert res.returncode == 0, f"failed:\n{res.stdout}\n{res.stderr}"
