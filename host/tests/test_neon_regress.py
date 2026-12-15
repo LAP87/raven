@@ -257,10 +257,10 @@ def test_reference_build_is_really_scalar_and_neon_build_is_not(tmp_path):
 
 
 def test_q12_declick_matches_a_reference(tmp_path):
-    """rk_fx_q12 (FM_S8 -> Q12 radians with the fused click check) against a Python model: random
-    codes with clicks and -128, both FM signs, lengths around the 8- and 16-sample NEON blocks,
-    declick on/off. The click table must also be a threshold (every |code| from first_click up is
-    a click, none below), which the NEON fast skip relies on."""
+    """rk_fs_group_means (fused FM_S8 -> Q12 radians + declick + 4-sample group mean) against a
+    Python model: random codes with clicks and -128, both FM signs, lengths around the 4- and
+    16-sample NEON blocks, declick on/off. The click table must also be a threshold (every |code|
+    from first_click up is a click, none below), which the NEON fast skip relies on."""
     import ctypes
     import numpy as np
     shim = tmp_path / "declick.c"
@@ -269,8 +269,8 @@ def test_q12_declick_matches_a_reference(tmp_path):
                     'int setup(void) { fm_cvbs_init(&d, 15360000, 1); rk_fx_tables(&d, 15360000, 0);'
                     ' return TX.first_click; }\n'
                     'int clk(int b) { return TX.clk[b]; }\n'
-                    'void run(const uint8_t *p, int16_t *q, int n, int sgn, int dc, int32_t *last)\n'
-                    '{ rk_fx_q12(p, q, n, sgn, dc, last); }\n', encoding="utf-8")
+                    'void run(const uint8_t *p, int16_t *m, uint32_t ng, int sgn, int dc, int32_t *last)\n'
+                    '{ rk_fs_group_means(p, m, ng, sgn, dc, last); }\n', encoding="utf-8")
     dll = tmp_path / "declick.dll"
     subprocess.run([sys.executable, "-m", "ziglang", "cc", "-shared", "-O2", f"-I{nr.DEVICE}", f"-I{nr.OPENDJI}",
                     str(shim), "-o", str(dll)], check=True)
@@ -280,7 +280,8 @@ def test_q12_declick_matches_a_reference(tmp_path):
     clicks = [bool(lib.clk(b)) for b in range(256)]
     assert clicks == [abs(b - 256 if b > 127 else b) >= first for b in range(256)]
     rng = np.random.default_rng(23)
-    for n in (0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 1000):
+    for ng in (0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 250):
+        n = ng * 4
         for sgn in (25939, -25939):
             for dc in (0, 1):
                 codes = rng.integers(-128, 128, n).astype(np.int8)
@@ -288,20 +289,21 @@ def test_q12_declick_matches_a_reference(tmp_path):
                 if n > 5:
                     codes[5] = -128
                 conv = ((codes.astype(np.int32) * sgn + 128) >> 8).astype(np.int16)
-                want, last = conv.copy(), -7
+                q, last = conv.copy(), -7
                 if dc:
                     for k in range(n):
                         if clicks[int(codes[k]) & 255]:
-                            want[k] = last
+                            q[k] = last
                         else:
-                            last = int(want[k])
+                            last = int(q[k])
                 elif n:
-                    last = int(want[-1])
-                got, got_last = np.zeros(n, np.int16), ctypes.c_int32(-7)
+                    last = int(q[-1])
+                want = ((q.reshape(ng, 4).astype(np.int32).sum(axis=1) + 2) >> 2).astype(np.int16)
+                got, got_last = np.zeros(ng, np.int16), ctypes.c_int32(-7)
                 lib.run(codes.view(np.uint8).ctypes.data_as(ctypes.c_void_p),
-                        got.ctypes.data_as(ctypes.c_void_p), n, sgn, dc, ctypes.byref(got_last))
-                assert np.array_equal(got, want), (n, sgn, dc)
-                assert got_last.value == last, (n, sgn, dc)
+                        got.ctypes.data_as(ctypes.c_void_p), ng, sgn, dc, ctypes.byref(got_last))
+                assert np.array_equal(got, want), (ng, sgn, dc)
+                assert got_last.value == last, (ng, sgn, dc)
 
 
 def test_compare_dumps_sees_rounding_and_missing_rows():
