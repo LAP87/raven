@@ -56,6 +56,8 @@ typedef struct {
     int aspect, topbar, scan_all, std_setting; /* std_setting 0 auto */
     int beam, beam_state;                     /* session only, see raven_beam_state */
     int picture;                               /* 0 auto, 1 sharp, 2 rescue */
+    int quad4;
+    const char *gain_label;                    /* configured choice, independent of live AGC */
     /* band tables (analog_conf.h RK_BAND_*) */
     int nbands;
     const char *band_letters;
@@ -75,17 +77,29 @@ typedef struct {
     int valid;
     int freq, dbm, link, fields, shown, blocks, gain_db, gain_auto, demod_pct, decode_pct;
     int req_err, drops, shed, uptime_s, std, s2_usb;
+#ifdef RK_PROFILE_N3_0900
+    int rx_chains;
+#endif
     char demod[16];
     int workers, worker_pct[4];                     /* per decode worker, 100 = one core full */
 } raven_diag;
 
 enum raven_row {
     RAVEN_ROW_CHANNEL, RAVEN_ROW_BAND, RAVEN_ROW_SCAN, RAVEN_ROW_BEST, RAVEN_ROW_TOPBAR,
+#ifdef RK_PROFILE_N3_0900
+    RAVEN_ROW_RECORD, RAVEN_ROW_RECEIVER, RAVEN_ROW_EXIT, RAVEN_ROW_COUNT
+};
+enum raven_beam_state { RAVEN_SYNCING, RAVEN_ACTIVE, RAVEN_FALLBACK, RAVEN_CROPPED };
+enum raven_rx_row {
+    RAVEN_RX_STD, RAVEN_RX_PICTURE, RAVEN_RX_GAIN, RAVEN_RX_QUAD4, RAVEN_RX_LATENCY, RAVEN_RX_ASPECT,
+    RAVEN_RX_DIAG, RAVEN_RX_ABOUT, RAVEN_RX_COUNT
+#else
     RAVEN_ROW_RECEIVER, RAVEN_ROW_EXIT, RAVEN_ROW_COUNT
 };
 enum raven_beam_state { RAVEN_SYNCING, RAVEN_ACTIVE, RAVEN_FALLBACK, RAVEN_CROPPED };
 enum raven_rx_row {
     RAVEN_RX_STD, RAVEN_RX_PICTURE, RAVEN_RX_LATENCY, RAVEN_RX_ASPECT, RAVEN_RX_DIAG, RAVEN_RX_ABOUT, RAVEN_RX_COUNT
+#endif
 };
 
 /* Load mod/assets/raven_logo.rgba (NC01). 0 ok; without it the header draws the name as text. */

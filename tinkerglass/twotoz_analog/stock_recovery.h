@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #ifndef RK_STOCK_RECOVERY_H
 #define RK_STOCK_RECOVERY_H
+#ifdef RK_PROFILE_N3_0900
+/* One recovery path for menu exit, signals, failed bringup and the stop script. */
+static const char stock_recovery[] =
+    "exec /system/bin/sh /tmp/raven/raven_n3_stop.sh --recover-keep-ui\n";
+#else
 
 /* Use the same stock agent and reset line as the host's restore_stock.
  * This path is scoped to the Goggles 3 build used to develop that recovery. */
@@ -52,4 +57,5 @@ static const char stock_recovery[] =
     "done\n"
     "echo 'stock recovery: stock agent running and receiver re-enumerated'\n";
 
+#endif
 #endif

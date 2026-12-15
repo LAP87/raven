@@ -18,6 +18,7 @@
 #include <unistd.h>
 #else
 #include <io.h>
+#include <windows.h>
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
 #endif
@@ -27,6 +28,33 @@
 #endif
 #include <sys/stat.h>
 
+#ifdef RK_PROFILE_N3_0900
+#include "tg_contract.h"
+#define RK_DEFAULT_DATA_DIR TG_PATH_RUN
+#define RK_DEFAULT_RUN_DIR TG_PATH_RUN
+#define RK_ANALOG_IPC TG_PATH_RUN "/raven-analog"
+
+#define RK_NUM_BANDS 7
+#define RK_SCAN_MAX  64
+
+/* The value is shared by analog.conf and the daemon's set-gain command. */
+static const struct { const char *value, *label; } RK_GAIN_MODES[] = {
+    { "auto", "Auto" }, { "20", "+20 dB" }, { "15", "+15 dB" }, { "10", "+10 dB" },
+    { "5", "+5 dB" }, { "0", "0 dB" }, { "-5", "-5 dB" }, { "-10", "-10 dB" },
+    { "-15", "-15 dB" }, { "-20", "-20 dB" }
+};
+#define RK_GAIN_COUNT ((int)(sizeof RK_GAIN_MODES / sizeof RK_GAIN_MODES[0]))
+
+static inline int rk_gain_parse(const char *v)
+{
+    if (!v) return 0;
+    if (*v == '+' && v[1] >= '0' && v[1] <= '9') ++v;
+    size_t n = strcspn(v, "\r\n");
+    for (int i = 1; i < RK_GAIN_COUNT; ++i)
+        if (strlen(RK_GAIN_MODES[i].value) == n && !memcmp(v, RK_GAIN_MODES[i].value, n)) return i;
+    return 0;   /* Auto, missing or outside the menu choices */
+}
+#else
 /* Fallbacks when no TG_DATA_DIR / TG_RUN_DIR is set: the runtime's own tree (tinkerglass or
  * Raven's standalone runtime) when its contract header is on the include path. */
 #if !defined(RK_DEFAULT_DATA_DIR) && defined(__has_include)
@@ -58,6 +86,7 @@
 
 #define RK_NUM_BANDS 7
 #define RK_SCAN_MAX  64
+#endif
 
 static const char RK_BAND_LETTERS[RK_NUM_BANDS + 1] = "ABEFRLH";
 static const char *const RK_BAND_NAMES[RK_NUM_BANDS] = {
@@ -85,6 +114,8 @@ typedef struct {
     int aspect;     /* 0 Auto, 1 4:3, 2 16:9 */
     int topbar;     /* RAVEN top bar in the view: 0 off, 1 auto, 2 on (default) */
     int picture;    /* docs/PICTURE-PLAN.md: 0 auto (default), 1 sharp, 2 rescue */
+    int gain_mode;  /* RK_GAIN_MODES index, 0 auto */
+    int quad4;       /* N3 four-chain reception, on by default */
     int low_latency; /* Receiver > Low latency (beam racing): 0 off (default), 1 on */
 } rk_conf_t;
 
@@ -104,15 +135,23 @@ typedef struct {
 
 static inline void rk_data_dir_path(char *out, size_t n, const char *name)
 {
+#ifdef RK_PROFILE_N3_0900
+    const char *dir = RK_DEFAULT_DATA_DIR;
+#else
     const char *dir = getenv("TG_DATA_DIR");
     if (!dir || !*dir) dir = RK_DEFAULT_DATA_DIR;
+#endif
     snprintf(out, n, "%s/%s", dir, name);
 }
 
 static inline void rk_run_dir_path(char *out, size_t n, const char *name)
 {
+#ifdef RK_PROFILE_N3_0900
+    const char *dir = RK_DEFAULT_RUN_DIR;
+#else
     const char *dir = getenv("TG_RUN_DIR");
     if (!dir || !*dir) dir = RK_DEFAULT_RUN_DIR;
+#endif
     snprintf(out, n, "%s/%s", dir, name);
 }
 
@@ -221,7 +260,12 @@ static inline int rk_write_atomic(const char *path, const void *buf, size_t len)
         off += (size_t)w;
     }
     if (close(fd) != 0) ok = 0;
+    /* The Windows C runtime's rename fails when analog.conf already exists. */
+#ifdef _WIN32
+    if (!ok || !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+#else
     if (!ok || rename(tmp, path) != 0) {
+#endif
         unlink(tmp);
         return -1;
     }
@@ -255,6 +299,28 @@ static inline int rk_band_index(char ch)
 
 static inline void rk_conf_parse(rk_conf_t *c, const char *text)
 {
+#ifdef RK_PROFILE_N3_0900
+    c->band = 4;      /* Raceband */
+    c->channel = 7;   /* R8 */
+    c->freq = 5917;
+    c->locked = 0;
+    c->rf_assist = 1;
+    c->std = 1;  /* NTSC when the file or standard is absent */
+    c->scan_all = 0;
+    c->aspect = 0;
+    c->topbar = 2;
+    c->picture = 0;
+    c->gain_mode = rk_gain_parse(rk_kv_find(text, "gain"));
+    c->quad4 = 1;
+    c->low_latency = 0;
+    if (!text) return;
+
+    const char *quad = rk_kv_find(text, "quad4");
+    if (quad) {
+        size_t n = strcspn(quad, "\r\n");
+        if ((n == 1 && *quad == '0') || (n == 3 && !memcmp(quad, "off", 3))) c->quad4 = 0;
+    }
+#else
     c->band = 0;      /* A */
     c->channel = 0;   /* A1 = 5865: the start channel until the user saves one */
     c->freq = 5865;
@@ -267,13 +333,18 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     c->picture = 0;
     c->low_latency = 0;
     if (!text) return;
+#endif
 
     const char *b = rk_kv_find(text, "band");
     if (b) {
         int bi = rk_band_index(*b);
         if (bi >= 0) c->band = bi;
     }
+#ifdef RK_PROFILE_N3_0900
+    int ch = rk_kv_int(text, "channel", c->channel);
+#else
     int ch = rk_kv_int(text, "channel", 0);
+#endif
     if (ch >= 0 && ch < 8) c->channel = ch;
     int freq = rk_kv_int(text, "freq_mhz", 0);
     if (freq >= 4900 && freq <= 6100) c->freq = freq;
@@ -282,7 +353,12 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
 
     c->rf_assist = 1;   /* a saved rf_assist=0 (old "RF mode: Stock") no longer applies */
     const char *st = rk_kv_find(text, "std");
+#ifdef RK_PROFILE_N3_0900
+    if (st && !strncmp(st, "auto", 4)) c->std = 0;
+    else if (st && !strncmp(st, "pal", 3)) c->std = 2;
+#else
     if (st && !strncmp(st, "pal", 3)) c->std = 2;
+#endif
     else if (st && !strncmp(st, "ntsc", 4)) c->std = 1;
     c->scan_all = rk_kv_int(text, "scan_all", 0) ? 1 : 0;
     const char *aspect = rk_kv_find(text, "aspect");
@@ -322,11 +398,21 @@ static inline int rk_conf_save(const rk_conf_t *c)
     const char *std_str = c->std == 2 ? "pal" : (c->std == 1 ? "ntsc" : "auto");
     int len = snprintf(buf, sizeof buf,
         "mode=1\nband=%c\nchannel=%d\nfreq_mhz=%d\nlocked=%d\nrf_assist=%d\nstd=%s\nscan_all=%d\ntopbar=%s\naspect=%s\n"
+#ifdef RK_PROFILE_N3_0900
+        "picture=%s\ngain=%s\nquad4=%d\nlow_latency=%d\n",
+        RK_BAND_LETTERS[b], ch, freq, c->locked ? 1 : 0,
+        c->rf_assist ? 1 : 0, std_str, c->scan_all ? 1 : 0,
+        c->topbar == 0 ? "off" : c->topbar == 1 ? "auto" : "on",
+        c->aspect == 1 ? "4:3" : c->aspect == 2 ? "16:9" : "auto", rk_picture_name(c->picture),
+        RK_GAIN_MODES[(unsigned)c->gain_mode < RK_GAIN_COUNT ? c->gain_mode : 0].value,
+        c->quad4 ? 1 : 0, c->low_latency ? 1 : 0);
+#else
         "picture=%s\nlow_latency=%d\n",
         RK_BAND_LETTERS[b], ch, freq, c->locked ? 1 : 0,
         c->rf_assist ? 1 : 0, std_str, c->scan_all ? 1 : 0,
         c->topbar == 0 ? "off" : c->topbar == 1 ? "auto" : "on",
         c->aspect == 1 ? "4:3" : c->aspect == 2 ? "16:9" : "auto", rk_picture_name(c->picture), c->low_latency ? 1 : 0);
+#endif
     int rc = (len > 0 && (size_t)len < sizeof buf) ? rk_write_atomic(path, buf, (size_t)len) : -1;
 #ifndef _WIN32
     if (lfd >= 0) close(lfd);

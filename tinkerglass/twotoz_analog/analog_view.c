@@ -6,7 +6,13 @@
 #include "analog_conf.h"
 #include "rk_canvas.h"
 #include "tg_ui.h"
+#ifndef RK_PROFILE_N3_0900
 #include "sparrow_load.h"
+#define ANALOG_CONFIG_SIZE sizeof SP_G3_1600_CFG
+#else
+/* Size of the N3 profile configuration supplied by the session owner. */
+#define ANALOG_CONFIG_SIZE 60u
+#endif
 #include "stock_recovery.h"
 #include "video0_plane.h"
 #include "video0_aspect.h"
@@ -342,9 +348,10 @@ static pid_t start_installed_receiver(struct menu_start *start)
         snprintf(receiver_error, sizeof receiver_error, "Invalid rk_analogd ownership or permissions.");
         return -1;
     }
+#ifndef RK_PROFILE_N3_0900
     if (lstat(RK_ANALOG_IPC, &ipc) < 0 || !S_ISDIR(ipc.st_mode) ||
         lstat(ANALOG_CONFIG, &config) < 0 || !S_ISREG(config.st_mode) ||
-        config.st_size != sizeof SP_G3_1600_CFG) {
+        config.st_size != ANALOG_CONFIG_SIZE) {
         write_view_status("starting", "Loading Sparrow2 analog firmware...");
         if (sparrow_prepare_on_device(RK_ANALOG_IPC, ANALOG_CONFIG, ANALOG_LOG) < 0) {
             snprintf(receiver_error, sizeof receiver_error, "Sparrow2 load failed. %s",
@@ -353,13 +360,14 @@ static pid_t start_installed_receiver(struct menu_start *start)
         }
         start->owns_receiver = 1;
     }
+#endif
     if (lstat(RK_ANALOG_IPC, &ipc) < 0 || !S_ISDIR(ipc.st_mode) ||
         ipc.st_uid != owner || (ipc.st_mode & 0777) != 0700) {
         snprintf(receiver_error, sizeof receiver_error, "Receiver folder unavailable or permissions invalid.");
         return -1;
     }
     if (lstat(ANALOG_CONFIG, &config) < 0 || !S_ISREG(config.st_mode) ||
-        config.st_uid != owner || config.st_size != sizeof SP_G3_1600_CFG) {
+        config.st_uid != owner || config.st_size != ANALOG_CONFIG_SIZE) {
         snprintf(receiver_error, sizeof receiver_error, "Missing or invalid Sparrow2 configuration.");
         return -1;
     }
@@ -370,6 +378,13 @@ static pid_t start_installed_receiver(struct menu_start *start)
         return -1;
     }
     int canvas_fd = open_shared_canvas();
+#ifdef RK_PROFILE_N3_0900
+    if (canvas_fd < 0) {
+        close(log);
+        snprintf(receiver_error, sizeof receiver_error, "Cannot allocate shared NV12 canvas.");
+        return -1;
+    }
+#endif
     char canvas_arg[16], event_arg[16];
     if (canvas_fd >= 0) {
         snprintf(canvas_arg, sizeof(canvas_arg), "%d", canvas_fd);
@@ -384,11 +399,24 @@ static pid_t start_installed_receiver(struct menu_start *start)
         if (canvas_fd >= 0 && fcntl(canvas_fd, F_SETFD, 0) == 0 && fcntl(canvas_event, F_SETFD, 0) == 0)
             execl(daemon_path, "rk_analogd", "--ipc", RK_ANALOG_IPC, "--live",
                   "--canvas-fd", canvas_arg, "--canvas-event", event_arg, (char *)NULL);
+#ifdef RK_PROFILE_N3_0900
+        dprintf(STDERR_FILENO, "canvas handoff or exec rk_analogd failed (errno %d)\n", errno);
+        _exit(127);
+    }
+    if (canvas_fd >= 0) close(canvas_fd);
+    if (pid > 0) {
+        char line[32];
+        int len = snprintf(line, sizeof line, "%d\n", (int)pid);
+        if (rk_write_atomic(TG_PATH_RUN "/daemon.pid", line, (size_t)len) < 0)
+            fprintf(stderr, "Cannot record daemon PID\n");
+    }
+#else
         execl(daemon_path, "rk_analogd", "--ipc", RK_ANALOG_IPC, "--live", (char *)NULL);
         dprintf(STDERR_FILENO, "exec rk_analogd failed (errno %d)\n", errno);
         _exit(127);
     }
     if (canvas_fd >= 0) close(canvas_fd);
+#endif
     if (pid < 0) close_shared_canvas();
     if (pid < 0) snprintf(receiver_error, sizeof receiver_error, "Cannot start rk_analogd (fork errno %d).", errno);
     close(log);
@@ -480,6 +508,9 @@ static const char *waiting_message(int canvas, struct menu_start *start, time_t 
     enum demod_choice choice = DEMOD_MISSING;
     int tune_error = 0;
     int mode = receiver_mode(&choice, &tune_error);
+#ifdef RK_PROFILE_N3_0900
+    if (start->pid == 0 && !start->exited) mode = -1;
+#endif
     if (mode >= 0 && start->pid > 0)
         start->owns_receiver = 1;
     if (mode == ACCESS_DENIED)
@@ -518,7 +549,11 @@ static const char *waiting_message(int canvas, struct menu_start *start, time_t 
         if (!start->tune_sent) {
             rk_conf_t cfg;
             (void)rk_conf_load(&cfg);
+#ifdef RK_PROFILE_N3_0900
+            int freq = cfg.freq >= 5470 && cfg.freq <= 5969 ? cfg.freq : 5917;
+#else
             int freq = cfg.freq >= 4900 && cfg.freq <= 6100 ? cfg.freq : RK_BAND_FREQ[0][0]; /* A1 */
+#endif
             if (start->start_frequency) {
                 freq = start->start_frequency;
                 for (int band = 0; band < RK_NUM_BANDS; ++band)
@@ -530,11 +565,19 @@ static const char *waiting_message(int canvas, struct menu_start *start, time_t 
             }
             char tune_cmd[192];
             snprintf(tune_cmd, sizeof tune_cmd,
+#ifdef RK_PROFILE_N3_0900
+                     "set-search-hold %d\nset-dc-cal %d\nset-gain %s\nset-std %s\nset-picture %s\n"
+                     "set-4chain %d\nset-mode analog band %c ch %d freq %d\n",
+                     cfg.rf_assist ? 1 : 0, cfg.rf_assist ? 1 : 0, RK_GAIN_MODES[cfg.gain_mode].value,
+                     cfg.std == 2 ? "pal" : (cfg.std == 1 ? "ntsc" : "auto"), rk_picture_name(cfg.picture),
+                     cfg.quad4, RK_BAND_LETTERS[cfg.band], cfg.channel + 1, freq);
+#else
                      "set-search-hold %d\nset-dc-cal %d\nset-std %s\nset-picture %s\n"
                      "set-mode analog band %c ch %d freq %d\n",
                      cfg.rf_assist ? 1 : 0, cfg.rf_assist ? 1 : 0,
                      cfg.std == 2 ? "pal" : (cfg.std == 1 ? "ntsc" : "auto"), rk_picture_name(cfg.picture),
                      RK_BAND_LETTERS[cfg.band], cfg.channel + 1, freq);
+#endif
             int queued = request_receiver(tune_cmd);
             if (queued < 0)
                 return receiver_failed(start, 109, receiver_error);
@@ -750,9 +793,13 @@ static void on_stop_sig(int s) { (void)s; g_stop_sig = 1; }
 
 static void run_dir_path(char *out, size_t n, const char *name)
 {
+#ifdef RK_PROFILE_N3_0900
+    rk_run_dir_path(out, n, name);
+#else
     const char *dir = getenv("TG_RUN_DIR");
     if (!dir || !*dir) dir = TG_PATH_RUN "/twotoz_analog";
     snprintf(out, n, "%s/%s", dir, name);
+#endif
 }
 
 static void write_view_status(const char *state, const char *msg)
@@ -866,6 +913,28 @@ static void view_stats_tick(struct view_stats *vs)
     memcpy(vs->last, keep, sizeof keep);
 }
 
+#ifdef RK_PROFILE_N3_0900
+/* A UI that announced readiness can still lose its HAL or reject the
+ * blend. Ask the same ownership-checked helper to release it, then retry
+ * exclusively. The shell verifies the caller and that no UI remains. */
+static int retry_exclusive_video0(void)
+{
+    if (access(TG_PATH_RUN "/ui.pid", F_OK)) return -1;
+    fprintf(stderr, "%s Requesting direct VIDEO0 fallback.\n", v0_error);
+    pid_t child = fork();
+    if (child < 0) return -1;
+    if (!child) {
+        execl("/system/bin/sh", "sh", TG_PATH_CURRENT "/raven_n3_stop.sh", "--stop-ui", (char *)NULL);
+        _exit(127);
+    }
+    int status;
+    pid_t result;
+    do { result = waitpid(child, &status, 0); } while (result < 0 && errno == EINTR);
+    if (result != child || !WIFEXITED(status) || WEXITSTATUS(status)) return -1;
+    return v0_lease_take();
+}
+
+#endif
 static int run_video0_loop(struct menu_start *start, int lock_fd)
 {
     struct view_stats vstats = {0};
@@ -903,11 +972,16 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         v0_scale_one_thread = read(threads_fd, &threads_setting, 1) == 1 && threads_setting == '1';
         close(threads_fd);
     }
+#ifdef RK_PROFILE_N3_0900
+    /* Keep stock N3 panel timing even if a menu option requests low latency. */
+    int allow_panel_sync = 0;
+#else
     int psync_fd = open(RK_ANALOG_IPC "/panel_sync", O_RDONLY | O_CLOEXEC);
     char psync_setting = '1';
     int allow_panel_sync =
         !(psync_fd >= 0 && read(psync_fd, &psync_setting, 1) == 1 && psync_setting == '0');
     if (psync_fd >= 0) close(psync_fd);
+#endif
 
     if (v0_load_hal() < 0) {
         write_view_status("error", v0_error);
@@ -929,6 +1003,11 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             logo[0] = 0;
         }
         vm_init(&vm, logo);
+#ifdef RK_PROFILE_N3_0900
+        if (!vm.ready) {
+            fprintf(stderr, "menu: continuing VIDEO0 without 5D menu\n");
+        }
+#endif
         vm.m.beam = use_beam;
         vm_lease_ready(&vm);   /* the lease, once taken, claims the 5D press */
     }
@@ -938,6 +1017,12 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     v0_observe_returns(return_fd, NULL);
     while (!stop_requested()) {
         receiver_running(start);
+#ifdef RK_PROFILE_N3_0900
+        if (start->exited) {
+            snprintf(failure, sizeof failure, "%s", receiver_error);
+            break;
+        }
+#endif
         vstats.loops++;
         view_stats_tick(&vstats);
 #ifndef RK_NO_RAVEN_MENU
@@ -1117,7 +1202,11 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     __atomic_add_fetch(&shared_canvas->submitted, 1u, __ATOMIC_RELAXED);
                 }
             }
+#ifdef RK_PROFILE_N3_0900
+            if (V0.lease < 0 && v0_lease_take() < 0 && retry_exclusive_video0() < 0) {
+#else
             if (V0.lease < 0 && v0_lease_take() < 0) {
+#endif
                 snprintf(failure, sizeof failure, "%s", v0_error);
                 break;
             }
@@ -1188,6 +1277,16 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
 
 int main(int argc, char **argv)
 {
+#ifdef RK_PROFILE_N3_0900
+    if (argc == 2 && !strcmp(argv[1], "--check")) {
+        /* Check the runtime library and fonts before the launcher releases the stock UI. */
+        void *hal = dlopen("libduml_hal.so", RTLD_NOW | RTLD_LOCAL);
+        if (!hal) { fprintf(stderr, "Display HAL: %s\n", dlerror()); return 1; }
+        if (!dlsym(hal, "duss_hal_display_aquire_plane") || !dlsym(hal, "duss_hal_display_push_frame")) return 1;
+        dlclose(hal);
+        return vm_canvas_open() ? 0 : 1;
+    }
+#endif
     if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--beam-clock-fd")) {
         char *end = NULL;
         long out_fd = strtol(argv[2], &end, 10);
@@ -1205,7 +1304,11 @@ int main(int argc, char **argv)
     int start_frequency = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--video0") == 0) prefer_video0 = 1;
+#ifdef RK_PROFILE_N3_0900
+        else if (strcmp(argv[i], "--fullscreen") == 0) return 2;
+#else
         else if (strcmp(argv[i], "--fullscreen") == 0) prefer_video0 = 0;
+#endif
         else if (strcmp(argv[i], "stop") == 0) do_stop = 1;
         else if (strcmp(argv[i], "--scan-only") == 0) scan_only = 1;
         else if (strcmp(argv[i], "--freq") == 0) {
@@ -1239,6 +1342,14 @@ int main(int argc, char **argv)
         return 0;
     }
 
+#ifdef RK_PROFILE_N3_0900
+    char product[PROP_VALUE_MAX] = {0}, inc[PROP_VALUE_MAX] = {0};
+    if (geteuid() != 0 || !__system_property_get("ro.product.device", product) ||
+        !__system_property_get("ro.build.version.incremental", inc) ||
+        strcmp(product, "e3t_zv300") || strcmp(inc, "29024") ||
+        access(TG_PATH_RUN "/session", F_OK) != 0 ||
+        access(TG_PATH_CURRENT "/raven_n3_stop.sh", R_OK) != 0) return 2;
+#endif
     signal(SIGTERM, on_stop_sig);
     signal(SIGINT, on_stop_sig);
 

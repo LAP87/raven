@@ -431,6 +431,38 @@ So the standalone/VIDEO0 path is not yet testable on this unit; the PC-bringup d
 (`rk_analogd --ipc /data/local/tmp/raven-analog`) is, and it produced the picture above.
 `/vendor` was remounted back to `ro` after the attempt.
 
+## N3 0900 receiver and menu changes (v7.4)
+
+This source contribution targets a prepared N3 session on `e3t_zv300`, build
+`29024`. The receiver and viewer select the N3 path with `RK_PROFILE_N3_0900`.
+The display component selects it with `RAVEN_N3_DISPLAY`. The N3 viewer and
+display builds share the `standalone/runtime/sdk/tg_contract_n3.h` preinclude.
+The default build keeps its G3 configuration.
+
+The N3 session owner supplies the receiver configuration, session marker and
+stop helper. The viewer checks the product and build, refuses to use G3 setup
+for N3, and hands recovery back to the session owner. Installation, startup
+automation and system images are outside this change. The N3 view hides the
+stock UI, including warnings. Use only on a disconnected bench with the
+aircraft powered off.
+
+- **Receive path.** Apply the four-chain selection before tuning. The receiver
+  menu saves the preference. Switching back to two chains takes effect after
+  receiver restart. Diagnostics display the observed chain count.
+- **Gain.** Auto starts at +20 dB. The N3 fine threshold is 44 dB in this
+  variant. Manual gain has nine settings from +20 to −20 dB. The timings and
+  measurements from the earlier trial below refer to that earlier build.
+- **Recording.** The 5D Record row sends a request. The REC indicator tracks
+  the recorder state. Exit requests stop only for a Raven-owned recording.
+- **USB.** After the first claim, an address change or three consecutive
+  missing samples request a clean exit. A missing RF signal alone does not.
+  This check depends on the daemon's main loop continuing to run.
+
+Run `python -m pytest -q host/tests/test_n3_receiver.py` from the repository
+root. The host checks exercise simulated devices, the CPU renderer, recording
+IPC, USB identity, gain, calibration and Thumb-2 arithmetic. They cannot
+establish reception, recording file quality or recovery on a physical unit.
+
 ## Zero-overrun continuous streaming, dual-site search hold & cal alignment (2026-12-13)
 
 Five root causes were isolated and fixed live on N3 (`fw 01.00.0900`, `za530_lite`),
@@ -452,13 +484,22 @@ taking the stream from ~640 blocks/s with ~60 Hz 6 ms dropouts (`st_gap_overrun 
    - Live `cp-status` across 305,918 consecutive CP jobs: `AP overrun = 0` (was `431`),
      `AP push gap max = 724,201` cycles (`1.16 ms`, down from `3,771,669` = `6.04 ms`).
 2. **N3 RXDFE I/Q calibration alignment (`rk_cal_align`).**
-   `l1c_bllk` (`0x7103a180`) reads 5.8 GHz (`band = 3`) RXDFE I/Q cal from SHARERAM
-   `0x73195c40 + a*0x24` (`+0x00` mode, `+0x04..+0x10` taps `c0..c3`, `+0x20` valid).
-   On this unit `RXDFE2` (`0x73195c88`) was calibrated in path mode 3 (`0x712136b0 = 0xb503`)
-   while `RXDFE3` (`0x73195cac`) was in mode 2 (`0x71214ab0 = 0xb502`) — 1 sample out of
-   phase between the two live chains. Shifting mode `3 → 2` with taps `(0, c0, c1, c2 + c3)`
-   aligned both descriptors (`0xb502`).
-3. **4.0 ms AP ring (`0x78000`) + AP task priority `0x15` with 20 ms cooperative yield.**
+   `l1c_bllk` (`0x7103a180`) reads per-band RXDFE I/Q cal from SHARERAM
+   `0x73195b20 + band*0x120 + a*0x24` (`+0x00` mode, `+0x04..+0x10` taps `c0..c3`,
+   `+0x14/+0x18` filter gain, `+0x20` valid); bands 0..2 are populated. 5917 MHz uses
+   **band 2** (`0x73195d60`), while 5806 MHz used band 1 (`0x73195c40`). The earlier hard-coded
+   `0x73195c40 + a*0x24` patch only aligned band 1, so at 5917 MHz RXDFE3 stayed mode 3
+   (`descriptor +0x30 = 0xb503`, IQ lane one sample late and a ~40 dB 7.68 MHz image) while
+   RXDFE0..2 were mode 2 (`0xb502`). The N3 receiver loops over bands 1 and 2 and shifts each
+   mode-3 entry to mode 2 with taps `(0, c0, c1, c2 + c3)`; on the spot-checked band-2 ant3
+   entry `(-3, 0x1f9, 0x0d, -3)` becomes `(0, -3, 0x1f9, 0x0a)` and `RXDFE3` descriptor
+   `+0x30` must read `0xb502` after the fresh hold. Band 0 stays unchanged. The first v7 build
+   aligned it and flipped RXDFE0 `+0x1c` to `e146700c` (bit 29 set) and brought back T1's water-ripple bands, observed live as worse than v6.
+
+3. **4.0 ms AP ring (`0x78000`) + AP task priority `0x15` with 20 ms cooperative yield in the original trial.**
+   The v7.4 N3 variant instead checks the backlog at 50 ms, yielding below 25% or after 120 ms.
+   The measurements below apply to the earlier trial.
+
    Enlarged `ap_ring.length` from `0x5a000` (3 ms) to `0x78000` (4 ms) with `out_base = 0x733b8000`,
    `out_length = 0x8000` inside the verified 512 KiB quiet window (`0x73340000..0x733bffff`).
    Setting `RK_TASK_PRIO = 0x15u` (above `ui_rpt`/`data_feed` at `0x14`, below `ipc_sendbuf` at

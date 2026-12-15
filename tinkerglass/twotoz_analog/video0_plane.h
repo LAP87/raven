@@ -96,16 +96,25 @@ static struct {
     v0_buf_t buf[V0_BUFS];
     pthread_mutex_t mu;
     uint32_t pushed;
+#ifdef RK_PROFILE_N3_0900
+    int lease, lease_fd;
+    char lease_keys[40];
+#else
     int lease;
+#endif
     int active;
     int return_fd, waiting_for_buffer;
     uint32_t saved_mode;
     int timing_ready;
     int timing_modified;
     struct rk_canvas_shared *bench;
+#ifdef RK_PROFILE_N3_0900
+} V0 = { .plane = -1, .mu = PTHREAD_MUTEX_INITIALIZER, .lease = -1, .lease_fd = -1, .return_fd = -1 };
+#else
     char lease_path[256], ack_path[256];
     char lease_keys[40];          /* claimed button codes, "28,158" */
 } V0 = { .plane = -1, .mu = PTHREAD_MUTEX_INITIALIZER, .lease = -1, .return_fd = -1 };
+#endif
 
 static char v0_error[128];
 
@@ -158,6 +167,69 @@ static int v0_on_pop(void *inst, int8_t plane, void *fb, void *user)
     return 0;
 }
 
+#ifdef RK_PROFILE_N3_0900
+/* One fixed-size write per menu transition. The worker keeps all six keys
+ * from the hidden UI even when only OK is needed by the closed menu. */
+static int v0_lease_keys(const char *keys)
+{
+    if (keys) snprintf(V0.lease_keys, sizeof V0.lease_keys, "%s", keys);
+    if (V0.lease_fd < 0) return 0;
+    char line[64];
+    memset(line, ' ', sizeof line);
+    int n = snprintf(line, sizeof line, "%d alpha=0 keys=%s", (int)getpid(), V0.lease_keys);
+    if (n < 0 || n >= 63) return -1;
+    line[n] = ' ';
+    line[63] = '\n';
+    return pwrite(V0.lease_fd, line, sizeof line, 0) == sizeof line ? 0 : -1;
+}
+
+static void v0_lease_give(void)
+{
+    if (V0.lease_fd >= 0) close(V0.lease_fd);
+    V0.lease_fd = V0.lease = -1;
+}
+static int v0_lease_take(void)
+{
+    char prop[PROP_VALUE_MAX] = {0};
+    const char *alpha = getenv("RK_GUI_ALPHA");
+    if (!alpha || strcmp(alpha, "0") || !V0.active ||
+        __system_property_get("dji.glasses_service", prop) <= 0 || strcmp(prop, "0"))
+        return v0_fail("exclusive VIDEO0 session", EBUSY);
+    const char *root = getenv("TG_RUN_ROOT");
+    if (!root || !*root) root = TG_PATH_RUN;
+    if (strcmp(root, TG_PATH_RUN)) return v0_fail("run root", EINVAL);
+    char ready[128], path[128], ack[128];
+    snprintf(ready, sizeof ready, "%s/%s", root, TG_FILE_N3_READY);
+    if (access(ready, F_OK) < 0) {
+        if (errno != ENOENT || !access(TG_PATH_RUN "/ui.pid", F_OK))
+            return v0_fail("UI not ready", EBUSY);
+        V0.lease = 0; /* exclusive mode, no fd */
+        return 0;
+    }
+    snprintf(path, sizeof path, "%s/%s", root, TG_FILE_GUI_HIDE);
+    snprintf(ack, sizeof ack, "%s/%s", root, TG_FILE_GUI_HIDDEN);
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return v0_fail("open GUI lease", errno);
+    V0.lease_fd = fd;
+    if (flock(fd, LOCK_EX | LOCK_NB) || ftruncate(fd, 0) ||
+        (unlink(ack) && errno != ENOENT) || v0_lease_keys(NULL)) {
+        int err = errno;
+        v0_lease_give();
+        return v0_fail("acquire GUI lease", err);
+    }
+    for (int i = 0; i < 60; ++i) {
+        int a = open(ack, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (a >= 0) {
+            char value[16];
+            ssize_t n = read(a, value, sizeof value);
+            close(a);
+            if (n == 8 && !memcmp(value, "alpha=0\n", 8)) { V0.lease = 1; return 0; }
+        }
+        usleep(20000);
+    }
+    v0_lease_give();
+    return v0_fail("GUI acknowledgement", ETIMEDOUT);
+#else
 /* The lease line: "<pid> alpha=N keys=C,C..." in a fixed 64 bytes, so a rewrite never leaves
  * a tail. keys: the button codes core.display keeps from DJI's UI while it is not busy.
  * Default alpha=255 keeps DJI's OSD over VIDEO0 (G3 with native_ui); RK_GUI_ALPHA=0 hides the
@@ -228,6 +300,7 @@ static void v0_lease_give(void)
     unlink(V0.lease_path);
     close(V0.lease);
     V0.lease = -1;
+#endif
 }
 
 static int v0_load_hal(void)
@@ -308,6 +381,9 @@ static void v0_init_panel_timing_state(void)
     V0.saved_mode = V0_MODE_PANEL;
     V0.timing_ready = 0;
     V0.timing_modified = 0;
+#ifdef RK_PROFILE_N3_0900
+    /* N3 uses stock panel timing only. */
+#else
     char build[PROP_VALUE_MAX] = {0};
     if (!__system_property_get("ro.build.version.incremental", build) || strcmp(build, "38460") != 0)
         return;
@@ -334,6 +410,7 @@ static void v0_init_panel_timing_state(void)
     }
     if (tw[0] == RK_BEAM_PIXEL_KHZ && tw[1] == V0_PANEL_W && tw[6] == V0_PANEL_H)
         V0.timing_ready = 1;
+#endif
 }
 
 /* Hand a retired beam-raced front buffer back to V0_QUEUED so v0_on_pop reclaims it

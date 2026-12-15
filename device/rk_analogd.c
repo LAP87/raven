@@ -37,6 +37,9 @@ typedef unsigned long      size_t;
 #include "../s2/rk_stream_math.h"
 #include "../s2/rk_canvas.h"
 #include "rk_sync_probe.h"
+#ifdef RK_PROFILE_N3_0900
+#include "rk_n3_4chain.h"
+#endif
 #include "../s2/rk_cp_fusion.h"
 
 #define RK_VERSION "1.0.0"
@@ -336,12 +339,32 @@ static int read_sys_str(const char *path, char *buf, size_t max)
 
 static void fmt3(char *d, u32 v) { d[0] = (char)('0' + (v / 100u) % 10u); d[1] = (char)('0' + (v / 10u) % 10u); d[2] = (char)('0' + v % 10u); d[3] = 0; }
 
+#ifdef RK_PROFILE_N3_0900
+/* A new USB address means the old volatile receiver session cannot be reused.
+ * Check outside the reader loop. Missing RF fields are not a USB failure. */
+static char n3_devnum_path[160];
+static u32 n3_devnum;
+static int n3_usb_lost(void)
+{
+    static unsigned misses;
+    char buf[32];
+    if (!n3_devnum) return 0;
+    if (read_sys_str(n3_devnum_path, buf, sizeof buf)) return ++misses >= 3;
+    misses = 0;
+    return parse_u32(buf, NULL) != n3_devnum;
+}
+#endif
+
 static int usb_open(void)
 {
     s64 dfd = sys_open("/sys/bus/usb/devices", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
     if (dfd < 0) return -1;
     static u8 dbuf[8192];
     char devpath[64]; devpath[0] = 0;
+#ifdef RK_PROFILE_N3_0900
+    char devnum_path[160] = {0};
+    u32 address = 0;
+#endif
     for (;;) {
         s64 n = sys_getdents64((int)dfd, dbuf, sizeof(dbuf));
         if (n <= 0) break;
@@ -361,6 +384,11 @@ static int usb_open(void)
             scpy(p, "/sys/bus/usb/devices/"); scat(p, name); scat(p, "/devnum");
             if (read_sys_str(p, t, sizeof(t))) continue;
             u32 dev = parse_u32(t, NULL);
+#ifdef RK_PROFILE_N3_0900
+            if (!dev || (n3_devnum && (dev != n3_devnum || !streq(p, n3_devnum_path)))) continue;
+            scpy(devnum_path, p);
+            address = dev;
+#endif
             char b3[4], d3[4]; fmt3(b3, bus); fmt3(d3, dev);
             scpy(devpath, "/dev/bus/usb/"); scat(devpath, b3); scat(devpath, "/"); scat(devpath, d3);
             break;
@@ -373,6 +401,12 @@ static int usb_open(void)
     if (fd < 0) return -1;
     u32 iface = IFACE_BULK10;
     if (sys_ioctl((int)fd, USBDEVFS_CLAIMINTERFACE, &iface) < 0) { sys_close((int)fd); return -1; }
+#ifdef RK_PROFILE_N3_0900
+    if (!n3_devnum) {
+        scpy(n3_devnum_path, devnum_path);
+        n3_devnum = address;
+    }
+#endif
     /* A daemon that died with a capture on the wire leaves the hook blocked mid-send: read out
      * whatever it still has queued (up to ~3 s) so the next request starts clean. */
     static u8 flush_buf[65536];
@@ -457,7 +491,11 @@ static int s2_ensure(void)
 #define MODE_ANALOG   1u
 #define MODE_SCANNING 2u
 
+#ifdef RK_PROFILE_N3_0900
+#define RK_VOLATILE_IPC "/tmp/raven/run/raven-analog"
+#else
 #define RK_VOLATILE_IPC "/dev/raven-analog"
+#endif
 static char g_ipc_dir[160] = RK_VOLATILE_IPC;
 static int  g_band4_expanded;              /* from <ipc>/band4 written by bringup */
 
@@ -1010,6 +1048,23 @@ static u8 g_decode_stack[DECODE_WORKERS_MAX][256 * 1024] __attribute__((aligned(
  * decode in the demod thread (the old path, for A/B). */
 static int g_decode_thread = 2;
 
+#ifdef RK_PROFILE_N3_0900
+/* Adapted from kilrah, raven-analog/raven#20. The N3 ring holds only 4 ms, so let the reader preempt the
+ * demodulator and decode workers. A denied request is nonfatal. */
+#define SYS_sched_setscheduler 119
+#define SCHED_FIFO 1
+static int g_rt_prio = 1;
+static int g_rt_ok;
+static void rt_self(int reader)
+{
+    if (!g_rt_prio) return;
+    int prio = g_rt_prio + reader;
+    struct { int sched_priority; } sp = { prio > 10 ? 10 : prio };
+    if (sc6(SYS_sched_setscheduler, 0, SCHED_FIFO, (u64)&sp, 0, 0, 0) == 0)
+        __atomic_fetch_add(&g_rt_ok, 1, __ATOMIC_RELAXED);
+}
+
+#endif
 static void nap_us(u32 us)
 {
     struct timespec ts = { 0, (s64)us * 1000 };
@@ -1059,11 +1114,20 @@ static int stream_pause(void)
 #define GAIN_MIN       (-40)
 #define GAIN_MAX       20
 #define GAIN_TABLES    5u
+#ifdef RK_PROFILE_N3_0900
+#define GAIN_STATE_N3  0u             /* N3 0900: direct state poke trips L1C assert 0x232/0x2123; re-hold instead */
+#define GAIN_LOOK      (SAMPLE_RATE / 40u)   /* 25 ms between decisions */
+#define GAIN_SETTLE    (SAMPLE_RATE / 8u)    /* the change on its way: not counted */
+#define GAIN_FAST_SETTLE (SAMPLE_RATE / 64u)
+#define GAIN_SETTLE_N3 (SAMPLE_RATE * 5u / 2u) /* slow changes require a visible re-hold */
+#define GAIN_FAST_SETTLE_N3 (SAMPLE_RATE / 2u)
+#else
 #define GAIN_STATE_G3  0x71248f40u    /* G3 1600 held search's state: 2; 1 opens a new window */
 #define GAIN_STATE_N3  0u             /* N3 0900: direct state poke trips L1C assert 0x232/0x2123; re-hold instead */
 #define GAIN_LOOK      (SAMPLE_RATE / 40u)   /* 25 ms between decisions */
 #define GAIN_SETTLE    (SAMPLE_RATE / 8u)    /* the change on its way: not counted */
 #define GAIN_FAST_SETTLE (SAMPLE_RATE / 64u)
+#endif
 #define GAIN_HOLD      (SAMPLE_RATE / 4u)    /* no turning up this long after a clip */
 #define GAIN_FAST      (SAMPLE_RATE / 1000u) /* clipped samples in a look: turn down now */
 #define GAIN_FAST_DB   9
@@ -1073,10 +1137,15 @@ static int stream_pause(void)
 #define GAIN_FINE_DB   36             /* a level above this gains nothing from more gain */
 #define GAIN_BINS      160
 #define GAIN_BIN0      (-60)          /* bins: dB at a gain of 0 */
+#ifdef RK_PROFILE_N3_0900
+static const u32 g_gain_addr[GAIN_TABLES] = { 0x7127da2cu, 0x7127db68u, 0x7127dca4u, 0x7127dde0u, 0x7127df1cu };
+static const u32 g_gain_state = GAIN_STATE_N3;
+#else
 static const u32 k_gain_addr_g3[GAIN_TABLES] = { 0x71277468u, 0x712775a4u, 0x712776e0u, 0x7127781cu, 0x71277958u };
 static const u32 k_gain_addr_n3[GAIN_TABLES] = { 0x7127da2cu, 0x7127db68u, 0x7127dca4u, 0x7127dde0u, 0x7127df1cu };
 static const u32 *g_gain_addr = k_gain_addr_g3;
 static u32 g_gain_state = GAIN_STATE_G3;
+#endif
 static const u32 k_gain_a = 0x0aec1900u;            /* .. .. g0 g1 (stock -20, 10) */
 static const u32 k_gain_b[GAIN_TABLES] = { 0x06121e2du, 0x06121e2du, 0x06121e2du, 0x06121e28u, 0x06121e2du };
 static int g_gain_ok;                 /* the tables are this firmware's */
@@ -1087,7 +1156,7 @@ static int g_gain_now = GAIN_NONE;    /* what the tables hold */
 static u32 g_gain_changes, g_gain_fast;
 static struct {
     u32 ms[GAIN_BINS];                /* samples / 16 at each level, decayed 1/40 a look */
-    u32 seen, clipped, settle, hold, lost, out;
+    u32 seen, clipped, settle, slow_settle, hold, lost, out;
 } G;
 static u32 g_gain_level_cdb;          /* last block level, 0.1 dB */
 
@@ -1136,6 +1205,14 @@ static int gain_frame(u32 code, u32 ns, int now)
     if (now == GAIN_NONE || !ns) return now;
     if (G.hold) G.hold = G.hold > ns ? G.hold - ns : 0u;
     if (G.settle) { G.settle = G.settle > ns ? G.settle - ns : 0u; return now; }
+#ifdef RK_PROFILE_N3_0900
+    /* A long N3 cooldown suppresses hunting, but a new overload must still cut gain. */
+    if (G.slow_settle) {
+        G.slow_settle = G.slow_settle > ns ? G.slow_settle - ns : 0u;
+        if (code < GAIN_CLIP_CODE || now <= GAIN_MIN) { G.clipped = 0; return now; }
+        if (G.clipped + ns < GAIN_FAST) { G.clipped += ns; return now; }
+    }
+#endif
     int db = (int)((code * 376u + 500u) / 1000u);            /* the carrier's level, dB */
     int b = db - now - GAIN_BIN0 + (code >= GAIN_CLIP_CODE ? 12 : 0);  /* clipped: over by an unknown amount */
     b = b < 0 ? 0 : b >= GAIN_BINS ? GAIN_BINS - 1 : b;
@@ -1144,7 +1221,12 @@ static int gain_frame(u32 code, u32 ns, int now)
     if (code >= GAIN_CLIP_CODE && (G.clipped += ns) >= GAIN_FAST && now > GAIN_MIN) {
         for (u32 i = 0; i < GAIN_BINS; i++) G.ms[i] >>= 1;
         G.seen = G.out = G.clipped = 0;
+#ifdef RK_PROFILE_N3_0900
+        G.slow_settle = 0;
+        G.settle = g_gain_state ? GAIN_FAST_SETTLE : GAIN_FAST_SETTLE_N3;
+#else
         G.settle = GAIN_FAST_SETTLE;
+#endif
         G.hold = GAIN_HOLD;
         g_gain_fast++;
         return gain_clamp(now - GAIN_FAST_DB);
@@ -1162,12 +1244,25 @@ static int gain_frame(u32 code, u32 ns, int now)
     if (total) {
         int top_db = top + GAIN_BIN0;                         /* at a gain of 0 */
         int aim = gain_clamp(GAIN_HIGH_DB - GAIN_ROOM_DB - top_db);
+#ifdef RK_PROFILE_N3_0900
+        int fine_db = g_gain_state ? GAIN_FINE_DB : 44;
+        int down = g_gain_state ? 4 : 8, up = g_gain_state ? 6 : 10;
+        if (aim <= now - down) to = aim;
+        else if (aim >= now + up && !G.hold && top_db + now < fine_db) to = aim;
+    }
+    for (u32 i = 0; i < GAIN_BINS; i++) G.ms[i] -= G.ms[i] / 40u;   /* 1 s memory */
+    if (to != now) {
+        if (g_gain_state) G.settle = GAIN_SETTLE;
+        else G.slow_settle = GAIN_SETTLE_N3;
+    }
+#else
         int fine_db = g_gain_state ? GAIN_FINE_DB : 48;       /* N3 (2 chains): +3..4 dB SNR up to ~56 dB */
         if (aim <= now - 4) to = aim;                          /* too close to the clip */
         else if (aim >= now + 6 && !G.hold && top_db + now < fine_db) to = aim;  /* weak */
     }
     for (u32 i = 0; i < GAIN_BINS; i++) G.ms[i] -= G.ms[i] / 40u;   /* 1 s memory */
     if (to != now) G.settle = GAIN_SETTLE;
+#endif
     return to;
 }
 
@@ -1188,6 +1283,9 @@ static int gain_check_set(const u32 *addrs)
 
 static int gain_check(void)
 {
+#ifdef RK_PROFILE_N3_0900
+    return gain_check_set(g_gain_addr);
+#else
     if (gain_check_set(k_gain_addr_g3)) {
         g_gain_addr = k_gain_addr_g3;
         g_gain_state = GAIN_STATE_G3;
@@ -1199,6 +1297,7 @@ static int gain_check(void)
         return 1;
     }
     return 0;
+#endif
 }
 
 /* Main thread, idle: write gain db now (GAIN_NONE: stock). */
@@ -1307,8 +1406,14 @@ static int stream_request(struct cap_reader *reader, u32 req_no, int *next)
         st_rel(&g_stream_reject, hdr.status);
         return 1;
     }
+#ifdef RK_PROFILE_N3_0900
+    if (ld_acq(&g_stream_reject)) st_rel(&g_stream_reject, 0);
+    /* Reset the retry count only after receiving valid, nonempty FM data. */
+    int recovering = ld_acq(&g_quad_retries) != 0u;
+#else
     if (ld_acq(&g_stream_reject)) st_rel(&g_stream_reject, 0);   /* streaming: no refusal to show */
 
+#endif
     int wrong_format = 0;
     for (u32 at = 0; at < hdr.len; at += bytes) {
         /* Keep the same prefetch lead as the baseline even in a longer window.
@@ -1335,6 +1440,12 @@ static int stream_request(struct cap_reader *reader, u32 req_no, int *next)
         if (!ns) count_work(&g_rx_empty, 1u);
         if ((info & 0xffu) != RK_FMT_FM_S8) wrong_format = 1;
         if (wrong_format) continue;
+#ifdef RK_PROFILE_N3_0900
+        if (recovering && ns) {
+            st_rel(&g_quad_retries, 0);
+            recovering = 0;
+        }
+#endif
         if (g_bench && ns && ((info >> 8) & 0xffu) == 1u) {
             u64 samples = __atomic_load_n(&g_bench_usb_samples, __ATOMIC_RELAXED);
             __atomic_store_n(&g_bench_usb_samples, samples + ns, __ATOMIC_RELAXED);
@@ -1375,6 +1486,9 @@ static int stream_request(struct cap_reader *reader, u32 req_no, int *next)
 
 static void reader_main(void)
 {
+#ifdef RK_PROFILE_N3_0900
+    rt_self(1);
+#endif
     u32 req_no = 0;
     while (!g_quit) {
         if (!ldi(&g_stream_want) || g_usb < 0) { sti(&g_reader_busy, 0); nap_us(2000); continue; }
@@ -1635,6 +1749,9 @@ static void rec_block(const u32 *h, const u8 *data, u32 ns)
 
 static void demod_main(void)
 {
+#ifdef RK_PROFILE_N3_0900
+    rt_self(0);
+#endif
     u64 next_abs = 0;
     u32 cur_req = 0, rd = g_sr;
     int pend_begin = 1;
@@ -1784,6 +1901,9 @@ static void lq_wake(uint32_t *word)
 static uint64_t decoder_clock_us(void) { return (uint64_t)now_us(); }   /* u64 is not uint64_t */
 static void decode_main(void)
 {
+#ifdef RK_PROFILE_N3_0900
+    rt_self(0);
+#endif
     rk_cvbs_decode_worker(&g_quit);
 }
 
@@ -1863,6 +1983,75 @@ static u32 hook_caps(void)
     return info[2] >> 8;
 }
 
+#ifdef RK_PROFILE_N3_0900
+/* N3 0900 receive tables. Main thread only, while the stream is paused. */
+static int g_n3_4chain_cfg = 1;
+static int g_n3_4chain_active;
+static u32 g_rx_chain_mask = 0x0cu;
+
+static int n3_read_words(u32 addr, u32 count, u32 *w)
+{
+    struct odji_rsp rsp;
+    u32 bytes = count * sizeof(*w);
+    return s2_cmd(CMD_R32, addr, count, 0, 0, NULL, 0, &rsp, w, bytes, 1000) != 0 ||
+           rsp.status || rsp.len != bytes ? -1 : 0;
+}
+
+static int n3_read_config(u32 *w, u32 count)
+{
+    static int warned;
+    if (n3_read_words(N3_RX_BASE, count, w) != 0) return -1;
+    if (n3_rx_signature(w)) return 0;
+    if (!warned) out_str("n3 4-chain: unexpected r9 sig\n");
+    warned = 1;
+    return -1;
+}
+
+static int n3_write_config(const u32 *restore)
+{
+    u32 pairs[5][2];
+    struct odji_rsp rsp;
+    n3_rx_batch(pairs, restore);
+    return s2_cmd(CMD_W32_BATCH, 5, 0, 0, 0, pairs, sizeof pairs, &rsp, NULL, 0, 1000) != 0 ||
+           rsp.status != 5u || rsp.len ? -1 : 0;
+}
+
+static int n3_4chain_apply(void)
+{
+    if (g_gain_state || !g_n3_4chain_cfg) return 0;
+    u32 w[14];
+    if (n3_read_config(w, 14) != 0) return -1;
+    if (!n3_rx_matches(w, n3_rx_quad)) {
+        g_n3_4chain_active = 0;
+        if (n3_write_config(NULL) != 0 || n3_read_config(w, 2) != 0 || w[0] != n3_rx_quad[0])
+            return -1;
+    }
+    g_n3_4chain_active = 1;
+    return 0;
+}
+
+static void n3_probe_rx_chains(void)
+{
+    if (g_gain_state) return;
+    u32 mask = 0;
+    for (u32 i = 0; i < 4; ++i) {
+        u32 state;
+        if (n3_read_words(N3_RXDFE(i) + 4u, 1, &state) != 0) return;
+        if (state == 1u) mask |= 1u << i;
+    }
+    if (mask) g_rx_chain_mask = mask;
+}
+
+/* Gate B: tell the hook to re-park the analog tune every block so the stock re-acquisition
+ * cannot steal the shared receiver. Armed right after a tune (the hook snapshots the analog
+ * slot values then); disarmed before going digital. Off unless <ipc>/gateb is set, and the
+ * hook only arms when it has the board's slot config (CMD_SET_CFG). */
+static int gateb_set(u32 on)
+{
+    if (!g_gateb_cfg) return 0;
+    struct odji_rsp rsp; u32 rb = 0;
+    return s2_cmd(CMD_GATEB, on ? 1u : 0u, 0, 0, 0, NULL, 0, &rsp, &rb, 4, 1000) != 0 || rsp.status ? -1 : 0;
+#else
 /* Gate B: tell the hook to re-park the analog tune every block so the stock re-acquisition
  * cannot steal the shared receiver. Armed right after a tune (the hook snapshots the analog
  * slot values then); disarmed before going digital. Off unless <ipc>/gateb is set, and the
@@ -1872,6 +2061,7 @@ static void gateb_set(u32 on)
     if (!g_gateb_cfg) return;
     struct odji_rsp rsp; u32 rb = 0;
     (void)s2_cmd(CMD_GATEB, on ? 1u : 0u, 0, 0, 0, NULL, 0, &rsp, &rb, 4, 1000);
+#endif
 }
 
 /* Hold the O4 search while our gain control sets the gain, or on a firmware whose gain table
@@ -1883,6 +2073,26 @@ static int search_hold_wanted(void)
     return g_gain_ok ? (g_gain_mode != 0) : 1;
 }
 
+#ifdef RK_PROFILE_N3_0900
+static int search_hold_set(u32 on)
+{
+    if (on && !search_hold_wanted()) on = 0;
+    if (!on && !ldi(&g_search_held) && !g_search_hold_cfg) return 0;
+    struct odji_rsp rsp; u8 rb = 0;
+    /* the hook waits for the tune and then two receive windows: up to ~1.04 s */
+    int r = s2_cmd(CMD_SEARCH_HOLD, on ? 1u : 0u, 0, 0, 0, NULL, 0, &rsp, &rb, 1, 2000);
+    sti(&g_search_held, on && r == 0 && rsp.status == 0u ? 1 : 0);
+    return r != 0 || rsp.status ? -1 : 0;
+}
+
+static int g_dc_slow_active;
+static void dc_cal_set(u32 slow)
+{
+    if (!g_dc_slow_cfg && slow) return;
+    struct odji_rsp rsp; u8 rb = 0;
+    int r = s2_cmd(CMD_DC_CAL, slow ? 1u : 0u, 0, 0, 0, NULL, 0, &rsp, &rb, 1, 1000);
+    if (r == 0 && rsp.status == 0u) g_dc_slow_active = rb != 0u ? 1 : 0;
+#else
 static void search_hold_set(u32 on)
 {
     if (on && !search_hold_wanted()) on = 0;
@@ -1898,6 +2108,7 @@ static void dc_cal_set(u32 slow)
     if (!g_dc_slow_cfg && slow) return;
     struct odji_rsp rsp; u8 rb = 0;
     (void)s2_cmd(CMD_DC_CAL, slow ? 1u : 0u, 0, 0, 0, NULL, 0, &rsp, &rb, 1, 1000);
+#endif
 }
 
 static int tune_to(u32 mhz)
@@ -1917,6 +2128,59 @@ static int tune_to(u32 mhz)
      * the lock. G3 keeps its post-tune order (the gain write there opens the held window). */
     if (!g_gain_ok) g_gain_ok = gain_check();
     sti(&g_search_hold_cap, (hook_caps() & RK_FM_CAP_SEARCH_HOLD) != 0u);
+#ifdef RK_PROFILE_N3_0900
+    if (g_gain_ok && !g_gain_state && search_hold_set(1) != 0) return -9;
+    if (s2_cmd(CMD_TUNE_5G, nf, 0, 0, 0, NULL, 0, &rsp, res, sizeof(res), 3000) != 0) return -4;
+    if (rsp.status != 0) return -5;
+    /* Stock acquisition can restore 20 MHz during the tune. Check the N3 slot
+     * readback immediately before Gate B snapshots the three channel words. */
+    if (!g_gain_state && (s2_cmd(CMD_SET_BW, bw, 0, 0, 0, NULL, 0, &rsp, &rb, 4, 3000) != 0 ||
+                          rsp.status || rsp.len != sizeof(rb) || ((rb >> 16) & 0xffu) != bw)) return -3;
+    /* Enable N3 4-chain only after bw=4 readback is confirmed; never live-shrink 4->2
+     * mid-session (shrinking rx_ant_cnt while RXDFE0/1 are active stalls L1C after ~60 ms). */
+    if (!g_gain_state && g_n3_4chain_cfg) (void)n3_4chain_apply();
+    if (gateb_set(1) != 0 && !g_gain_state) return -7;
+    dc_cal_set(1);
+    if (!g_gain_ok) g_gain_ok = gain_check();
+    sti(&g_search_hold_cap, (hook_caps() & RK_FM_CAP_SEARCH_HOLD) != 0u);
+    gain_reset_loop();
+    int g0 = gain_initial();
+    if (!g_gain_state) {
+        if (g_gain_ok) {
+            if (gain_write_idle(g0) != 0) return -8;
+            sti(&g_gain_want, g0);
+        }
+        /* TUNE_5G can leave the search held without settling. A fresh hold
+         * latches bandwidth and gain together in new receive windows. */
+        if (ldi(&g_search_held) && search_hold_set(0) != 0) return -9;
+        if (search_hold_set(1) != 0) return -9;
+        n3_probe_rx_chains();
+    } else {
+        g_rx_chain_mask = 0x0fu;
+        search_hold_set(1);
+        if (g_gain_ok && gain_write_idle(g0) == 0) sti(&g_gain_want, g0);
+    }
+    S.freq_mhz = mhz;
+    S.nf = nf;
+    S.lock_ms = res[1];
+    S.mode = MODE_ANALOG;
+    reset_video();
+    return 0;
+}
+
+/* Main thread only, with the reader idle. Keep the refusal count until a
+ * fresh user tune or a successful stream, even if the re-tune fails. */
+static int quad_retry_tune(void)
+{
+    u32 retries = ld_acq(&g_quad_retries);
+    u32 rej = ld_acq(&g_stream_reject);
+    u32 mhz = S.freq_mhz;
+    if (g_gain_state || !retries || !mhz || (rej & 0xff0000ffu) != RK_FM_STATUS_LAYOUT) return 0;
+    u32 why = (rej >> 8) & 0xffu, obs = (rej >> 16) & 0xfu;
+    if (obs == 2u && (retries % 2u) == 0u) return 0;
+    cap_log("quad retry: re-tuning to latch bw=4 and gain, reason", why);
+    return tune_to(mhz);
+#else
     if (g_gain_ok && !g_gain_state) search_hold_set(1);
     if (s2_cmd(CMD_TUNE_5G, nf, 0, 0, 0, NULL, 0, &rsp, res, sizeof(res), 3000) != 0) return -4;
     if (rsp.status != 0) return -5;
@@ -1940,6 +2204,7 @@ static int tune_to(u32 mhz)
     }
     reset_video();
     return 0;
+#endif
 }
 
 static void render_canvas(void);
@@ -2604,6 +2869,20 @@ static char *p_s2prof(char *p)
     return p;
 }
 
+#ifdef RK_PROFILE_N3_0900
+static char *rx_chain_status(char *p)
+{
+    u32 mask = g_gain_state ? 0x0fu : g_rx_chain_mask;
+    p = p_str(p, "\nquad4_cfg="); p = p_u64(p, g_n3_4chain_cfg);
+    p = p_str(p, "\nquad4_active="); p = p_u64(p, g_n3_4chain_active);
+    p = p_str(p, "\nrx_chains="); p = p_u64(p, __builtin_popcount(mask));
+    p = p_str(p, "\nrx_chain_mask=0x0");
+    *p++ = "0123456789abcdef"[mask & 15u];
+    *p = 0;
+    return p;
+}
+
+#endif
 static void write_status(void)
 {
     static u32 last_published, last_submitted, last_windows, last_prefetches;
@@ -2611,10 +2890,18 @@ static void write_status(void)
     static u32 last_blocks, last_fields, last_drops, last_resync, last_rx_away, last_gap_overrun;
     static u32 last_gap_away, last_gap_other, last_shed, last_req_err, last_skipped;
     /* Each scan entry can use five frequency digits, a signed 16-bit level and separators. */
+#ifdef RK_PROFILE_N3_0900
+    char buf[4096 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
+    p = p_str(p, "mode="); p = p_str(p, S.mode == MODE_ANALOG ? "analog" : (S.mode == MODE_SCANNING ? "scanning" : "digital"));
+    p = p_str(p, "\ndemod=");
+    p = p_str(p, ldi(&g_quad_failed) ? "unavailable" : "quadversity");
+    p = rx_chain_status(p);
+#else
     char buf[3072 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
     p = p_str(p, "mode="); p = p_str(p, S.mode == MODE_ANALOG ? "analog" : (S.mode == MODE_SCANNING ? "scanning" : "digital"));
     p = p_str(p, "\ndemod=");
     p = p_str(p, ldi(&g_quad_failed) ? "unavailable" : "quadversity");
+#endif
     /* CP Fusion retries a probe refusal: show the last one's detail and the refused window */
     p = p_str(p, "\nquad_retries="); p = p_u64(p, ld_acq(&g_quad_retries));
     if ((ld_acq(&g_stream_reject) & 0xff0000ffu) == RK_FM_STATUS_LAYOUT) {
@@ -2731,6 +3018,7 @@ static void write_status(void)
     p = p_str(p, "\nst_fmt="); p = p_u64(p, RK_FMT_FM_S8);
     p = p_str(p, "\nst_reject="); p = p_u64(p, ld_acq(&g_stream_reject));
     p = p_str(p, "\nrx_fence="); p = p_u64(p, g_fence_drop);
+    p = p_str(p, "\nstd_mode="); p = p_u64(p, S.std_mode);
     p = p_str(p, "\nstandard="); p = p_u64(p, S.std);                          /* #21: 0 none, 1 NTSC, 2 PAL */
     {   /* Prep and demod stages, each expressed as a percentage of one core. */
         uint64_t pf[RK_CVBS_PROF_COUNT], hz = 0;
@@ -2751,6 +3039,10 @@ static void write_status(void)
             p = p_u64(p, wk[i] * 100u / hz);
         }
         p = p_str(p, "\ndecode_thread="); p = p_u64(p, (u64)g_decode_thread);
+#ifdef RK_PROFILE_N3_0900
+        p = p_str(p, "\nrt_prio="); p = p_u64(p, (u64)g_rt_prio);
+        p = p_str(p, "\nrt_threads="); p = p_u64(p, (u64)__atomic_load_n(&g_rt_ok, __ATOMIC_RELAXED));
+#endif
         p = p_str(p, "\ncvbs_acc="); p = p_u64(p, (u64)rk_cvbs_acc());
         p = p_str(p, "\npicture="); p = p_str(p, rk_cvbs_picture() == 0 ? "sharp" : rk_cvbs_picture() == 2 ? "rescue" : "auto");
         p = p_str(p, "\npq_level="); p = p_u64(p, (u64)rk_cvbs_pq_level());
@@ -2767,6 +3059,63 @@ static void write_status(void)
     p = p_str(p, "\n");
     char path[200]; scpy(path, g_ipc_dir); scat(path, "/analog.status");
     write_file_atomic(path, buf, (size_t)(p - buf));
+#ifdef RK_PROFILE_N3_0900
+    scpy(path, g_ipc_dir); scat(path, "/status");
+    write_file_atomic(path, buf, (size_t)(p - buf));
+    if (g_bench) write_bench_status();
+}
+
+/* ------------------------------------------------------------------ on-goggle command file */
+static void n3_cp_rx_status(void)
+{
+    char buf[128], *p;
+    u32 w[4];
+    for (u32 i = 0; i < 4; ++i) {
+        p = p_str(buf, "cp-status: RXDFE"); p = p_u64(p, i);
+        if (n3_read_words(N3_RXDFE(i), 4, w) == 0) {
+            p = p_str(p, " state="); p = p_u64(p, w[1]);
+            p = p_str(p, " ticks="); p = p_u64(p, w[2]);
+        } else p = p_str(p, " read failed");
+        p_str(p, "\n"); out_str(buf);
+    }
+    p = p_str(buf, "cp-status: L1C_GAIN_WORDS");
+    if (n3_read_words(N3_GAIN_WORDS, 4, w) == 0) {
+        for (u32 i = 0; i < 4; ++i) {
+            p = p_str(p, " 0x"); p = p_hex4(p, w[i] >> 16); p = p_hex4(p, w[i]);
+        }
+    } else p = p_str(p, " read failed");
+    p_str(p, "\n"); out_str(buf);
+    for (u32 s = 0; s < 4; ++s) {
+        p = p_str(buf, "cp-status: N3_DC_CAL s"); p = p_u64(p, s);
+        if (s == 0u) { p = p_str(p, " active="); p = p_u64(p, (u64)g_dc_slow_active); }
+        for (u32 a = 0; a < 4; ++a) {
+            u32 v = 0;
+            if (n3_read_words(0x731d1b38u + (s * 4u + a) * 0x1cu, 1, &v) == 0) {
+                p = p_str(p, " 0x"); p = p_hex4(p, v >> 16); p = p_hex4(p, v);
+            } else {
+                p = p_str(p, " err");
+            }
+        }
+        p_str(p, "\n"); out_str(buf);
+    }
+}
+
+static void user_tune(u32 mhz)
+{
+    g_tune_error = tune_to(mhz);
+    if (!g_tune_error) {
+        st_rel(&g_quad_retries, 0);
+        st_rel(&g_stream_reject, 0);
+        __atomic_store_n(&g_quad_retry_at, 0u, __ATOMIC_RELEASE);
+    }
+}
+
+/* Vocabulary (OpenDJI analog-menu compatible subset):
+ *   set-mode analog [band X ch N] freq F | set-mode digital | search common | search all
+ *   set-color 0|1 | live on|off
+ *   set-gain auto|stock|<dB> | set-search-hold 0|1 | set-fast-gain 0|1 | set-dc-cal 0|1 |
+ *   set-4chain 0|1 | set-picture auto|sharp|rescue */
+#else
     if (g_bench) write_bench_status();
 }
 
@@ -2776,6 +3125,7 @@ static void write_status(void)
  *   set-color 0|1 | live on|off
  *   set-gain auto|stock|<dB> | set-search-hold 0|1 | set-fast-gain 0|1 | set-dc-cal 0|1 |
  *   set-picture auto|sharp|rescue */
+#endif
 static void handle_line_cmd(const char *line)
 {
     if (streq(line, "cp-status")) {
@@ -2805,6 +3155,10 @@ static void handle_line_cmd(const char *line)
             p = p_str(b, "cp-status: job "); p = p_str(p, jn[i]); p = p_str(p, " 0x");
             p = p_hex4(p, job[i] >> 16); p = p_hex4(p, job[i] & 0xffffu); p = p_str(p, "\n"); *p = 0; out_str(b);
         }
+#ifdef RK_PROFILE_N3_0900
+        p = p_str(b, "cp-status: job ring_n "); p = p_u64(p, job[5]);
+        p = p_str(p, " stride "); p = p_u64(p, job[8]); p = p_str(p, "\n"); *p = 0; out_str(b);
+#endif
         for (int i = 0; i < RK_CP_D_N; i++) {
             p = p_str(b, "cp-status: "); p = p_str(p, names[i]); p = p_str(p, " ");
             p = p_s64(p, diag[i]); p = p_str(p, "\n"); *p = 0; out_str(b);
@@ -2820,8 +3174,13 @@ static void handle_line_cmd(const char *line)
             p = p_str(p, " RASR 0x"); p = p_hex4(p, mpu[5 + 2 * r] >> 16); p = p_hex4(p, mpu[5 + 2 * r] & 0xffffu);
             p = p_str(p, "\n"); *p = 0; out_str(b);
         }
+#ifdef RK_PROFILE_N3_0900
+        if (!g_gain_state) n3_cp_rx_status();
+        /* Keep cp-status read-only. Enumerating AP regions would write RNR. */
+#else
         /* the AP's own map: RNR selects, RBAR/RASR read it (the stream is paused, so the hook's
          * cache code is not using RNR); RNR back to 12 as the hook leaves it */
+#endif
         u32 ctrl[2];
         if (s2_cmd(CMD_R32, 0xe000ed94u, 1, 0, 0, NULL, 0, &rsp, ctrl, 4, 2000) == 0 && !rsp.status &&
             s2_cmd(CMD_R32, 0xe000ed14u, 1, 0, 0, NULL, 0, &rsp, ctrl + 1, 4, 2000) == 0 && !rsp.status) {
@@ -2829,6 +3188,21 @@ static void handle_line_cmd(const char *line)
             p = p_str(p, " CCR 0x"); p = p_hex4(p, ctrl[1] >> 16); p = p_hex4(p, ctrl[1] & 0xffffu);
             p = p_str(p, "\n"); *p = 0; out_str(b);
         }
+#ifdef RK_PROFILE_N3_0900
+        reset_video();
+        return;
+    }
+    if (streq(line, "set-4chain 0") || streq(line, "set-4chain 1")) {
+        if (g_gain_state) return;
+        int want = streq(line, "set-4chain 1");
+        g_n3_4chain_cfg = want;
+        if (want && !g_n3_4chain_active && S.mode == MODE_ANALOG && S.freq_mhz) {
+            user_tune(S.freq_mhz);
+        } else if (!want && g_n3_4chain_active) {
+            out_str("n3 4-chain: saved off; 2-chain takes effect on restart\n");
+        }
+    } else if (starts_with(line, "set-gain ")) {
+#else
         for (u32 r = 0; r < 16; r++) {
             u32 kv[2] = { 0xe000ed98u, r }, rr[2];
             if (s2_cmd(CMD_W32_BATCH, 1, 0, 0, 0, kv, 8, &rsp, NULL, 0, 1000) != 0 || rsp.status != 1 ||
@@ -2849,6 +3223,7 @@ static void handle_line_cmd(const char *line)
         return;
     }
     if (starts_with(line, "set-gain ")) {
+#endif
         /* set-gain auto | stock | <dB -40..20> */
         const char *a = line + 9;
         int db = GAIN_NONE;
@@ -2877,11 +3252,18 @@ static void handle_line_cmd(const char *line)
         const char *f = line;
         u32 mhz = 0;
         for (; *f; f++) if (starts_with(f, "freq ")) { mhz = parse_u32(f + 5, NULL); break; }
+#ifdef RK_PROFILE_N3_0900
+        user_tune(mhz);
+        if (!g_tune_error) S.live = 1;
+    } else if (starts_with(line, "set-mode digital")) {
+        g_tune_error = go_digital();
+#else
         g_tune_error = tune_to(mhz);
         if (!g_tune_error) S.live = 1;
     } else if (starts_with(line, "set-mode digital")) {
         g_tune_error = 0;
         go_digital();
+#endif
     } else if (starts_with(line, "search")) {
         static u16 list[MAX_SCAN];
         int all = starts_with(line, "search all");
@@ -2909,7 +3291,20 @@ static void handle_line_cmd(const char *line)
         if (S.mode == MODE_ANALOG) search_hold_set((u32)g_search_hold_cfg);
     } else if (starts_with(line, "set-dc-cal ")) {
         g_dc_slow_cfg = parse_u32(line + 11, NULL) ? 1 : 0;
+#ifdef RK_PROFILE_N3_0900
+        if (S.mode == MODE_ANALOG) {
+            if (pause_video() == 0) {
+                dc_cal_set((u32)g_dc_slow_cfg);
+                if (!g_gain_state && ldi(&g_search_held)) {
+                    (void)search_hold_set(0);
+                    (void)search_hold_set(1);
+                }
+                reset_video();
+            }
+        }
+#else
         if (S.mode == MODE_ANALOG) dc_cal_set((u32)g_dc_slow_cfg);
+#endif
     } else if (starts_with(line, "set-color ")) {
         S.color = parse_u32(line + 10, NULL) ? 1u : 0u;
     } else if (starts_with(line, "live on")) {
@@ -3067,6 +3462,15 @@ static void load_config_files(void)
         g_decode_thread = (int)(k > DECODE_WORKERS_MAX ? DECODE_WORKERS_MAX : k);
     }
     /* colour: 1 (default) ACC + phase colour killer + NTSC setup, 0 the old colour path */
+#ifdef RK_PROFILE_N3_0900
+    scpy(path, g_ipc_dir); scat(path, "/rt_prio");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) {
+        t[n] = 0;
+        u32 k = parse_u32(t, NULL);
+        g_rt_prio = (int)(k > 10u ? 10u : k);
+    }
+#endif
     scpy(path, g_ipc_dir); scat(path, "/cvbs_acc");
     n = read_file(path, t, sizeof(t) - 1);
     if (n > 0) { t[n] = 0; rk_cvbs_set_acc(parse_u32(t, NULL) != 0); }
@@ -3093,7 +3497,12 @@ static void usage(void)
 {
     out_str("rk_analogd " RK_VERSION " - Raven receiver daemon (receive-only)\n"
             "  rk_analogd [--ipc DIR] [--freq MHZ] [--live] [--band4]\n"
+#ifdef RK_PROFILE_N3_0900
+            "  DIR holds l1c.cfg, band4, analog.cmd, analog.status, scan-results.txt, sdr-canvas.bin\n"
+            "  DIR/rt_prio sets FIFO priority (0 off, 1 default, 10 max). analog.status reports rt_prio and rt_threads.\n");
+#else
             "  DIR holds l1c.cfg, band4, analog.cmd, analog.status, scan-results.txt, sdr-canvas.bin\n");
+#endif
 }
 
 /* SIGTERM/SIGINT: finish the capture on the wire before exiting. */
@@ -3106,8 +3515,12 @@ int c_main(int argc, char **argv)
     int canvas_fd = -1;
     for (int i = 1; i < argc; i++) {
         if (streq(argv[i], "--ipc") && i + 1 < argc) {
+#ifdef RK_PROFILE_N3_0900
+            if (!streq(argv[++i], RK_VOLATILE_IPC)) return 2;
+#else
             if (slen(argv[i + 1]) >= sizeof(g_ipc_dir)) return 2;
             scpy(g_ipc_dir, argv[++i]);
+#endif
         }
         else if (streq(argv[i], "--help")) { usage(); return 0; }
         else if (streq(argv[i], "--freq") && i + 1 < argc) { start_freq = parse_u32(argv[++i], NULL); }
@@ -3117,6 +3530,9 @@ int c_main(int argc, char **argv)
         else if (streq(argv[i], "--band4")) { g_band4_expanded = 1; }
         else { usage(); return 1; }
     }
+#ifdef RK_PROFILE_N3_0900
+    /* IPC is fixed for this build. */
+#else
     /* Any absolute directory is accepted: the N3 /dev is a read-only devtmpfs, and the
      * standalone runtime's run root (and /data/local/tmp for a bench run) is on the data
      * partition. The files are ephemeral either way; the absolute-path check and O_NOFOLLOW
@@ -3125,6 +3541,7 @@ int c_main(int argc, char **argv)
         out_str("error: --ipc must be an absolute path\n");
         return 2;
     }
+#endif
     sys_mkdir(g_ipc_dir, 0700);
     {
         s64 dir = sys_open(g_ipc_dir, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW, 0);
@@ -3189,6 +3606,17 @@ int c_main(int argc, char **argv)
             nap_us(stream_live() ? 5000u : 50000u);
         }
         u64 t = now_ms();
+#ifdef RK_PROFILE_N3_0900
+        static u64 next_usb_check;
+        if (t >= next_usb_check) {
+            next_usb_check = t + 1000u;
+            if (n3_usb_lost()) {
+                out_str("N3 USB disconnected or re-enumerated; exiting for stock recovery\n");
+                g_quit = 1;
+                break;
+            }
+        }
+#endif
         if (t - last_cmd_poll >= 100u) { last_cmd_poll = t; poll_cmd_file(); }
         if (S.live && S.mode == MODE_ANALOG && !ldi(&g_reader_busy) && g_usb < 0 && t >= retry_usb_at) {
             retry_usb_at = t + 1000u;
@@ -3198,11 +3626,25 @@ int c_main(int argc, char **argv)
             /* continuous stream: the threads do the work, the main thread draws */
             static u32 seen_seq, rendered_seq;
             static u64 last_render, last_field_ms;
+#ifdef RK_PROFILE_N3_0900
+            int starting = !ldi(&g_stream_want) && !ldi(&g_reader_busy) &&
+                           t >= __atomic_load_n(&g_quad_retry_at, __ATOMIC_ACQUIRE);
+            if (starting && quad_retry_tune() != 0) {
+                __atomic_store_n(&g_quad_retry_at, t + 1000u, __ATOMIC_RELEASE);
+                continue;
+            }
+            /* A successful retry resets the decoder, so initialize it afterwards. */
+            if (!g_demod_init) {
+                fm_cvbs_init(&g_demod, SAMPLE_RATE, (int)S.color); g_demod_init = 1; }
+            if (S.std_mode) apply_std(S.std_mode);
+            if (starting) {
+#else
             if (!g_demod_init) {
                 fm_cvbs_init(&g_demod, SAMPLE_RATE, (int)S.color); g_demod_init = 1; }
             if (S.std_mode) apply_std(S.std_mode);
             if (!ldi(&g_stream_want) && !ldi(&g_reader_busy) &&
                 t >= __atomic_load_n(&g_quad_retry_at, __ATOMIC_ACQUIRE)) {
+#endif
                 u32 caps = hook_caps();
                 sti(&g_fast_gain_cap, (caps & RK_FM_CAP_FAST_GAIN) != 0u);
                 sti(&g_search_hold_cap, (caps & RK_FM_CAP_SEARCH_HOLD) != 0u);

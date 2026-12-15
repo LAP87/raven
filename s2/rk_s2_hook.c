@@ -70,10 +70,10 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
  * ticks; 0 disables it. */
 #ifndef RK_STREAM_YIELD_MS
 #if RK_RING_LEN < 0xb4000u
-/* On short-ring profiles (N3: 4 ms vs G3: 6 ms), yield 1 tick every 20 ms (50 Hz) so
- * low-priority stock tasks (wq, logtask, dev_info_db) never starve while raven_sdr runs
- * above noisy background loggers/reporters (ui_rpt @ 0x14, local_cmd @ 0x0e, logtask @ 0x06). */
-#define RK_STREAM_YIELD_MS 20
+/* On short-ring profiles (N3: 4 ms @ stride 2, 2 ms @ stride 4), yield 1 tick every 50 ms
+ * (matching G3) only when ring backlog is low (< 25%) or after a 120 ms hard ceiling, so
+ * low-priority stock tasks never starve without triggering ring overruns in 4-chain mode. */
+#define RK_STREAM_YIELD_MS 50
 #else
 #define RK_STREAM_YIELD_MS 50
 #endif
@@ -348,6 +348,8 @@ RK_COLD static uint32_t set_bw_code(uint32_t bw)
 #define G3_DC_BASE           0x7120ebd4u
 #define G3_DC_STEP           0x1cu
 #define G3_DC_WORDS          8u
+#define N3_DC_BASE           0x731d1b38u   /* 0x731d1b24 + 0x14 (4 slots x 4 antennas, stride 0x1c) */
+#define N3_DC_WORDS          16u
 #define G3_DC_STOCK          0x01000100u
 #define G3_DC_TRACK          0x00000100u
 #define RXDFE_POWER(i)       (0x52041038u + 0x1000u * (i))
@@ -378,7 +380,8 @@ static void wait_active_rx_phase(uint32_t max_ms)
 
 static uint8_t  g_search_held;
 static uint8_t  g_dc_slow;
-static uint32_t g_dc_saved[G3_DC_WORDS];
+static uint32_t g_dc_mask;
+static uint32_t g_dc_saved[N3_DC_WORDS];
 static struct rk_prof_stats g_prof;
 static struct rk_prof_stats_v2 g_prof_v2;
 
@@ -588,26 +591,47 @@ static uint32_t fg_block(uint32_t base, uint32_t ring_base, uint32_t ring_len, u
 
 static uint32_t set_dc_cal(int slow)
 {
-    /* G3-only: the N3 DC-cal register block is not mapped. No-op success. */
-    if (g_cfg.layout == LAYOUT_N3) return ST_OK;
-    if (g_cfg.layout != LAYOUT_G3) return ST_BAD_CFG;
+    uint32_t base, count, min_match;
+    if (g_cfg.layout == LAYOUT_G3) {
+        base = G3_DC_BASE;
+        count = G3_DC_WORDS;
+        min_match = G3_DC_WORDS;
+    } else if (g_cfg.layout == LAYOUT_N3) {
+        /* N3 0900 (za530_lite): L1C2 0x7301d1a0 initializes 4x4 0x1c-byte RXDFE DC-cal entries
+         * at SHARERAM 0x731d1b24 (+0x14 = 0x731d1b38 + i*0x1c) to 0x01000100 (fast 1 ms + slow).
+         * Clearing byte +0x17 -> 0x00000100 disables the 1 ms fast DC estimate (slow-track only). */
+        base = N3_DC_BASE;
+        count = N3_DC_WORDS;
+        min_match = 8u;
+    } else {
+        return ST_BAD_CFG;
+    }
     if (slow) {
         if (!g_dc_slow) {
-            for (uint32_t i = 0; i < G3_DC_WORDS; i++) {
-                uint32_t w = REG32(G3_DC_BASE + i * G3_DC_STEP);
-                if ((w & 0x00ffff00u) != 0x00000100u) return ST_BAD_CFG;
-                g_dc_saved[i] = w;
+            uint32_t mask = 0u, matched = 0u;
+            for (uint32_t i = 0; i < count; i++) {
+                uint32_t w = REG32(base + i * G3_DC_STEP);
+                if ((w & 0x00ffff00u) == 0x00000100u && (w & ~0x01000101u) == 0u) {
+                    g_dc_saved[i] = w;
+                    mask |= 1u << i;
+                    matched++;
+                }
             }
+            if (matched < min_match) return ST_BAD_CFG;
+            g_dc_mask = mask;
         }
-        for (uint32_t i = 0; i < G3_DC_WORDS; i++)
-            REG32(G3_DC_BASE + i * G3_DC_STEP) = G3_DC_TRACK;
+        for (uint32_t i = 0; i < count; i++)
+            if (g_dc_mask & (1u << i))
+                REG32(base + i * G3_DC_STEP) = G3_DC_TRACK;
         DSB();
         g_dc_slow = 1u;
     } else if (g_dc_slow) {
-        for (uint32_t i = 0; i < G3_DC_WORDS; i++)
-            REG32(G3_DC_BASE + i * G3_DC_STEP) = g_dc_saved[i];
+        for (uint32_t i = 0; i < count; i++)
+            if (g_dc_mask & (1u << i))
+                REG32(base + i * G3_DC_STEP) = g_dc_saved[i];
         DSB();
         g_dc_slow = 0u;
+        g_dc_mask = 0u;
     }
     return ST_OK;
 }
@@ -1006,29 +1030,40 @@ static void rk_dma_wait(uint32_t *start)
  * facts: G3 layout only. */
 #define RK_L1C_CAL_MODE(a)   (0x7120eb50u + 2u * 0x70u + (a) * 0x1cu)
 #define RK_L1C_CAL_RESULT(a) (0x73194b30u + (a) * 0x24u)
-#define N3_L1C_CAL_RESULT(a) (0x73195c40u + (a) * 0x24u)
+/* N3 0900 (za530_lite): L1C (0x7103a180) looks up the per-band RXDFE I/Q cal result at
+ * 0x73195a90 + 0x52 + band*0x120 + ant*0x24 + 0x90 = 0x73195b20 + band*0x120 + ant*0x24.
+ * The first three bands (0..2) carry valid 9-word entries (+0x00 mode, +0x04..+0x10 taps
+ * c0..c3, +0x14/+0x18 filter gain, +0x20 valid). 5806 MHz uses band 1 (0x73195c40) and
+ * 5917 MHz uses band 2 (0x73195d60). Band 0 is left untouched: aligning its entries changed
+ * RXDFE0 descriptor +0x1c from c146700c to e146700c (bit 29 set), which T1 showed adds the
+ * water-ripple bands. Leaving band 2 untouched made RXDFE3 keep +0x30 = 0xb503 (IQ lane
+ * one sample late) and produce a 7.68 MHz image. */
+#define N3_L1C_CAL_BASE    0x73195b20u
+#define N3_L1C_CAL_STRIDE  0x120u
+#define N3_L1C_CAL_ANT     0x24u
+#define N3_L1C_CAL_FIRST   1u
+#define N3_L1C_CAL_BANDS   2u
+static void n3_cal_align_entry(uint32_t r)
+{
+    if ((REG32(r) & 0xffu) != 3u || REG32(r + 0x20u) != 1u) return;
+    const int32_t c0 = (int32_t)REG32(r + 0x04u);
+    const int32_t c1 = (int32_t)REG32(r + 0x08u);
+    const int32_t c2 = (int32_t)REG32(r + 0x0cu);
+    const int32_t c3 = (int32_t)REG32(r + 0x10u);
+    const int32_t t3 = c2 + c3;
+    if (c0 < -512 || c0 > 511 || c1 < -512 || c1 > 511 || t3 < -512 || t3 > 511) return;
+    REG32(r)         = (REG32(r) & ~0xffu) | 2u;
+    REG32(r + 0x04u) = 0u;
+    REG32(r + 0x08u) = (uint32_t)c0;
+    REG32(r + 0x0cu) = (uint32_t)c1;
+    REG32(r + 0x10u) = (uint32_t)t3;
+}
 static void rk_cal_align(void)
 {
     if (g_cfg.layout == LAYOUT_N3) {
-        /* N3 0900 (za530_lite): L1C (0x7103a180) reads 5.8 GHz (band 3) cal results directly
-         * from SHARERAM 0x73195c40 + a*0x24 (+0x00 mode, +0x04..+0x10 taps c0..c3, +0x20 valid).
-         * Live-verified 2026-12-13: RXDFE2 was mode 3 while RXDFE3 was mode 2; shifting mode 3 -> 2
-         * with taps (0, c0, c1, c2+c3) flipped RXDFE2 descriptor 0x712136b0 from 0xb503 -> 0xb502. */
-        for (uint32_t i = 0; i < 4u; i++) {
-            const uint32_t r = N3_L1C_CAL_RESULT(i);
-            if ((REG32(r) & 0xffu) != 3u || REG32(r + 0x20u) != 1u) continue;
-            const int32_t c0 = (int32_t)REG32(r + 0x04u);
-            const int32_t c1 = (int32_t)REG32(r + 0x08u);
-            const int32_t c2 = (int32_t)REG32(r + 0x0cu);
-            const int32_t c3 = (int32_t)REG32(r + 0x10u);
-            const int32_t t3 = c2 + c3;
-            if (c0 < -512 || c0 > 511 || c1 < -512 || c1 > 511 || t3 < -512 || t3 > 511) continue;
-            REG32(r)         = (REG32(r) & ~0xffu) | 2u;
-            REG32(r + 0x04u) = 0u;
-            REG32(r + 0x08u) = (uint32_t)c0;
-            REG32(r + 0x0cu) = (uint32_t)c1;
-            REG32(r + 0x10u) = (uint32_t)t3;
-        }
+        for (uint32_t b = N3_L1C_CAL_FIRST; b < N3_L1C_CAL_FIRST + N3_L1C_CAL_BANDS; b++)
+            for (uint32_t a = 0; a < 4u; a++)
+                n3_cal_align_entry(N3_L1C_CAL_BASE + b * N3_L1C_CAL_STRIDE + a * N3_L1C_CAL_ANT);
         DSB();
         return;
     }
@@ -1232,7 +1267,8 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
     }
     uint8_t *out = g_rk_cache_on ? (uint8_t *)(uintptr_t)RK_OUT_CACHED_BASE : rk_stream_scratch();
     const uint32_t span_max = 1024u;   /* one CP job */
-    g_prof_v2.guard_samples = ring_n / 4u;
+    const uint32_t guard = ring_n / (g_cfg.layout == LAYOUT_N3 ? 8u : 4u);
+    g_prof_v2.guard_samples = guard;
     g_prof_v2.flags = 0u;
     uint32_t dma_tick = XTASK_GET_TICK(), wait_start = rk_dwt_cycles();
 #if RK_STREAM_YIELD_MS
@@ -1240,9 +1276,17 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
 #endif
     for (;;) {
 #if RK_STREAM_YIELD_MS
-        if (XTASK_GET_TICK() - yield_tick >= RK_STREAM_YIELD_MS) {
-            VTASK_DELAY(1);
-            yield_tick = XTASK_GET_TICK();
+        {
+            uint32_t y_el = XTASK_GET_TICK() - yield_tick;
+            if (y_el >= RK_STREAM_YIELD_MS) {
+                uint32_t wr_y = REG32(base + 0x5cu);
+                uint32_t gap_y = (wr_y >= ring_base && wr_y < ring_base + ring_len)
+                    ? (((wr_y - ring_base) / sb + ring_n - rd_pos) % ring_n) : 0u;
+                if (g_cfg.layout != LAYOUT_N3 || gap_y < ring_n / 4u || y_el >= 120u) {
+                    VTASK_DELAY(1);
+                    yield_tick = XTASK_GET_TICK();
+                }
+            }
         }
 #endif
         if (b == nblk) break;
@@ -1270,12 +1314,12 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             uint64_t backlog = wnow - rd_abs;
             if (backlog * sb > g_prof.max_backlog_bytes)
                 g_prof.max_backlog_bytes = (uint32_t)(backlog * sb);
-            if (backlog > ring_n * 3u / 4u) {
+            if (backlog > ring_n - guard) {
                 /* behind: the ring is being overwritten under us. Resync cleanly to a fresh
                  * point near the write pointer, drop any in-flight CP chunk so it cannot write
                  * into the restarted block, and flag `skipped` on this block's header instead
                  * of aborting the whole USB request. Cap retries per block so we never loop. */
-                uint64_t to = (wnow - ring_n / 4u) & ~(uint64_t)7u;
+                uint64_t to = (wnow - guard) & ~(uint64_t)7u;
                 if (to >= rd_abs) {
                     if (g_cp.count) {
                         uint64_t drop = 0u;
