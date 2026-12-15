@@ -504,3 +504,164 @@ int main(void)
 '''
     out = _compile_and_run(tmp_path, "beam_lookahead_test", code)
     assert "OK" in out
+
+
+def test_unified_usb_fm_ring_concurrent_80_slots(tmp_path):
+    """Real 2-thread concurrent stress test of the 80-slot (32 USB + 48 FM) zero-copy pool:
+    reader thread swaps USB URB slots into FM ring (with split-URB fallback, bad-packet return,
+    and full-ring drops) while demod/decoder thread holds slots with delayed release + backlog_skip
+    and checks payload integrity before and right before release."""
+    code = r'''
+#include <assert.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define CAP_URBS 32u
+#define SB_N     48u
+#define SB_POOL  (CAP_URBS + SB_N)
+#define SLOT_W   32u
+#define N_BLOCKS 20000u
+
+static uint32_t g_pool[SB_POOL][SLOT_W];
+static uint8_t  g_urb_slot[CAP_URBS];
+static uint8_t  g_free_stack[SB_POOL];
+static uint32_t g_free_n;
+static uint8_t  g_sring_idx[SB_N];
+static uint32_t g_sw, g_sr, g_reclaimed;
+static volatile int g_done;
+static uint64_t g_verified, g_zc, g_copy, g_drop;
+
+static void reclaim(void)
+{
+    uint32_t sr = __atomic_load_n(&g_sr, __ATOMIC_ACQUIRE);
+    while (g_reclaimed != sr) {
+        g_free_stack[g_free_n++] = g_sring_idx[g_reclaimed % SB_N];
+        g_reclaimed++;
+    }
+}
+
+static void fill_slot(uint8_t idx, uint32_t seq)
+{
+    uint32_t *p = g_pool[idx];
+    uint32_t tag = (seq << 8) ^ (uint32_t)idx ^ 0xA55A1234u;
+    for (uint32_t i = 0; i < SLOT_W; i++) p[i] = tag + i * 0x9e3779b9u;
+}
+
+static void verify_slot(uint8_t idx)
+{
+    const uint32_t *p = g_pool[idx];
+    uint32_t tag = p[0];
+    assert(((tag ^ 0xA55A1234u) & 0xffu) == (uint32_t)idx);
+    for (uint32_t i = 1; i < SLOT_W; i++) {
+        assert(p[i] == tag + i * 0x9e3779b9u);
+    }
+}
+
+static void *consumer_fn(void *arg)
+{
+    (void)arg;
+    uint32_t rd = 0, held_rd[8], held_n = 0;
+    uint32_t rng = 0xCAFEBABEu;
+    for (;;) {
+        uint32_t w = __atomic_load_n(&g_sw, __ATOMIC_ACQUIRE);
+        if (rd == w) {
+            if (g_done) break;
+            continue;
+        }
+        rng = rng * 1664525u + 1013904223u;
+        /* Simulate occasional backlog_skip */
+        if (w - rd > 24u) rd = w - 8u;
+        uint32_t cur = rd++;
+        uint8_t idx = g_sring_idx[cur % SB_N];
+        verify_slot(idx);
+        /* Hold up to 6 slots to simulate async decoder workers before advancing g_sr */
+        held_rd[held_n++] = cur;
+        if (held_n >= 6u || (rng & 3u) == 0u) {
+            uint32_t release_to = held_rd[0] + 1u;
+            verify_slot(g_sring_idx[held_rd[0] % SB_N]);
+            g_verified++;
+            memmove(held_rd, held_rd + 1, (held_n - 1u) * sizeof(uint32_t));
+            held_n--;
+            __atomic_store_n(&g_sr, release_to, __ATOMIC_RELEASE);
+        }
+    }
+    /* Drain held slots and advance g_sr to g_sw */
+    for (uint32_t i = 0; i < held_n; i++) {
+        verify_slot(g_sring_idx[held_rd[i] % SB_N]);
+        g_verified++;
+    }
+    __atomic_store_n(&g_sr, __atomic_load_n(&g_sw, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    return NULL;
+}
+
+int main(void)
+{
+    for (uint32_t i = 0; i < CAP_URBS; i++) g_urb_slot[i] = (uint8_t)i;
+    for (uint32_t i = CAP_URBS; i < SB_POOL; i++) g_free_stack[g_free_n++] = (uint8_t)i;
+
+    pthread_t th;
+    assert(pthread_create(&th, NULL, consumer_fn, NULL) == 0);
+
+    uint32_t rng = 0x12345678u;
+    for (uint32_t seq = 1; seq <= N_BLOCKS; seq++) {
+        rng = rng * 1664525u + 1013904223u;
+        reclaim();
+        uint32_t w = g_sw;
+        int save = (w - __atomic_load_n(&g_sr, __ATOMIC_ACQUIRE) < SB_N) && (g_free_n > 0u);
+        uint32_t ui = (rng >> 8) % CAP_URBS;
+        int full_urb = ((rng >> 16) & 7u) != 0u;
+        int bad_pkt  = ((rng >> 20) & 31u) == 0u;
+
+        if (full_urb) {
+            if (save) {
+                uint8_t slot_idx = g_urb_slot[ui];
+                fill_slot(slot_idx, seq);
+                g_urb_slot[ui] = g_free_stack[--g_free_n];
+                if (bad_pkt) {
+                    g_free_stack[g_free_n++] = slot_idx;
+                } else {
+                    g_sring_idx[w % SB_N] = slot_idx;
+                    __atomic_store_n(&g_sw, w + 1u, __ATOMIC_RELEASE);
+                    g_zc++;
+                }
+            } else {
+                g_drop++;
+                sched_yield();
+            }
+        } else if (save) {
+            uint8_t slot_idx = g_free_stack[--g_free_n];
+            fill_slot(slot_idx, seq);
+            if (bad_pkt) {
+                g_free_stack[g_free_n++] = slot_idx;
+            } else {
+                g_sring_idx[w % SB_N] = slot_idx;
+                __atomic_store_n(&g_sw, w + 1u, __ATOMIC_RELEASE);
+                g_copy++;
+            }
+        } else {
+            g_drop++;
+            sched_yield();
+        }
+    }
+
+    __atomic_store_n(&g_done, 1, __ATOMIC_RELEASE);
+    assert(pthread_join(th, NULL) == 0);
+    reclaim();
+
+    /* Verify exact 80-slot permutation with zero leaks */
+    uint8_t seen[SB_POOL] = {0};
+    assert(g_free_n == SB_N);
+    for (uint32_t i = 0; i < CAP_URBS; i++) { assert(!seen[g_urb_slot[i]]); seen[g_urb_slot[i]] = 1; }
+    for (uint32_t i = 0; i < g_free_n; i++) { assert(!seen[g_free_stack[i]]); seen[g_free_stack[i]] = 1; }
+    assert(g_zc > 1000u && g_copy > 100u && g_verified > 1000u);
+    printf("unified_usb_fm_ring_concurrent: OK (zc=%llu copy=%llu drop=%llu verified=%llu)\n",
+           (unsigned long long)g_zc, (unsigned long long)g_copy,
+           (unsigned long long)g_drop, (unsigned long long)g_verified);
+    return 0;
+}
+'''
+    out = _compile_and_run(tmp_path, "unified_usb_fm_concurrent_test", code, extra_flags=["-lpthread"])
+    assert "OK" in out
