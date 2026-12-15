@@ -100,9 +100,23 @@ static void vm_init(struct view_menu *vm, const char *logo)
     vm->ui = vm_canvas_open();
     vm->ovl[0] = calloc(1, sizeof *vm->ovl[0]);
     vm->ovl[1] = calloc(1, sizeof *vm->ovl[1]);
-    if (!vm->ui || !vm->ovl[0] || !vm->ovl[1] || vm_keys_open(vm) < 0) {
-        vm_log("unavailable (fonts, memory or buttons)");
+    if (!vm->ui || !vm->ovl[0] || !vm->ovl[1]) {
+        vm_log("unavailable (fonts or memory)");
         return;
+    }
+    if (vm_keys_open(vm) < 0) {
+#ifdef RK_N3
+        /* Keep the channel bar and NO VIDEO message even with no joystick.
+         * Discard partial input so an incomplete set cannot open a stuck menu. */
+        for (int i = 0; i < 2; i++) {
+            if (vm->key_fd[i] >= 0) close(vm->key_fd[i]);
+            vm->key_fd[i] = -1;
+        }
+        vm_log("display only (button devices unavailable)");
+#else
+        vm_log("unavailable (buttons)");
+        return;
+#endif
     }
     /* touch the canvas and the block tables now, not on the first 5D press (~1 s of page faults) */
     memset(vm->ui->px, 0, (size_t)TG_UI_W * TG_UI_H * 4u);
@@ -124,7 +138,8 @@ static void vm_init(struct view_menu *vm, const char *logo)
 /* After the lease is taken: claim the 5D press. */
 static void vm_lease_ready(struct view_menu *vm)
 {
-    if (vm->ready) v0_lease_keys(vm->open ? VM_KEYS_OPEN : VM_KEYS_CLOSED);
+    if (vm->ready && vm->key_fd[0] >= 0 && vm->key_fd[1] >= 0)
+        v0_lease_keys(vm->open ? VM_KEYS_OPEN : VM_KEYS_CLOSED);
 }
 
 static enum vm_key vm_map(int dev, unsigned code)
@@ -145,9 +160,13 @@ static enum vm_key vm_map(int dev, unsigned code)
 static void vm_poll_keys(struct view_menu *vm, int video_up)
 {
     if (!vm->ready) return;
-    int busy = vm_busy(vm);
+    /* No core.display updates ui_busy in standalone mode. video_up there
+     * requires a current, affirmative report that the stock UI is stopped. */
+    int busy = V0.standalone ? !video_up : vm_busy(vm);
+    if (V0.standalone && busy && vm->open) vm_close(vm);
     uint64_t now = vm_ms();
     for (int i = 0; i < 2; i++) {
+        if (vm->key_fd[i] < 0) continue;
         struct input_event ev[16];
         ssize_t r;
         while ((r = read(vm->key_fd[i], ev, sizeof ev)) > 0) {
