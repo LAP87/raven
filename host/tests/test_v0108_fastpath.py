@@ -504,3 +504,117 @@ int main(void)
 '''
     out = _compile_and_run(tmp_path, "beam_lookahead_test", code)
     assert "OK" in out
+
+
+def test_unified_usb_fm_ring_zero_copy_invariants(tmp_path):
+    """Stress-tests the unified USB+FM ring slot pool ownership invariant across 10k blocks:
+    zero-copy URB swap, FIFO reclaim via g_sr, full-ring drops, split-URB fallback, and
+    wrong-format/error returns must preserve an exact permutation of 0..SB_POOL-1 with zero leaks."""
+    code = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define CAP_URBS 24u
+#define SB_N     48u
+#define SB_POOL  (CAP_URBS + SB_N)
+
+static uint8_t urb_slot[CAP_URBS];
+static uint8_t free_stack[SB_POOL];
+static uint32_t free_n;
+static uint8_t sring_idx[SB_N];
+static uint32_t sw, sr, reclaimed;
+
+static void check_permutation(void)
+{
+    uint8_t seen[SB_POOL] = {0};
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < CAP_URBS; i++) {
+        uint8_t s = urb_slot[i];
+        assert(s < SB_POOL && !seen[s]);
+        seen[s] = 1;
+        total++;
+    }
+    for (uint32_t i = 0; i < free_n; i++) {
+        uint8_t s = free_stack[i];
+        assert(s < SB_POOL && !seen[s]);
+        seen[s] = 1;
+        total++;
+    }
+    for (uint32_t k = reclaimed; k != sw; k++) {
+        uint8_t s = sring_idx[k % SB_N];
+        assert(s < SB_POOL && !seen[s]);
+        seen[s] = 1;
+        total++;
+    }
+    assert(total == SB_POOL);
+}
+
+static void reclaim(void)
+{
+    while (reclaimed != sr) {
+        free_stack[free_n++] = sring_idx[reclaimed % SB_N];
+        reclaimed++;
+    }
+}
+
+int main(void)
+{
+    for (uint32_t i = 0; i < CAP_URBS; i++) urb_slot[i] = (uint8_t)i;
+    for (uint32_t i = CAP_URBS; i < SB_POOL; i++) free_stack[free_n++] = (uint8_t)i;
+    check_permutation();
+
+    uint32_t rng = 0x12345678u;
+    uint32_t zc_count = 0, drop_count = 0, copy_count = 0;
+    for (uint32_t step = 0; step < 12000u; step++) {
+        rng = rng * 1664525u + 1013904223u;
+        /* Consumer occasionally advances g_sr (simulating demod_main + direct_release) */
+        if ((rng & 3u) != 0u && sw != sr) {
+            uint32_t adv = 1u + ((rng >> 2) % 3u);
+            if (adv > sw - sr) adv = sw - sr;
+            sr += adv;
+        }
+        reclaim();
+        int save = (sw - sr < SB_N) && (free_n > 0u);
+        uint32_t ui = (rng >> 8) % CAP_URBS;
+        int full_urb = ((rng >> 16) & 7u) != 0u;
+        int bad_pkt  = ((rng >> 20) & 31u) == 0u;
+        if (save && full_urb) {
+            /* Zero-copy swap */
+            uint8_t slot_idx = urb_slot[ui];
+            urb_slot[ui] = free_stack[--free_n];
+            if (bad_pkt) {
+                free_stack[free_n++] = slot_idx;
+            } else {
+                sring_idx[sw % SB_N] = slot_idx;
+                sw++;
+                zc_count++;
+            }
+        } else if (save) {
+            /* Split-URB copy fallback */
+            uint8_t slot_idx = free_stack[--free_n];
+            if (bad_pkt) {
+                free_stack[free_n++] = slot_idx;
+            } else {
+                sring_idx[sw % SB_N] = slot_idx;
+                sw++;
+                copy_count++;
+            }
+        } else {
+            drop_count++;
+        }
+        if ((step & 63u) == 0u) check_permutation();
+    }
+    /* Drain remaining FM ring and verify all SB_N slots return */
+    sr = sw;
+    reclaim();
+    check_permutation();
+    assert(free_n == SB_N);
+    assert(zc_count > 5000u && copy_count > 500u);
+    printf("unified_usb_fm_ring: OK (zc=%u copy=%u drop=%u)\n", zc_count, copy_count, drop_count);
+    return 0;
+}
+'''
+    out = _compile_and_run(tmp_path, "unified_usb_fm_ring_test", code)
+    assert "OK" in out
