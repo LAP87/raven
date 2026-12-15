@@ -73,23 +73,36 @@ int record_press(int trigger, int long_press)
     return 1;
 }
 
-/* Intercept libMediaRecorderClient.so's exported C API `media_recorder_get_param`
+/* Intercept libMediaRecorderClient.so's exported C API:
+ *   int media_recorder_get_param(void *handle, void *param);
  * (called via libapp_util.so). Caches only the idle background-clip metadata query
- * (recorder_id == 1, mask == 0x10, 600 B param struct on verified G3 fw 01.00.1600)
- * during analog operation so dji_media_serve does not re-open 0.mov..9.mov and run
- * avformat_find_stream_info every ~3 s. All other queries pass through verbatim. */
-__attribute__((visibility("default")))
-int media_recorder_get_param(int recorder_id, unsigned int mask, void *param)
+ * (param[0] == 0x10 mask, param[4] == 1 recorder ID, 600 B param struct, keyed by handle)
+ * on verified G3 fw 01.00.1600 (build 38460) during analog operation so dji_media_serve
+ * does not re-open 0.mov..9.mov and run avformat_find_stream_info every ~3 s.
+ * Unsupported firmware and N3 pass through unmodified. */
+static bgrec_real_fn g_real_get_param;
+
+static bgrec_real_fn resolve_real_get_param(void)
 {
-    static bgrec_real_fn real;
-    if (!real) real = (bgrec_real_fn)dlsym(RTLD_NEXT, "media_recorder_get_param");
+    bgrec_real_fn fn = __atomic_load_n(&g_real_get_param, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (bgrec_real_fn)dlsym(RTLD_NEXT, "media_recorder_get_param");
+        if (fn) __atomic_store_n(&g_real_get_param, fn, __ATOMIC_RELEASE);
+    }
+    return fn;
+}
+
+__attribute__((visibility("default")))
+int media_recorder_get_param(void *handle, void *param)
+{
+    bgrec_real_fn real = resolve_real_get_param();
     if (!real) return -1;
     if (!__atomic_load_n(&g_bgrec_ready, __ATOMIC_ACQUIRE))
-        return real(recorder_id, mask, param);
+        return real(handle, param);
     int analog = stock_ui_analog();
     int recording = g_ours != 0;
     return bgrec_cache_get_param(&g_bgrec, real, analog, recording, rec_now_ms(),
-                                 recorder_id, mask, param);
+                                 handle, param);
 }
 
 __attribute__((visibility("default")))

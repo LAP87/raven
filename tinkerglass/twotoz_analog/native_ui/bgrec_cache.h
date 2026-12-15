@@ -1,7 +1,11 @@
 /*
  * bgrec_cache — session-aware, thread-safe cache for DJI's background clip
- * metadata query (`media_recorder_get_param`, recorder ID 1, mask 0x10, 600 B
- * param struct on Goggles 3 firmware 01.00.1600 / build 38460).
+ * metadata query on Goggles 3 firmware 01.00.1600 (build 38460):
+ *   int media_recorder_get_param(void *handle, void *param);
+ *
+ * Parameter structure (600 bytes on fw 01.00.1600):
+ *   offset 0 (uint32_t): query mask (0x10 = background clip metadata)
+ *   offset 4 (uint32_t): recorder ID (1 = background recorder)
  *
  * Prevents dji_media_serve from repeatedly opening 0.mov..9.mov and running
  * avformat_find_stream_info every ~3 s while analog is active and idle.
@@ -19,12 +23,12 @@
 #include <pthread.h>
 #endif
 
-#define BGREC_RECORDER_ID        1
 #define BGREC_CLIP_QUERY_MASK    0x10u
+#define BGREC_RECORDER_ID        1u
 #define BGREC_PARAM_SIZE         600u
 #define BGREC_GAP_INVALIDATE_MS  15000
 
-typedef int (*bgrec_real_fn)(int recorder_id, unsigned int mask, void *param);
+typedef int (*bgrec_real_fn)(void *handle, void *param);
 
 struct bgrec_cache {
 #ifdef _WIN32
@@ -35,6 +39,7 @@ struct bgrec_cache {
 #endif
     int enabled;                 /* 1 only on verified G3 fw 01.00.1600 (build 38460) */
     int valid;
+    void *handle;                /* recorder handle identity for cached entry */
     uint32_t gen;                /* bumped on every invalidation to prevent stale fill races */
     int64_t cached_at_ms;
     int64_t last_hit_ms;
@@ -87,28 +92,34 @@ static inline void bgrec_cache_invalidate(struct bgrec_cache *c)
     bgrec_lock(c);
     if (c->valid) c->invalidations++;
     c->valid = 0;
+    c->handle = NULL;
     c->gen++;
     bgrec_unlock(c);
 }
 
-/* Intercept `media_recorder_get_param(recorder_id, mask, param)`.
- * Never holds the mutex across `real()` so Binder IPC to dji_media_serve cannot deadlock. */
+/* Intercept `media_recorder_get_param(void *handle, void *param)`.
+ * Reads (mask @ offset 0, recorder_id @ offset 4) from `param` and includes `handle` in the
+ * cache key. Never holds the mutex across `real()` so Binder IPC cannot deadlock. */
 static inline int bgrec_cache_get_param(struct bgrec_cache *c, bgrec_real_fn real,
                                         int analog_active, int recording_active, int64_t now_ms,
-                                        int recorder_id, unsigned int mask, void *param)
+                                        void *handle, void *param)
 {
     if (!real) return -1;
 
-    /* Narrow filter: only cache exact (recorder_id == 1, mask == 0x10) while analog is active,
-     * firmware is verified, no DVR recording is active, and param pointer is plausible. */
+    uint32_t mask = 0u, recorder_id = 0u;
+    int readable_param = (handle != NULL && param != NULL && (uintptr_t)param >= 0x10000u);
+    if (readable_param) {
+        memcpy(&mask, (const uint8_t *)param + 0u, sizeof(mask));
+        memcpy(&recorder_id, (const uint8_t *)param + 4u, sizeof(recorder_id));
+    }
+
     const int is_bg_clip_query =
         c->enabled &&
         analog_active &&
         !recording_active &&
-        recorder_id == BGREC_RECORDER_ID &&
+        readable_param &&
         mask == BGREC_CLIP_QUERY_MASK &&
-        param != NULL &&
-        (uintptr_t)param >= 0x10000u;
+        recorder_id == BGREC_RECORDER_ID;
 
     if (!is_bg_clip_query) {
         bgrec_lock(c);
@@ -116,15 +127,16 @@ static inline int bgrec_cache_get_param(struct bgrec_cache *c, bgrec_real_fn rea
         if (!analog_active || recording_active) {
             if (c->valid) c->invalidations++;
             c->valid = 0;
+            c->handle = NULL;
             c->gen++;
         }
         bgrec_unlock(c);
-        return real(recorder_id, mask, param);
+        return real(handle, param);
     }
 
     uint32_t observed_gen = 0u;
     bgrec_lock(c);
-    if (c->valid) {
+    if (c->valid && c->handle == handle) {
         if (now_ms >= c->last_hit_ms && (now_ms - c->last_hit_ms) <= BGREC_GAP_INVALIDATE_MS) {
             memcpy(param, c->data, BGREC_PARAM_SIZE);
             c->last_hit_ms = now_ms;
@@ -134,6 +146,7 @@ static inline int bgrec_cache_get_param(struct bgrec_cache *c, bgrec_real_fn rea
         }
         /* Extended polling interruption: invalidate and refresh from upstream. */
         c->valid = 0;
+        c->handle = NULL;
         c->gen++;
         c->invalidations++;
     }
@@ -141,18 +154,20 @@ static inline int bgrec_cache_get_param(struct bgrec_cache *c, bgrec_real_fn rea
     c->misses++;
     bgrec_unlock(c);
 
-    int ret = real(recorder_id, mask, param);
+    int ret = real(handle, param);
 
     bgrec_lock(c);
     if (ret == 0 && c->gen == observed_gen) {
         memcpy(c->data, param, BGREC_PARAM_SIZE);
+        c->handle = handle;
         c->cached_at_ms = now_ms;
         c->last_hit_ms = now_ms;
         c->valid = 1;
     } else if (ret != 0) {
-        /* Failed query: never cache, and clear any stale entry. */
+        /* Failed query (e.g. SD card removed or media error): never cache and clear stale entry. */
         if (c->valid) c->invalidations++;
         c->valid = 0;
+        c->handle = NULL;
         c->gen++;
     }
     bgrec_unlock(c);
