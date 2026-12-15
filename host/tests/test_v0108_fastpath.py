@@ -890,3 +890,67 @@ int main(void)
     if shutil.which("qemu-aarch64"):
         qres = subprocess.run(["qemu-aarch64", str(arm_exe)], capture_output=True, text=True)
         assert qres.returncode == 0 and "OK" in qres.stdout, f"qemu-aarch64 failed:\n{qres.stdout}\n{qres.stderr}"
+
+
+def test_ultra_low_latency_beam_and_tiny_usb_blocks(tmp_path):
+    """Verify 8 KiB USB block negotiation, backwards-compat fallback, 4-line beam stripes,
+    and tighter beam-pacer initial/drift bounds."""
+    code = r'''
+#include <assert.h>
+#include <stdio.h>
+#include "rk_demod_mode.h"
+#include "rk_beam.h"
+
+int main(void)
+{
+    /* 1. 8 KiB / 16 KiB / 32 KiB USB block negotiation & backwards compatibility */
+    uint32_t caps_full = RK_FM_CAP_SHORT_BLOCK | RK_FM_CAP_TINY_BLOCK;
+    uint32_t caps_old  = RK_FM_CAP_SHORT_BLOCK;
+    assert(rk_fm_block_bytes(rk_fm_block_mode(caps_full, 2)) == 8192u);
+    assert(rk_fm_block_bytes(rk_fm_block_mode(caps_full, 1)) == 16384u);
+    assert(rk_fm_block_bytes(rk_fm_block_mode(caps_full, 0)) == 32768u);
+    /* Old hook without RK_FM_CAP_TINY_BLOCK falls back cleanly to 16 KiB */
+    assert(rk_fm_block_bytes(rk_fm_block_mode(caps_old, 2)) == 16384u);
+    assert(rk_fm_block_bytes(rk_fm_block_mode(0u, 2)) == 32768u);
+
+    /* 2. 4-line beam stripes & tight lead bounds */
+    assert(RK_BEAM_ROWS == 4u);
+    assert(RK_BEAM_SLOTS == 32u);
+    assert(RK_BEAM_AIM_LEAD_US == 1100);
+    assert(RK_BEAM_INIT_OK_MAX_US == 2200);
+    assert(RK_BEAM_HEALTHY_MAX_US == 3200);
+
+    /* 3. Pacer rejects sloppy 3500 us initial lock and requests phase sync toward 1100 us */
+    struct rk_beam_pacer p;
+    rk_beam_pacer_init(&p);
+    struct rk_beam_clock clk = { .edge_us = 1000000u, .period_us = 16683u, .total_rows = 1144u, .blank_rows = 16u };
+    uint64_t row0_t = rk_beam_row_time(&clk, clk.edge_us, 0u);
+    int decided = 0;
+    for (unsigned f = 0; f < RK_BEAM_WINDOW_FIELDS; f++) {
+        rk_beam_pacer_begin_field(&p);
+        rk_beam_pacer_observe_row(&p, &clk, 0u, row0_t - 3500u);
+        if (rk_beam_pacer_finish_field(&p, clk.period_us)) decided = 1;
+    }
+    assert(decided == 1);
+    assert(p.phase_aligned == 0u);
+    assert(p.need_phase_sync == 1u);
+
+    /* Tight 1200 us initial phase locks immediately without phase sync */
+    rk_beam_pacer_init(&p);
+    decided = 0;
+    for (unsigned f = 0; f < RK_BEAM_WINDOW_FIELDS; f++) {
+        rk_beam_pacer_begin_field(&p);
+        rk_beam_pacer_observe_row(&p, &clk, 0u, row0_t - 1200u);
+        if (rk_beam_pacer_finish_field(&p, clk.period_us)) decided = 1;
+    }
+    assert(decided == 1);
+    assert(p.phase_aligned == 1u);
+    assert(p.need_phase_sync == 0u);
+
+    printf("ultra_low_latency_beam_and_tiny_usb: OK\n");
+    return 0;
+}
+'''
+    out = _compile_and_run(tmp_path, "ull_beam_usb_test", code)
+    assert "OK" in out
+

@@ -1616,7 +1616,7 @@ struct rk_front {
 #define RK_DECODE_WORKERS_MAX 4
 /* Latency (2026-12-13): a worker takes up to RK_DECODE_BATCH queued lines at once, runs their
  * fronts, waits for its turn once and runs their backs. ~5.1 KB a line: 8 lines x 2 workers ~81 KB. */
-#define RK_DECODE_BATCH 8
+#define RK_DECODE_BATCH 4
 static struct rk_front g_front[RK_DECODE_WORKERS_MAX][RK_DECODE_BATCH] __attribute__((aligned(64)));
 static struct rk_front_scratch g_scratch[RK_DECODE_WORKERS_MAX] __attribute__((aligned(64)));
 _Static_assert(RK_DECODE_WORKERS_MAX == RK_CVBS_WORKERS_MAX, "worker counts");

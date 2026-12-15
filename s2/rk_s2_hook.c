@@ -1136,7 +1136,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
                               uint32_t decim, int continuous)
 {
     const uint32_t requested_modes = decim & (RK_FM_ASYNC_USB_FLAG | RK_FM_DMA_HALVES_FLAG | RK_FM_BENCH_FLAG |
-                                              RK_FM_IQ8X4_FLAG | RK_FM_SHORT_BLOCK_FLAG);
+                                              RK_FM_IQ8X4_FLAG | RK_FM_SHORT_BLOCK_FLAG | RK_FM_TINY_BLOCK_FLAG);
     /* one gain for all four receivers, as upstream tinkerglass does for IQ8X4 (hook.c fg_frame) */
     const uint32_t fast = (decim & RK_FM_FAST_GAIN_FLAG) != 0;
     if (ant_sel != 3u || fmt != RK_FMT_FM_S8 || !(decim & RK_FM_IQ8X4_FLAG) || !cfg_ok()) {
@@ -1531,7 +1531,7 @@ RK_COLD static void rk_sdr_task(void *arg)
              * G3-only (the N3 gain table is not mapped and its stock bw is already 20 MHz). */
             if (g_cfg.layout == LAYOUT_G3 || g_cfg.layout == LAYOUT_N3)
                 info[2] |= (RK_FM_CAP_QUAD | RK_FM_CAP_CACHE | RK_FM_CAP_CP_FUSION |
-                            RK_FM_CAP_SHORT_BLOCK) << 8;
+                            RK_FM_CAP_SHORT_BLOCK | RK_FM_CAP_TINY_BLOCK) << 8;
             /* the profile's search-hold site is present and guarded by its stock word */
             if (RK_SEARCH_BR != 0u) info[2] |= RK_FM_CAP_SEARCH_HOLD << 8;
             /* fast gain needs the held window and the profile's gain words + table */

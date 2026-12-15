@@ -554,7 +554,7 @@ static u32 g_gateb_cfg;        /* <ipc>/gateb: 1 = arm gate B after a tune (stop
 #define SB_POOL    (CAP_URBS + SB_N)      /* 80 shared slots: 32 in USB + up to 48 in FM ring */
 static u32 g_stream_modes;
 static inline u32 ld_acq(const u32 *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
-static int g_short_blocks = 1;
+static int g_short_blocks = 2; /* 2 = 8 KiB (~0.53 ms), 1 = 16 KiB (~1.07 ms), 0 = 32 KiB */
 #define SB_HDR     32u
 #define SB_MAGIC   0x31424b52u   /* RKB1 */
 static struct usbdevfs_urb g_urb[CAP_URBS];
@@ -3298,7 +3298,7 @@ static void load_config_files(void)
     }
     scpy(path, g_ipc_dir); scat(path, "/short_blocks");
     n = read_file(path, t, sizeof(t) - 1);
-    if (n > 0) { t[n] = 0; g_short_blocks = parse_u32(t, NULL) != 0; }
+    if (n > 0) { t[n] = 0; g_short_blocks = (int)parse_u32(t, NULL); }
     scpy(path, g_ipc_dir); scat(path, "/usb_window_blocks");
     n = read_file(path, t, sizeof(t) - 1);
     if (n > 0) {

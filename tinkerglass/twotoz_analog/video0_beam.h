@@ -248,7 +248,7 @@ struct v0_beam_state {
     struct rk_beam_pacer pacer;
     v0_buf_t *front;
     uint64_t ready_after, last_progress, target, last_cmd_us;
-    uint64_t completed_us, syncing_since;
+    uint64_t completed_us, syncing_since, fallback_since;
     uint32_t field, aborted_field, reset, period;
     uint32_t cmd_gen, set_h, set_v, pending_op;
     unsigned next_row, height;
@@ -390,7 +390,8 @@ static void v0_beam_handle_window_decision(struct v0_beam_state *beam, struct rk
     __atomic_store_n(&ring->lead_us, beam->pacer.last_third_lead, __ATOMIC_RELAXED);
     if (beam->pacer.fallback_whole) {
         /* Budget of 3 panel re-syncs + 3 consecutive 30-field bad windows exhausted:
-         * fall back to stable whole-field presentation until signal/standard resets. */
+         * fall back to stable whole-field presentation and schedule automatic retry after 5 s. */
+        beam->fallback_since = v0_now_us();
         v0_beam_disarm(beam, ring, 1, 0);
         v0_restore_panel_mode();
         return;
@@ -465,15 +466,23 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
     }
     if (!beam->syncing_since || beam->height != height) beam->syncing_since = now;
     beam->height = height;
-    /* Partial stripes cannot keep a stale front buffer alive indefinitely. */
-    if ((beam->front && now > (beam->completed_us ? beam->completed_us : beam->ready_after) + 200000u) ||
-        (!beam->front && now - beam->syncing_since > 3000000u)) {
-        v0_beam_stop(beam, ring);
-        beam->failed = 1;
-        return;
+    /* Graceful recovery: never permanently kill beam racing on a transient signal dropout
+     * (>200 ms) or waiting >3 s for a VTX to power on. Release the front buffer back to
+     * whole-field during static and re-lock automatically as soon as valid stripes return. */
+    if (beam->front && now > (beam->completed_us ? beam->completed_us : beam->ready_after) + 200000u) {
+        v0_beam_release_front(beam);
+        beam->syncing_since = now;
     }
 
-    if (beam->pacer.fallback_whole) return;
+    if (beam->pacer.fallback_whole) {
+        if (beam->fallback_since && now - beam->fallback_since >= RK_BEAM_FALLBACK_RETRY_US) {
+            beam->fallback_since = 0;
+            beam->syncing_since = now;
+            rk_beam_pacer_reset_signal(&beam->pacer);
+        } else {
+            return;
+        }
+    }
 
     /* Switch panel from stock 100 Hz (or wrong standard) to matched 59.94 / 50.00 Hz rate! */
     if (!rk_beam_clock_matches(&beam->clock, height)) {

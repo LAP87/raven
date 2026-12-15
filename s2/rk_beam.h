@@ -13,8 +13,8 @@
 #include <stdint.h>
 
 #define RK_BEAM_WIDTH              640u
-#define RK_BEAM_ROWS               8u
-#define RK_BEAM_SLOTS              16u
+#define RK_BEAM_ROWS               4u
+#define RK_BEAM_SLOTS              32u
 #define RK_BEAM_CANVAS_SLOTS       5u
 #define RK_BEAM_PANEL_W            1920u
 #define RK_BEAM_PANEL_ROWS         1080u
@@ -22,9 +22,9 @@
 #define RK_BEAM_BLANK_ROWS         16u
 
 /* Write-window safety margins (microseconds) */
-#define RK_BEAM_MIN_LEAD_US        1600u
-#define RK_BEAM_ACTIVE_LEAD_US     600u
-#define RK_BEAM_POST_FLUSH_LEAD_US 250u
+#define RK_BEAM_MIN_LEAD_US        1100u
+#define RK_BEAM_ACTIVE_LEAD_US     450u
+#define RK_BEAM_POST_FLUSH_LEAD_US 200u
 #define RK_BEAM_MAX_START_LEAD_US  6500u
 #define RK_BEAM_AFTER_US           1300u
 
@@ -37,14 +37,15 @@
 
 /* 30-field windowed pacing & bounded re-sync policy */
 #define RK_BEAM_WINDOW_FIELDS      30u
-#define RK_BEAM_AIM_LEAD_US        1600
+#define RK_BEAM_AIM_LEAD_US        1100
 #define RK_BEAM_HEALTHY_MIN_US     250
-#define RK_BEAM_HEALTHY_MAX_US     6500
-#define RK_BEAM_INIT_OK_MIN_US     600
-#define RK_BEAM_INIT_OK_MAX_US     4500
+#define RK_BEAM_HEALTHY_MAX_US     3200
+#define RK_BEAM_INIT_OK_MIN_US     500
+#define RK_BEAM_INIT_OK_MAX_US     2200
 #define RK_BEAM_BAD_WINDOWS_MAX    3u
 #define RK_BEAM_MAX_PANEL_SYNCS    3u
 #define RK_BEAM_LONG_WINDOWS       600u
+#define RK_BEAM_FALLBACK_RETRY_US  5000000u
 
 /* Skew & camera rate estimator limits */
 #define RK_BEAM_MAX_SKEW_PPM_X100  20000   /* +/- 200.00 ppm crystal bound */

@@ -16,18 +16,24 @@
  * rk_fast_gain.h). Each block header then reports the gain in cvr bits 24-31 (bit 31 on,
  * bits 24-30 gain dB + 64); 0 there means the hook left the gain alone. */
 #define RK_FM_FAST_GAIN_FLAG (1u << 21)
-/* Old readers always request the original 32 KiB framing. New readers may
- * request 16 KiB only after CMD_INFO advertises RK_FM_CAP_SHORT_BLOCK. */
+/* Old readers always request the original 32 KiB framing. Newer readers may
+ * request 16 KiB (RK_FM_CAP_SHORT_BLOCK) or 8 KiB (RK_FM_CAP_TINY_BLOCK, ~0.53 ms). */
 #define RK_FM_SHORT_BLOCK_FLAG (1u << 22)
-#define RK_FM_CAP_SHORT_BLOCK 32768u
-#define RK_FM_BLOCK_MAX 32768u
+#define RK_FM_TINY_BLOCK_FLAG  (1u << 23)
+#define RK_FM_CAP_SHORT_BLOCK  32768u
+#define RK_FM_CAP_TINY_BLOCK   (1u << 19)
+#define RK_FM_BLOCK_MAX        32768u
 static inline uint32_t rk_fm_block_mode(uint32_t caps, int short_blocks)
 {
-    return short_blocks && (caps & RK_FM_CAP_SHORT_BLOCK) ? RK_FM_SHORT_BLOCK_FLAG : 0u;
+    if (short_blocks >= 2 && (caps & RK_FM_CAP_TINY_BLOCK)) return RK_FM_TINY_BLOCK_FLAG;
+    if (short_blocks >= 1 && (caps & RK_FM_CAP_SHORT_BLOCK)) return RK_FM_SHORT_BLOCK_FLAG;
+    return 0u;
 }
 static inline uint32_t rk_fm_block_bytes(uint32_t modes)
 {
-    return (modes & RK_FM_SHORT_BLOCK_FLAG) ? 16384u : RK_FM_BLOCK_MAX;
+    if (modes & RK_FM_TINY_BLOCK_FLAG) return 8192u;
+    if (modes & RK_FM_SHORT_BLOCK_FLAG) return 16384u;
+    return RK_FM_BLOCK_MAX;
 }
 #define RK_FM_CMD_PARK_STREAM 25u
 /* 27 was RK_FM_CMD_IQ8X4_CFG (a dump format word for IQ8X4). Retired: IQ8X4 uses the stock
