@@ -453,7 +453,8 @@ static int v0_open_plane(int (*should_stop)(void))
         usleep(200000);
     }
     if (V0.plane != V0_VIDEO0) { v0_close_plane(); return v0_fail("acquire video plane", r); }
-    v0_blend_t b = { .enable = 1, .global_alpha = 1, .alpha = 255, .x = 0, .y = 0 };
+    const char *oe = getenv("RK_VIDEO_PLANE_ORDER");
+    v0_blend_t b = { .enable = 1, .global_alpha = 1, .alpha = 255, .order = oe && *oe ? (uint8_t)atoi(oe) : 0, .x = 0, .y = 0 };
     r = V0H.blending_set(V0.disp, V0.plane, &b);
     if (!r) r = V0H.on_frame_cycle(V0.disp, V0.plane, v0_on_pop, NULL);
     if (r) {
