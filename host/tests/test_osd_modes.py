@@ -191,28 +191,43 @@ int main(void) {
     assert(step_mode(RAVEN_TOPBAR_OFF,     1) == RAVEN_TOPBAR_CLASSIC);
     assert(step_mode(RAVEN_TOPBAR_CLASSIC,-1) == RAVEN_TOPBAR_OFF);
 
-    /* 3. G3 Rapid fusion bars: 4 lanes, fixed order (never sorted), normalized to max */
+    /* 3. G3 Rapid fusion bars: 4 lanes, fixed order (never sorted), normalized to max * signal_pct */
     int g3_w[4] = { 50, 200, 100, 0 };
     int out[4] = { -1, -1, -1, -1 }, cnt = 0;
-    raven_rapid_bar_lengths(g3_w, 4, 136, out, &cnt);
+    raven_rapid_bar_lengths(g3_w, 4, 100, 136, out, &cnt);
     assert(cnt == 4);
     assert(out[0] == 34);   /* 50/200 * 136 = 34 */
-    assert(out[1] == 136);  /* strongest -> full width */
+    assert(out[1] == 136);  /* strongest at 100% signal -> full width */
     assert(out[2] == 68);   /* 100/200 * 136 = 68 */
     assert(out[3] == 0);    /* zero weight -> zero length */
 
+    /* At 50% signal quality, ALL bars shorten proportionally while preserving fusion ratios */
+    raven_rapid_bar_lengths(g3_w, 4, 50, 136, out, &cnt);
+    assert(cnt == 4);
+    assert(out[0] == 17);   /* 50/200 * 68 = 17 */
+    assert(out[1] == 68);   /* strongest at 50% signal -> half width */
+    assert(out[2] == 34);   /* 100/200 * 68 = 34 */
+    assert(out[3] == 0);
+
+    /* At 0% signal quality (unlocked), all bars are zero */
+    raven_rapid_bar_lengths(g3_w, 4, 0, 136, out, &cnt);
+    assert(cnt == 4 && out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0);
+
     /* All zero weights -> all zero bars (no divide by zero) */
     int zero_w[4] = { 0, 0, 0, 0 };
-    raven_rapid_bar_lengths(zero_w, 4, 136, out, &cnt);
+    raven_rapid_bar_lengths(zero_w, 4, 100, 136, out, &cnt);
     assert(cnt == 4 && out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0);
 
     /* 4. N3 Rapid fusion bars: 2 lanes using RXDFE2/3 (indices 2 and 3), never sorted */
     int n3_w[4] = { 255, 255, 60, 120 };   /* indices 0,1 must be ignored on N3 */
-    raven_rapid_bar_lengths(n3_w, 2, 136, out, &cnt);
+    raven_rapid_bar_lengths(n3_w, 2, 100, 136, out, &cnt);
     assert(cnt == 2);
     assert(out[0] == 68);   /* lane 2: 60/120 * 136 = 68 */
     assert(out[1] == 136);  /* lane 3: 120/120 * 136 = 136 */
     assert(out[2] == 0 && out[3] == 0);
+
+    raven_rapid_bar_lengths(n3_w, 2, 50, 136, out, &cnt);
+    assert(cnt == 2 && out[0] == 34 && out[1] == 68 && out[2] == 0 && out[3] == 0);
 
     /* 5. Auto mode: entry hold -> hides when stable -> poor hysteresis -> relock */
     osd_ctrl_t c = { .mode = RAVEN_TOPBAR_AUTO, .locked = 1, .signal_pct = 80, .show_until = 4000u };

@@ -477,7 +477,7 @@ void raven_topbar_rows(int *top, int *bottom) { *top = 0; *bottom = TOPBAR_H; }
 void raven_rapid_osd_rows(int *top, int *bottom) { *top = 0; *bottom = RAPID_OSD_H; }
 void raven_novideo_rows(int *top, int *bottom) { *top = NOVIDEO_Y; *bottom = NOVIDEO_Y + NOVIDEO_H; }
 
-void raven_rapid_bar_lengths(const int weights[4], int lanes, int max_w, int out_w[4], int *out_count)
+void raven_rapid_bar_lengths(const int weights[4], int lanes, int signal_pct, int max_w, int out_w[4], int *out_count)
 {
     int count = (lanes == 2) ? 2 : 4;
     /* N3 uses RXDFE2/RXDFE3 (indices 2 and 3); G3 uses all four chains (0..3). Never sort. */
@@ -486,6 +486,10 @@ void raven_rapid_bar_lengths(const int weights[4], int lanes, int max_w, int out
     for (int i = 0; i < 4; i++) out_w[i] = 0;
     if (out_count) *out_count = count;
     if (!weights || max_w <= 0) return;
+    if (signal_pct < 0) signal_pct = 0;
+    if (signal_pct > 100) signal_pct = 100;
+    int eff_max = (max_w * signal_pct + 50) / 100;
+    if (eff_max <= 0) return;
     for (int i = 0; i < count; i++) {
         int w = weights[start + i];
         if (w > wmax) wmax = w;
@@ -494,7 +498,7 @@ void raven_rapid_bar_lengths(const int weights[4], int lanes, int max_w, int out
     for (int i = 0; i < count; i++) {
         int w = weights[start + i];
         if (w <= 0) continue;
-        int len = (w * max_w + wmax / 2) / wmax;
+        int len = (w * eff_max + wmax / 2) / wmax;
         if (len > max_w) len = max_w;
         out_w[i] = len;
     }
@@ -517,31 +521,20 @@ void raven_draw_rapid_osd(tg_ui *ui, const raven_model *m)
     tg_ui_rect(ui, px, pill_y, cw + 28, pill_h, 10, pill_bg);
     text_c(ui, TG_FONT_STRONG, px + 14, cy, chan_txt, fg);
 
-    /* 2. Top center: stacked QuadFusion antenna weight bars (4 on G3, 2 on N3) + signal % */
+    /* 2. Top center: stacked QuadFusion antenna weight bars (4 on G3, 2 on N3),
+     * scaled by overall signal quality so all bars shorten as signal drops. */
     int bar_w[4], nbars = 4;
-    raven_rapid_bar_lengths(m->fusion_w, m->fusion_lanes, RAVEN_RAPID_BAR_MAX_W, bar_w, &nbars);
+    raven_rapid_bar_lengths(m->fusion_w, m->fusion_lanes, m->signal_pct, RAVEN_RAPID_BAR_MAX_W, bar_w, &nbars);
 
     const int bar_h = 8;
     const int bar_gap = 6;
     const int bar_r = 4;
-    const int gap_pct = 14;
-    int pct = m->signal_pct;
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
-    char pct_txt[8];
-    snprintf(pct_txt, sizeof pct_txt, "%d%%", pct);
-
-    int pct_slot = tg_ui_text_width(ui, TG_FONT_STRONG, "100%");
-    int pct_w = tg_ui_text_width(ui, TG_FONT_STRONG, pct_txt);
-    int group_w = RAVEN_RAPID_BAR_MAX_W + gap_pct + pct_slot;
-    int bar_x = (TG_UI_W - group_w) / 2;
+    int bar_x = (TG_UI_W - RAVEN_RAPID_BAR_MAX_W) / 2;
     int stack_h = nbars * bar_h + (nbars - 1) * bar_gap;
     int bar_y0 = cy - stack_h / 2;
 
-    /* Subtle dark backdrop behind the bar stack + percentage so it reads over bright video */
     int pad_x = 12, pad_y = 8;
-    int bg_h = (stack_h > ch_h ? stack_h : ch_h) + pad_y * 2;
-    tg_ui_rect(ui, bar_x - pad_x, cy - bg_h / 2, group_w + pad_x * 2, bg_h, 10, pill_bg);
+    tg_ui_rect(ui, bar_x - pad_x, bar_y0 - pad_y, RAVEN_RAPID_BAR_MAX_W + pad_x * 2, stack_h + pad_y * 2, 10, pill_bg);
 
     for (int i = 0; i < nbars; i++) {
         int by = bar_y0 + i * (bar_h + bar_gap);
@@ -551,10 +544,6 @@ void raven_draw_rapid_osd(tg_ui *ui, const raven_model *m)
             tg_ui_rect(ui, bar_x, by, bar_w[i], bar_h, r, fg);
         }
     }
-
-    /* 3. Right of bars: overall signal quality percentage (right-aligned in fixed slot) */
-    int pct_x = bar_x + RAVEN_RAPID_BAR_MAX_W + gap_pct + (pct_slot - pct_w);
-    text_c(ui, TG_FONT_STRONG, pct_x, cy, pct_txt, fg);
 }
 
 void raven_draw_novideo(tg_ui *ui, const raven_model *m)

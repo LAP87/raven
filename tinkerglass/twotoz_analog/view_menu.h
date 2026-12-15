@@ -263,8 +263,8 @@ static struct vm_scene vm_scene_now(const struct view_menu *vm)
     sc.ch = vm->m.ch;
     sc.freq = vm->m.freq;
     if (sc.bar && sc.osd_mode == RAVEN_TOPBAR_RAPID) {
-        sc.signal_pct = vm->m.signal_pct;
-        raven_rapid_bar_lengths(vm->m.fusion_w, vm->m.fusion_lanes, RAVEN_RAPID_BAR_MAX_W, sc.fusion_bar, NULL);
+        raven_rapid_bar_lengths(vm->m.fusion_w, vm->m.fusion_lanes, vm->m.signal_pct,
+                                RAVEN_RAPID_BAR_MAX_W, sc.fusion_bar, NULL);
     }
     if (sc.menu || sc.novideo || (sc.bar && sc.osd_mode != RAVEN_TOPBAR_RAPID)) {
         sc.locked = vm->m.locked;
