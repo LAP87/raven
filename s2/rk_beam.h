@@ -403,6 +403,7 @@ struct rk_beam_pacer {
     int32_t  cur_min_lead;
     int      cur_has_obs;
     int32_t  last_third_lead;
+    int32_t  aim_lead_us;         /* target lead (default RK_BEAM_AIM_LEAD_US; A/B testable) */
     uint32_t phase_shift_us;      /* desired +delta_us shift of VSync (0..period_us-1) */
     uint32_t bad_windows;
     uint32_t good_windows;
@@ -416,6 +417,14 @@ static inline void rk_beam_pacer_init(struct rk_beam_pacer *p)
 {
     *p = (struct rk_beam_pacer){0};
     p->cur_min_lead = INT32_MAX;
+    p->aim_lead_us = RK_BEAM_AIM_LEAD_US;
+}
+
+static inline void rk_beam_pacer_set_aim(struct rk_beam_pacer *p, int32_t aim_us)
+{
+    if (aim_us < RK_BEAM_INIT_OK_MIN_US) aim_us = RK_BEAM_INIT_OK_MIN_US;
+    if (aim_us > RK_BEAM_INIT_OK_MAX_US) aim_us = RK_BEAM_INIT_OK_MAX_US;
+    p->aim_lead_us = aim_us;
 }
 
 /* Reset signal/standard state (e.g. NTSC <-> PAL switch or fresh lock after signal loss) */
@@ -504,7 +513,8 @@ static inline int rk_beam_pacer_finish_field(struct rk_beam_pacer *p, uint32_t p
     int32_t third = sorted[2];
     p->last_third_lead = third;
 
-    int64_t shift = ((int64_t)RK_BEAM_AIM_LEAD_US - (int64_t)third) % (int64_t)T;
+    int32_t aim = p->aim_lead_us > 0 ? p->aim_lead_us : RK_BEAM_AIM_LEAD_US;
+    int64_t shift = ((int64_t)aim - (int64_t)third) % (int64_t)T;
     if (shift < 0) shift += (int64_t)T;
 
     if (!p->phase_aligned) {

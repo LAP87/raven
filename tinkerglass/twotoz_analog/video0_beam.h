@@ -253,6 +253,7 @@ struct v0_beam_state {
     uint32_t cmd_gen, set_h, set_v, pending_op;
     unsigned next_row, height;
     int seed, failed, tracing, panel_sync_allowed;
+    struct v0_row_cache scale_cache[2]; /* persistent horizontal cache across stripes of one field */
 };
 
 static void v0_beam_start(struct v0_beam_state *beam, int allow_panel_sync)
@@ -292,6 +293,8 @@ static void v0_beam_start(struct v0_beam_state *beam, int allow_panel_sync)
     beam->clock_pid = child;
     beam->panel_sync_allowed = allow_panel_sync;
     rk_beam_pacer_init(&beam->pacer);
+    v0_row_cache_reset(&beam->scale_cache[0]);
+    v0_row_cache_reset(&beam->scale_cache[1]);
 }
 
 static void v0_beam_release_front(struct v0_beam_state *beam)
@@ -602,7 +605,8 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         {
             v0_buf_t *b = beam->front;
             v0_vshift = s->vshift;
-            v0_scale_nv12_rows(s->y, s->uv, height, row, end, 0u, b->y, b->uv, b->stride);
+            v0_scale_nv12_rows_cached(s->y, s->uv, height, row, end, 0u, b->y, b->uv, b->stride,
+                                      beam->scale_cache, field);
             unsigned luma_end = rk_scale_row_start(end, height, V0_PANEL_H);
             v0_beam_flush(b->y, b->stride, top, luma_end);
             v0_beam_flush(b->uv, b->stride, uv_top / 2u, bottom / 2u);

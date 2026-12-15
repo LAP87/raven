@@ -102,6 +102,10 @@ void rk_cvbs_set_field_end(void (*field_end)(const struct rk_cvbs_field_end *f))
 void rk_cvbs_set_field_tag(uint64_t tag);
 int rk_cvbs_field_async(void);   /* 1 when field ends go to the callback (no drain) */
 void rk_cvbs_decode_drain(void);
+/* Bounded overload recovery: cancel queued obsolete pixel work while letting any
+ * in-flight worker batch finish safely so sample/buffer ownership stays exact. */
+void rk_cvbs_decode_cancel(void);
+uint32_t rk_cvbs_decode_cancelled(void);
 unsigned rk_cvbs_decode_pending(void);
 /* The queued lines as time on the screen: pending lines x the workers' measured time per line
  * (rk_cvbs_set_clock gives the clock; without one, or before a measurement, a line period).

@@ -696,13 +696,17 @@ struct v0_scale_job {
     uint8_t *y_plane, *uv_plane;
     uint32_t stride;
     struct v0_layers *layers;
+    struct v0_row_cache *cache;   /* optional 2-plane caller-owned horizontal cache (beam mode) */
+    uint32_t gen;                 /* field generation for cache validation */
 };
 
 static void v0_scale_plane(const struct v0_scale_job *j, unsigned uv, unsigned from, unsigned to)
 {
     if (from >= to) return;
-    v0_resample(&v0_filter_g, uv ? j->src_uv : j->src_y, j->height >> uv, j->first >> uv, j->end >> uv,
-                from, to, uv, uv ? j->uv_plane : j->y_plane, j->stride, j->layers, v0_active, v0_blend);
+    v0_resample_cached(&v0_filter_g, uv ? j->src_uv : j->src_y, j->height >> uv, j->first >> uv,
+                       j->end >> uv, j->end >> uv, from, to, uv, uv ? j->uv_plane : j->y_plane,
+                       j->stride, j->layers, v0_active, v0_blend,
+                       j->cache ? &j->cache[uv] : NULL, j->gen, NULL);
 }
 
 static struct {
@@ -745,14 +749,15 @@ static int v0_helper_ready(void)
 /* <ipc>/scale_threads = 1 keeps the whole scale on one thread (A/B). */
 static int v0_scale_one_thread;
 
-static void v0_scale_nv12_rows(const uint8_t *src_y, const uint8_t *src_uv,
-                               unsigned height, unsigned first, unsigned end, unsigned top_mask,
-                               uint8_t *y_plane, uint8_t *uv_plane, uint32_t stride)
+static void v0_scale_nv12_rows_cached(const uint8_t *src_y, const uint8_t *src_uv,
+                                      unsigned height, unsigned first, unsigned end, unsigned top_mask,
+                                      uint8_t *y_plane, uint8_t *uv_plane, uint32_t stride,
+                                      struct v0_row_cache cache[2], uint32_t gen)
 {
     v0_filter_init(&v0_filter_g, v0_width);
     struct v0_layers layers = {v0_osd, v0_menu_take(), v0_marker_active()};
     struct v0_scale_job j = { src_y, src_uv, height, first, end, {0, 0}, {0, 0}, 0,
-                              y_plane, uv_plane, stride, &layers };
+                              y_plane, uv_plane, stride, &layers, cache, gen };
     for (unsigned uv = 0; uv <= 1; ++uv) {
         unsigned h = height >> uv, panel = V0_PANEL_H >> uv;
         unsigned top = rk_scale_row_start(first >> uv, h, panel);
@@ -764,7 +769,7 @@ static void v0_scale_nv12_rows(const uint8_t *src_y, const uint8_t *src_uv,
     unsigned luma = j.bottom[0] - j.top[0], chroma = j.bottom[1] - j.top[1];
     unsigned half = (luma + chroma) / 2u;
     j.split = j.top[0] + (half > chroma ? half - chroma : 0u);
-    if (v0_scale_one_thread || luma < 256u || !v0_helper_ready()) {
+    if (v0_scale_one_thread || luma < 256u || cache != NULL || !v0_helper_ready()) {
         v0_scale_plane(&j, 0u, j.top[0], j.bottom[0]);
         v0_scale_plane(&j, 1u, j.top[1], j.bottom[1]);
     } else {
@@ -780,6 +785,14 @@ static void v0_scale_nv12_rows(const uint8_t *src_y, const uint8_t *src_uv,
         pthread_mutex_unlock(&v0_helper.mu);
     }
     v0_menu_drop();
+}
+
+static void v0_scale_nv12_rows(const uint8_t *src_y, const uint8_t *src_uv,
+                               unsigned height, unsigned first, unsigned end, unsigned top_mask,
+                               uint8_t *y_plane, uint8_t *uv_plane, uint32_t stride)
+{
+    v0_scale_nv12_rows_cached(src_y, src_uv, height, first, end, top_mask,
+                              y_plane, uv_plane, stride, NULL, 0u);
 }
 
 /* present-step timings (us, summed; view.stats prints and clears them) */
