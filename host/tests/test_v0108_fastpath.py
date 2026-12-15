@@ -665,3 +665,228 @@ int main(void)
 '''
     out = _compile_and_run(tmp_path, "unified_usb_fm_concurrent_test", code, extra_flags=["-lpthread"])
     assert "OK" in out
+
+
+def test_fused_rot_yuv_nv12_and_pq_chroma_vertical_bit_exact(tmp_path):
+    """Bit-exactness test for:
+    1. rk_fx_rot_yuv_nv12() vs rk_fx_rotate() + rk_fx_yuv_nv12() (NTSC + PAL, even/odd rows).
+    2. rk_pq_chroma_vertical() fused history store (clean <128 and noisy >=128).
+    Compiles and runs on host (scalar) and cross-compiles for AArch64 NEON (runs under qemu-aarch64 on CI)."""
+    code = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define RK_NO_LIBC 0
+#include "rk_cvbs_demod.c"
+
+static void ref_pq_chroma_vertical(int32_t *ucol, int32_t *vcol, int32_t *pu, int32_t *pv,
+                                   int level, float inv)
+{
+    if (level < RK_PQ_ONE / 2) {
+        const int limit = rk_fx_round(0.10f * 4096.0f / inv);
+        for (int x = 0; x < CVBS_OUT_W; x++) {
+            int du = pu[x] - ucol[x], dv = pv[x] - vcol[x];
+            int similar = __builtin_abs(du) + __builtin_abs(dv) < limit;
+            ucol[x] += similar ? (du + 2) >> 2 : 0;
+            vcol[x] += similar ? (dv + 2) >> 2 : 0;
+        }
+    } else {
+        const int32_t keep = (int32_t)level * 10650 / RK_PQ_ONE;
+        for (int x = 0; x < CVBS_OUT_W; x++) {
+            ucol[x] += ((pu[x] - ucol[x]) * keep + 8192) >> 14;
+            vcol[x] += ((pv[x] - vcol[x]) * keep + 8192) >> 14;
+        }
+    }
+    memcpy(pu, ucol, CVBS_OUT_W * sizeof(int32_t));
+    memcpy(pv, vcol, CVBS_OUT_W * sizeof(int32_t));
+}
+
+int main(void)
+{
+    int16_t ycol[CVBS_OUT_W], cp[CVBS_OUT_W], cq[CVBS_OUT_W];
+    int32_t ucol[CVBS_OUT_W], vcol[CVBS_OUT_W];
+    uint8_t y_ref[CVBS_OUT_W], uv_ref[CVBS_OUT_W], hist_ref[CVBS_OUT_W];
+    uint8_t y_new[CVBS_OUT_W], uv_new[CVBS_OUT_W], hist_new[CVBS_OUT_W];
+
+    uint32_t rng = 0x51a7c0deu;
+    for (int i = 0; i < CVBS_OUT_W; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        ycol[i] = (int16_t)((int32_t)(rng >> 17) - 16384);
+        rng = rng * 1664525u + 1013904223u;
+        cp[i] = (int16_t)((int32_t)(rng >> 18) - 8192);
+        rng = rng * 1664525u + 1013904223u;
+        cq[i] = (int16_t)((int32_t)(rng >> 18) - 8192);
+    }
+
+    struct rk_fx_mat m;
+    rk_fx_matrix(1.35f, 1.12f, &m);
+    const int32_t bc2 = 8421, bs2 = -5123;
+
+    for (int vneg = 0; vneg <= 1; vneg++) {
+        memset(hist_ref, 0x5a, sizeof hist_ref);
+        memset(hist_new, 0x5a, sizeof hist_new);
+        for (int row = 0; row < 2; row++) {
+            rk_fx_rotate(cp, cq, bc2, bs2, vneg, ucol, vcol);
+            struct rk_nv12_out o_ref = { .y = y_ref, .uv = uv_ref, .hist = hist_ref, .top = row };
+            struct rk_nv12_out o_new = { .y = y_new, .uv = uv_new, .hist = hist_new, .top = row };
+            rk_fx_yuv_nv12(ycol, ucol, vcol, &m, &o_ref);
+            rk_fx_rot_yuv_nv12(ycol, cp, cq, bc2, bs2, vneg, &m, &o_new);
+            assert(memcmp(y_ref, y_new, sizeof y_ref) == 0);
+            assert(memcmp(uv_ref, uv_new, sizeof uv_ref) == 0);
+            assert(memcmp(hist_ref, hist_new, sizeof hist_ref) == 0);
+        }
+    }
+
+    /* Test rk_pq_chroma_vertical() bit-exactness on both clean and noisy branches */
+    int32_t u_ref[CVBS_OUT_W], v_ref[CVBS_OUT_W], pu_ref[CVBS_OUT_W], pv_ref[CVBS_OUT_W];
+    int32_t u_new[CVBS_OUT_W], v_new[CVBS_OUT_W];
+    int levels[2] = { 64, 200 };
+    for (int li = 0; li < 2; li++) {
+        for (int i = 0; i < CVBS_OUT_W; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            pu_ref[i] = g_pq_vc.u[i] = (int32_t)(rng % 90000u) - 45000;
+            rng = rng * 1664525u + 1013904223u;
+            pv_ref[i] = g_pq_vc.v[i] = (int32_t)(rng % 90000u) - 45000;
+            rng = rng * 1664525u + 1013904223u;
+            u_ref[i] = u_new[i] = (int32_t)(rng % 90000u) - 45000;
+            rng = rng * 1664525u + 1013904223u;
+            v_ref[i] = v_new[i] = (int32_t)(rng % 90000u) - 45000;
+        }
+        g_pq_vc.row = 10; g_pq_vc.field = 5; g_pq_vc.valid = 1;
+        struct rk_line_rec r;
+        memset(&r, 0, sizeof r);
+        r.v.row = 11; r.v.frames_completed = 5; r.valid = 1;
+        ref_pq_chroma_vertical(u_ref, v_ref, pu_ref, pv_ref, levels[li], 1.25f);
+        rk_pq_chroma_vertical(u_new, v_new, &r, levels[li], 1.25f);
+        assert(memcmp(u_ref, u_new, sizeof u_ref) == 0);
+        assert(memcmp(v_ref, v_new, sizeof v_ref) == 0);
+        assert(memcmp(pu_ref, g_pq_vc.u, sizeof pu_ref) == 0);
+        assert(memcmp(pv_ref, g_pq_vc.v, sizeof pv_ref) == 0);
+    }
+
+    /* Test rk_pq_luma_detail() bounded prefix/suffix vs full copied stc/sts table on short lines */
+    {
+        int16_t cc[CVBS_OUT_W], cs[CVBS_OUT_W], ccol_t[CVBS_OUT_W];
+        int16_t y_ref_d[CVBS_OUT_W], y_new_d[CVBS_OUT_W];
+        int32_t u_d[CVBS_OUT_W], v_d[CVBS_OUT_W];
+        for (int i = 0; i < CVBS_OUT_W; i++) {
+            rng = rng * 1664525u + 1013904223u; cc[i] = (int16_t)((int32_t)(rng >> 18) - 8192);
+            rng = rng * 1664525u + 1013904223u; cs[i] = (int16_t)((int32_t)(rng >> 18) - 8192);
+            rng = rng * 1664525u + 1013904223u; ccol_t[i] = (int16_t)((int32_t)(rng >> 18) - 8192);
+            rng = rng * 1664525u + 1013904223u; u_d[i] = (int32_t)(rng % 40000u) - 20000;
+            rng = rng * 1664525u + 1013904223u; v_d[i] = (int32_t)(rng % 40000u) - 20000;
+        }
+        const int short_xs[] = { 0, 1, 7, 8, 9, 319, 320, 639, 640 };
+        for (size_t si = 0; si < sizeof(short_xs) / sizeof(short_xs[0]); si++) {
+            int sx = short_xs[si];
+            int16_t sc = 4321, ss = -2345;
+            int16_t stc[CVBS_OUT_W], sts[CVBS_OUT_W];
+            for (int x = 0; x < CVBS_OUT_W; x++) {
+                stc[x] = x < sx ? cc[x] : sc;
+                sts[x] = x < sx ? cs[x] : ss;
+                y_ref_d[x] = y_new_d[x] = ycol[x];
+            }
+            rk_pq_luma_detail(y_ref_d, ccol_t, stc, sts, CVBS_OUT_W, 0, 0, (int16_t)bc2, (int16_t)bs2, u_d, v_d, 1, 32);
+            rk_pq_luma_detail(y_new_d, ccol_t, cc, cs, sx, sc, ss, (int16_t)bc2, (int16_t)bs2, u_d, v_d, 1, 32);
+            assert(memcmp(y_ref_d, y_new_d, sizeof y_ref_d) == 0);
+        }
+    }
+
+    /* Test fused streaming rk_fs_group_means() + rk_fs_run() equivalence vs full-block Q12 reference
+     * across randomized chunk boundaries, inverted FM, extreme bytes (-128..+127) and declick carry. */
+    {
+        enum { TOTAL_N = 4099 };
+        static uint8_t raw[TOTAL_N];
+        static int16_t ref_q[TOTAL_N];
+        static int16_t ref_means[TOTAL_N / 4];
+        for (int i = 0; i < TOTAL_N; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            uint8_t b = (uint8_t)(rng >> 24);
+            if ((i % 97) == 0) b = 0x80u;        /* -128 extreme */
+            else if ((i % 97) == 1) b = 0x7fu;   /* +127 extreme */
+            else if ((i % 97) == 2) b = 0x81u;   /* -127 extreme */
+            else if ((i % 97) == 3) b = 0x00u;
+            raw[i] = b;
+        }
+        fm_cvbs_demod_t dm;
+        memset(&dm, 0, sizeof dm);
+        dm.sample_rate_hz = 15360000u;
+        dm.detected_std = CVBS_STD_PAL;
+        dm.nom_line_samples = 15360000.0f / 15625.0f;
+        dm.sync_lpf_alpha = 0.05f;
+        g_st.click_rad = 1.6f;
+
+        for (int inv_fm = 0; inv_fm <= 1; inv_fm++) {
+            for (int declk = 0; declk <= 1; declk++) {
+                dm.invert_fm = inv_fm;
+                g_st.declick = declk;
+                const int32_t sgn = inv_fm ? -25939 : 25939;
+                rk_fx_tables_sync(&dm, dm.sample_rate_hz, 1);
+
+                /* Reference: full-block Q12 conversion + declick + 4-sample group means */
+                int32_t ref_last = 0;
+                for (int i = 0; i < TOTAL_N; i++) {
+                    int16_t q = (int16_t)(((int8_t)raw[i] * sgn + 128) >> 8);
+                    if (declk && TX.first_click <= 255 && TX.clk[raw[i]]) q = (int16_t)ref_last;
+                    else ref_last = q;
+                    ref_q[i] = q;
+                }
+                const uint32_t total_g = TOTAL_N / 4u;
+                for (uint32_t g = 0; g < total_g; g++) {
+                    ref_means[g] = (int16_t)((ref_q[4*g] + ref_q[4*g+1] + ref_q[4*g+2] + ref_q[4*g+3] + 2) >> 2);
+                }
+
+                /* Direct rk_fs_group_means() equivalence on aligned prefix */
+                static int16_t got_means[TOTAL_N / 4];
+                int32_t got_last = 0;
+                rk_fs_group_means(raw, got_means, total_g, sgn, declk, &got_last);
+                assert(memcmp(ref_means, got_means, total_g * sizeof(int16_t)) == 0);
+                assert(got_last == (int32_t)ref_q[total_g * 4u - 1u]);
+
+                /* Streaming rk_fs_run() across randomized chunk sizes (1,2,3,5,7,13,15,16,17,63,64,255,256,257...) */
+                rk_fs_reset();
+                g_fs.a4 = 0; g_fs.sl = 0; g_fs.prev_sl = 0; g_fs.slev = 0; g_fs.wlev = 0; g_fs.init = 0;
+                g_st.vp_samp = 0; g_st.render = 0;
+                dm.line_pos = 0.0f; dm.cur_line = 0; dm.hsync_locked = 0; dm.in_sync = 0;
+                const uint32_t splits[] = { 1, 2, 3, 5, 7, 13, 15, 16, 17, 63, 64, 65, 255, 256, 257, 513 };
+                uint32_t pos = 0, si = 0;
+                while (pos < TOTAL_N) {
+                    uint32_t chunk = splits[si++ % (sizeof(splits) / sizeof(splits[0]))];
+                    if (chunk > TOTAL_N - pos) chunk = TOTAL_N - pos;
+                    rk_fs_run(&dm, raw + pos, chunk);
+                    pos += chunk;
+                }
+                assert(g_fs.groups == total_g);
+                assert(g_fs.last == ref_last);
+                assert(g_fs.ntail == (TOTAL_N & 3u));
+                for (uint32_t t = 0; t < g_fs.ntail; t++)
+                    assert(g_fs.tail[t] == ref_q[total_g * 4u + t]);
+                for (uint32_t g = 0; g < total_g; g++)
+                    assert(g_fs.ring[g & (RK_FS_RING - 1u)] == ref_means[g]);
+            }
+        }
+    }
+    printf("fused_rot_yuv_nv12_and_pq_chroma_vertical: OK\n");
+    return 0;
+}
+'''
+    out = _compile_and_run(tmp_path, "rot_yuv_pq_test", code, extra_flags=["-DRK_NEON=0", f"-I{ROOT / 'device'}"])
+    assert "OK" in out
+    # Also cross-compile the AArch64 NEON path (and execute under qemu-aarch64 when installed, e.g. on Linux CI)
+    src = tmp_path / "rot_yuv_pq_test.c"
+    arm_exe = tmp_path / "rot_yuv_pq_arm64"
+    res = subprocess.run(
+        [sys.executable, "-m", "ziglang", "cc", "-target", "aarch64-linux-musl", "-O2", "-Wall", "-Wextra",
+         "-Werror", "-Wno-unused-function", "-UNDEBUG", "-DRK_NEON=1",
+         f"-I{ROOT / 'device'}", f"-I{ROOT / 's2'}",
+         f"-I{ROOT / 'third_party' / 'opendji' / 'sdr'}",
+         f"-I{ROOT / 'tinkerglass' / 'twotoz_analog'}",
+         str(src), "-o", str(arm_exe)],
+        capture_output=True, text=True,
+    )
+    assert res.returncode == 0, f"AArch64 NEON compile failed:\n{res.stderr}"
+    if shutil.which("qemu-aarch64"):
+        qres = subprocess.run(["qemu-aarch64", str(arm_exe)], capture_output=True, text=True)
+        assert qres.returncode == 0 and "OK" in qres.stdout, f"qemu-aarch64 failed:\n{qres.stdout}\n{qres.stderr}"
