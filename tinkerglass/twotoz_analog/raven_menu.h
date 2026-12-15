@@ -28,6 +28,9 @@
 #ifndef VM_AFTER_TUNE
 #define VM_AFTER_TUNE(vm) ((void)0)
 #endif
+#ifndef VM_RECORD_TOGGLE
+#define VM_RECORD_TOGGLE(vm) ((void)0)
+#endif
 
 #define VM_IDLE_CLOSE_MS   45000
 #define VM_REFRESH_MS      250
@@ -48,7 +51,7 @@ struct view_menu {
     pthread_cond_t cv;
     unsigned req, done;     /* redraw requests (under mu) */
     raven_model snap;       /* what to draw (under mu) */
-    struct vm_scene { int bar, menu, novideo, sel, band, ch, freq, level, dbm, locked, std, fps_feed, fps_out, screen, cur, scan_seq; } want, snap_scene;
+    struct vm_scene { int bar, menu, novideo, sel, band, ch, freq, level, dbm, locked, std, rec, fps_feed, fps_out, screen, cur, scan_seq; } want, snap_scene;
     int screen;             /* VM_SCR_*: what the open menu shows */
     int scan_sel;           /* scan result row */
     int grid_b, grid_c;     /* channel grid cursor */
@@ -73,6 +76,9 @@ struct view_menu {
     uint64_t show_until;             /* top bar Auto: shown until then (and while not locked) */
     uint64_t last_status_ms;
     char busy_path[256];
+    char rec_cmd_path[256];
+    char rec_state_path[256];
+    uint64_t last_rec_poll_ms;
 };
 
 enum { VM_SCR_MENU, VM_SCR_SCAN, VM_SCR_GRID, VM_SCR_RX, VM_SCR_DIAG, VM_SCR_ABOUT };
@@ -163,6 +169,10 @@ static void vm_sync_conf(struct view_menu *vm)
     vm->m.aspect = vm->conf.aspect;
     vm->m.topbar = vm->conf.topbar;
     vm->m.picture = vm->conf.picture;
+#ifdef RK_PROFILE_N3_0900
+    vm->m.gain_label = RK_GAIN_MODES[vm->conf.gain_mode].label;
+    vm->m.quad4 = vm->conf.quad4;
+#endif
 }
 
 /* --- actions ---------------------------------------------------------------------------- */
@@ -439,6 +449,9 @@ static void vm_load_diag(struct view_menu *vm)
     d->fields = rk_kv_int(buf, "st_fields", 0);
     d->shown = rk_kv_int(buf, "st_video0", 0);
     d->blocks = rk_kv_int(buf, "st_blocks", 0);
+#ifdef RK_PROFILE_N3_0900
+    d->rx_chains = rk_kv_int(buf, "rx_chains", 0);
+#endif
     d->gain_db = rk_kv_int(buf, "gain_db", 0);
     const char *gm = rk_kv_find(buf, "gain_mode");
     d->gain_auto = gm && !strncmp(gm, "auto", 4);
@@ -482,6 +495,20 @@ static void vm_rx_change(struct view_menu *vm, int dir)
         break;
     case RAVEN_RX_ASPECT:
         vm->m.aspect = vm->conf.aspect = (vm->conf.aspect + 3 + dir) % 3;
+#ifdef RK_PROFILE_N3_0900
+        break;
+    case RAVEN_RX_GAIN: {
+        int mode = (vm->conf.gain_mode + RK_GAIN_COUNT + dir) % RK_GAIN_COUNT;
+        vm->conf.gain_mode = mode;
+        vm->m.gain_label = RK_GAIN_MODES[mode].label;
+        snprintf(cmd, sizeof cmd, "set-gain %s\n", RK_GAIN_MODES[mode].value);
+        vm_rx_send(cmd);
+        break;
+    }
+    case RAVEN_RX_QUAD4:
+        vm->m.quad4 = vm->conf.quad4 = !vm->conf.quad4;
+        vm_rx_send(vm->conf.quad4 ? "set-4chain 1\n" : "set-4chain 0\n");
+#endif
         break;
     case RAVEN_RX_PICTURE:
         vm->conf.picture = (vm->conf.picture + 3 + dir) % 3;
@@ -584,11 +611,18 @@ static void vm_key(struct view_menu *vm, enum vm_key k)
         if (vm->sel == RAVEN_ROW_CHANNEL) vm_step_channel(vm, dir);
         else if (vm->sel == RAVEN_ROW_BAND) vm_step_band(vm, dir);
         else if (vm->sel == RAVEN_ROW_TOPBAR) vm_set_topbar(vm, (vm->m.topbar + dir + 3) % 3);
+#ifdef RK_PROFILE_N3_0900
+        else if (vm->sel == RAVEN_ROW_RECORD) VM_RECORD_TOGGLE(vm);
+#endif
         break;
     }
     case VM_OK:
         if (vm->sel == RAVEN_ROW_SCAN) {
             vm_scan_start(vm);
+#ifdef RK_PROFILE_N3_0900
+        } else if (vm->sel == RAVEN_ROW_RECORD) {
+            VM_RECORD_TOGGLE(vm);
+#endif
         } else if (vm->sel == RAVEN_ROW_RECEIVER) {
             vm->screen = VM_SCR_RX;
             vm->rx_sel = RAVEN_RX_STD;

@@ -68,6 +68,16 @@
 #include "keyfilter.h"
 #include "bgsupp.h"
 
+#ifdef RAVEN_N3_DISPLAY
+#include "tg_contract.h"
+typedef int (*push_frame_fn)(void *, int, void *);
+static pid_t g_owner;
+static int g_hidden_now;
+static int ui_active(void) {
+    pid_t owner = __atomic_load_n(&g_owner, __ATOMIC_ACQUIRE);
+    return owner && owner == getpid(); /* a fork without exec inherits the interposers */
+}
+#else
 TG_MOD("core.display");
 
 #define FRAME_SIZE ((long)TG_SCREEN_W * TG_SCREEN_H * 4)
@@ -199,6 +209,9 @@ int duss_hal_display_push_frame(void *handle, int plane, void *frame) {
     return g_real_push_frame ? g_real_push_frame(handle, plane, frame) : 0;
 }
 
+static int ui_active(void) { return __atomic_load_n(&g_active, __ATOMIC_RELAXED); }
+#endif
+
 /* ---- EVIOCGRAB block ------------------------------------------------------ */
 
 __attribute__((visibility("default")))
@@ -208,7 +221,7 @@ int ioctl(int fd, int request, ...) {
     unsigned long arg = va_arg(ap, unsigned long);
     va_end(ap);
     /* only in the initialised dji_glasses: its children may inherit LD_PRELOAD */
-    if ((unsigned int)request == (unsigned int)EVIOCGRAB && __atomic_load_n(&g_active, __ATOMIC_RELAXED)) return 0;
+    if ((unsigned int)request == (unsigned int)EVIOCGRAB && ui_active()) return 0;
     return (int)syscall(__NR_ioctl, fd, request, arg);
 }
 
@@ -233,7 +246,7 @@ static int is_evdev(int fd) {
 static ssize_t ui_read(int fd, void *buf, size_t count) {
     for (;;) {
         ssize_t r = (ssize_t)syscall(__NR_read, fd, buf, count);
-        if (r <= 0 || !__atomic_load_n(&g_active, __ATOMIC_RELAXED) ||
+        if (r <= 0 || !ui_active() ||
             (size_t)r % sizeof(struct input_event) || !is_evdev(fd))
             return r;
         size_t in = (size_t)r / sizeof(struct input_event);
@@ -241,6 +254,9 @@ static ssize_t ui_read(int fd, void *buf, size_t count) {
         /* all buttons behind a popup or a hidden GUI; a shown GUI loses only the lease's keys,
          * and none while it is busy (its menu needs them) */
         const unsigned *drop = g_kf_codes;
+#ifdef RAVEN_N3_DISPLAY
+        int ndrop = __atomic_load_n(&g_hidden_now, __ATOMIC_ACQUIRE) ? ncodes : 0;
+#else
         int ndrop = 0;
         if (__atomic_load_n(&g_popup_now, __ATOMIC_RELAXED) ||
             (__atomic_load_n(&g_hidden_now, __ATOMIC_RELAXED) && !__atomic_load_n(&g_alpha_now, __ATOMIC_RELAXED)))
@@ -249,6 +265,7 @@ static ssize_t ui_read(int fd, void *buf, size_t count) {
             drop = g_claim;
             ndrop = __atomic_load_n(&g_nclaim, __ATOMIC_ACQUIRE);
         }
+#endif
         size_t n = kf_filter(&g_kf, (struct input_event *)buf, in, drop, ndrop, g_kf_codes, ncodes);
         if (n < in) __atomic_fetch_add(&g_kf_dropped, in - n, __ATOMIC_RELAXED);
         if (n) return (ssize_t)(n * sizeof(struct input_event));
@@ -279,6 +296,10 @@ typedef struct __attribute__((packed)) {
 } gui_blend_t;
 typedef int (*blending_set_fn)(void *disp, signed char plane, void *cfg);
 
+#ifdef RAVEN_N3_DISPLAY
+#include "display_n3_ui.h"
+#include "display_n3.h"
+#else
 /* 1 while an app holds LOCK_EX on `path`; a stale file is removed */
 static int lock_held(const char *path, const char *what) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -921,3 +942,4 @@ int tg_mod_init(const tg_host *host) {
     if (r != 0) { TG_LOG(H, TG_ERROR, "no worker thread"); return -1; }
     return 0;
 }
+#endif /* RAVEN_N3_DISPLAY */

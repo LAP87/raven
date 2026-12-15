@@ -216,6 +216,10 @@ static const char *topbar_name(int t)
 
 #define MENU_H (132 + RAVEN_ROW_COUNT * ROW_H + 24 + 80)
 
+#ifdef RK_PROFILE_N3_0900
+_Static_assert(MENU_Y + MENU_H + 24 <= TG_UI_H, "menu card exceeds canvas");
+
+#endif
 void raven_menu_rows(int *top, int *bottom)
 {
     *top = MENU_Y - 24;            /* the card's shadow */
@@ -233,7 +237,11 @@ void raven_draw_menu(tg_ui *ui, const raven_model *m, int sel)
     tg_ui_rect(ui, MENU_X + 32, y - 2, MENU_W - 64, 2, 0, RV_LINE);
     char v[48], name[4];
     static const char *const names[RAVEN_ROW_COUNT] = {
+#ifdef RK_PROFILE_N3_0900
+        "Channel", "Band", "Scan", "Best signal", "Top bar", "Record", "Receiver", "Exit to digital",
+#else
         "Channel", "Band", "Scan", "Best signal", "Top bar", "Receiver", "Exit to digital",
+#endif
     };
     for (int r = 0; r < RAVEN_ROW_COUNT; r++, y += ROW_H) {
         int s = r == sel;
@@ -273,6 +281,12 @@ void raven_draw_menu(tg_ui *ui, const raven_model *m, int sel)
         case RAVEN_ROW_TOPBAR:
             row(ui, MENU_X, y, MENU_W, ROW_H, "Top bar", topbar_name(m->topbar), ROW_CHOICE, s, RV_TEXT);
             break;
+#ifdef RK_PROFILE_N3_0900
+        case RAVEN_ROW_RECORD:
+            row(ui, MENU_X, y, MENU_W, ROW_H, "Record", m->rec ? "REC" : "Off",
+                ROW_CHOICE, s, m->rec ? RV_RED : RV_MUTED);
+            break;
+#endif
         case RAVEN_ROW_RECEIVER:
             row(ui, MENU_X, y, MENU_W, ROW_H, "Receiver", NULL, ROW_LINK, s, RV_MUTED);
             break;
@@ -286,6 +300,11 @@ void raven_draw_menu(tg_ui *ui, const raven_model *m, int sel)
 
 #define RX_H (132 + RAVEN_RX_COUNT * ROW_H + 24 + 80)
 #define DIAG_H (132 + 10 * 64 + 24 + 80)
+#ifdef RK_PROFILE_N3_0900
+
+_Static_assert(MENU_Y + RX_H + 24 <= TG_UI_H && MENU_Y + DIAG_H + 24 <= TG_UI_H,
+               "receiver card exceeds canvas");
+#endif
 
 void raven_receiver_rows(int *top, int *bottom)
 {
@@ -307,6 +326,12 @@ void raven_draw_receiver(tg_ui *ui, const raven_model *m, int sel)
     row(ui, MENU_X, y, MENU_W, ROW_H, "Picture",
         m->picture == 1 ? "Sharp" : m->picture == 2 ? "Rescue" : "Auto",
         ROW_CHOICE, sel == RAVEN_RX_PICTURE, RV_TEXT); y += ROW_H;
+#ifdef RK_PROFILE_N3_0900
+    row(ui, MENU_X, y, MENU_W, ROW_H, "Gain", m->gain_label ? m->gain_label : "Auto",
+        ROW_CHOICE, sel == RAVEN_RX_GAIN, RV_TEXT); y += ROW_H;
+    row(ui, MENU_X, y, MENU_W, ROW_H, "4-Chain", m->quad4 ? "On" : "Off",
+        ROW_CHOICE, sel == RAVEN_RX_QUAD4, RV_TEXT); y += ROW_H;
+#endif
     row(ui, MENU_X, y, MENU_W, ROW_H, "Low latency (beta)",
         !m->beam ? "Off" : m->beam_state == RAVEN_ACTIVE ? "Active" :
         m->beam_state == RAVEN_FALLBACK ? "Fallback" : m->beam_state == RAVEN_CROPPED ? "Cropped" : "Syncing",
@@ -351,7 +376,12 @@ void raven_draw_diag(tg_ui *ui, const raven_model *m, const raven_diag *d)
         diag_row(ui, y, "Radio blocks / s", v, d->blocks >= 440 ? RV_TEXT : RV_WARN); y += 64;
         snprintf(v, sizeof v, "%+d dB %s", d->gain_db, d->gain_auto ? "auto" : "fixed");
         diag_row(ui, y, "Gain", v, RV_TEXT); y += 64;
+#ifdef RK_PROFILE_N3_0900
+        if (d->rx_chains > 0) snprintf(v, sizeof v, "%s (%dch)", d->demod, d->rx_chains);
+        else snprintf(v, sizeof v, "%s", d->demod);
+#else
         snprintf(v, sizeof v, "%s", d->demod);
+#endif
         diag_row(ui, y, "Decoder", v, RV_TEXT); y += 64;
         /* the picture per worker: st_dec_pct adds them up, so 2 workers read up to 200 % */
         if (d->workers > 0) {
@@ -391,6 +421,19 @@ void raven_draw_about(tg_ui *ui, const char *version)
     card(ui, x, y, ABOUT_W, ABOUT_H);
     draw_logo(ui, x + 40, y + 34, 64);
     char v[64];
+#ifdef RK_PROFILE_N3_0900
+    if (version && *version) snprintf(v, sizeof v, "Analog N3 · %s", version);
+    else snprintf(v, sizeof v, "Analog N3");
+    text_r(ui, TG_FONT_STRONG, x + ABOUT_W - 44, y + 66, v, RV_MUTED);
+    static const char *const lines[] = {
+        "5.8 GHz analog video on DJI Goggles N3, from the Sparrow 2 radio.",
+        "Free software under the GNU AGPL-3.0-or-later.",
+        "Based on github.com/LAP87/raven, n3-0900-port.",
+        "Copyright 2026 Raven contributors.",
+        "",
+        "Radio foundation: OpenDJI (MIT).",
+        "Third-party credits and licence notices are in notices/.",
+#else
     if (version && *version) snprintf(v, sizeof v, "Analog G3 · %s", version);
     else snprintf(v, sizeof v, "Analog G3");
     text_r(ui, TG_FONT_STRONG, x + ABOUT_W - 44, y + 66, v, RV_MUTED);
@@ -402,6 +445,7 @@ void raven_draw_about(tg_ui *ui, const char *version)
         "",
         "Radio foundation: OpenDJI (MIT).",
         "Third-party credits and licence notices are in NOTICE.",
+#endif
         "Distributed without warranty. You may share it under the AGPL.",
         "",
         "Not affiliated with, authorised or endorsed by DJI. DJI and DJI Goggles",

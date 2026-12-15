@@ -10,17 +10,20 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
 def _run_c(tmp_path: Path, name: str, source: str, extra_includes: list[Path] = ()) -> None:
     src = tmp_path / f"{name}.c"
     src.write_text(source, encoding="utf-8")
-    exe = tmp_path / name
+    exe = tmp_path / (name + '.exe' if sys.platform == 'win32' else name)
+    libraries = ['-lpthread'] if sys.platform == 'win32' else ['-ldl', '-lpthread']
     includes = [f"-I{p}" for p in (ROOT / "s2", ROOT / "tinkerglass" / "twotoz_analog", *extra_includes)]
     subprocess.run([sys.executable, "-m", "ziglang", "cc", "-O2", "-Wall", "-Wextra", "-Werror",
-                    "-Wno-unused-function", "-UNDEBUG", "-D_GNU_SOURCE", *includes, str(src), "-o", str(exe), "-ldl",
-                    "-lpthread"], check=True)
+                    "-Wno-unused-function", "-UNDEBUG", "-D_GNU_SOURCE", *includes, str(src), "-o", str(exe),
+                    *libraries], check=True)
     subprocess.run([str(exe)], check=True)
 
 
@@ -96,6 +99,14 @@ def _viewer_stubs(tmp_path):
     (stubs / "tg_contract.h").write_text(
         '#define TG_PATH_RUN "/tmp"\n#define TG_FILE_GUI_HIDE "gui_hide"\n#define TG_FILE_GUI_HIDDEN "gui_hidden"\n',
         encoding="utf-8")
+    if sys.platform == 'win32':
+        # Compile the same scaler and pthread helper without Linux HAL and lease APIs.
+        plane = (ROOT / 'tinkerglass/twotoz_analog/video0_plane.h').read_text(encoding='utf-8')
+        (tmp_path / 'video0_plane.h').write_text(
+            '#include <pthread.h>\n#include "rk_canvas.h"\n#include "ui/raven_overlay.h"\n'
+            + plane[plane.index('#define V0_PANEL_W'):plane.index('#define V0_VIDEO0')]
+            + plane[plane.index('static const struct rk_osd_raster *v0_osd;'):plane.index('/* present-step timings')],
+            encoding='utf-8')
     return stubs
 
 
@@ -163,6 +174,7 @@ int main(void)
 ''', extra_includes=[stubs])
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='requires Linux eventfd and pipe2')
 def test_video0_buffer_wake_and_verified_panel_sync(tmp_path):
     _run_c(tmp_path, "panel", r'''
 #include <assert.h>

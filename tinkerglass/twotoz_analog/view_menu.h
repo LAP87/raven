@@ -31,7 +31,15 @@
 
 #include "ui_internal.h"   /* the UI library's canvas struct, for an off-screen canvas */
 
+#ifdef RK_PROFILE_N3_0900
+struct view_menu;
+static void vm_record_toggle(struct view_menu *vm);
+
 #define VM_LEASE_KEYS(keys) v0_lease_keys(keys)
+#define VM_RECORD_TOGGLE(vm) vm_record_toggle(vm)
+#else
+#define VM_LEASE_KEYS(keys) v0_lease_keys(keys)
+#endif
 #include "raven_menu.h"
 
 #define VM_KEY_FD(i) (vm.ready ? vm.key_fd[i] : -1)
@@ -62,7 +70,11 @@ static tg_ui *vm_canvas_open(void)
  * whenever DJI's UI is restarted (seen: event1 after a tinkerglass session switch). */
 static int vm_open_input(const char *name, const char *fallback)
 {
+#ifdef RK_PROFILE_N3_0900
+    for (int n = 0; n < 64; n++) {
+#else
     for (int n = 0; n < 16; n++) {
+#endif
         char p[64], got[64] = "";
         snprintf(p, sizeof p, "%s/event%d", TG_PATH_INPUT_DIR, n);
         int fd = open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK);   /* no grab: DJI's UI shares them */
@@ -72,14 +84,35 @@ static int vm_open_input(const char *name, const char *fallback)
     }
     char p[64];
     snprintf(p, sizeof p, "%s/%s", TG_PATH_INPUT_DIR, fallback);
+#ifdef RK_PROFILE_N3_0900
+    int fd = open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd >= 0) {
+        char got[64] = "";
+        /* A known different device at the old event number is never a substitute. */
+        if (ioctl(fd, EVIOCGNAME(sizeof got - 1), got) > 0 && strcmp(got, name)) {
+            close(fd);
+            return -1;
+        }
+    }
+    return fd;
+#else
     return open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+#endif
 }
 
 static int vm_keys_open(struct view_menu *vm)
 {
     vm->key_fd[0] = vm_open_input("gpio_keys", TG_KEY_OK_DEV);
     vm->key_fd[1] = vm_open_input("omc_keys", TG_KEY_UP_DEV);
+#ifdef RK_PROFILE_N3_0900
+    if (vm->key_fd[0] < 0 && vm->key_fd[1] < 0) return -1;
+    if (vm->key_fd[1] < 0) vm_log("omc_keys absent; using gpio_keys only");
+    else if (vm->key_fd[0] < 0) vm_log("gpio_keys absent; using omc_keys only");
+    else vm_log("gpio_keys and omc_keys open");
+    return 0;
+#else
     return vm->key_fd[0] >= 0 && vm->key_fd[1] >= 0 ? 0 : -1;
+#endif
 }
 
 static int vm_busy(const struct view_menu *vm)
@@ -95,13 +128,27 @@ static void vm_init(struct view_menu *vm, const char *logo)
 {
     vm_brain_init(vm, 0u);
     const char *root = getenv("RK_RUN_ROOT");
+#ifdef RK_PROFILE_N3_0900
+    const char *r = (root && *root) ? root : TG_PATH_RUN;
+    snprintf(vm->busy_path, sizeof vm->busy_path, "%s/%s", r, TG_FILE_UI_BUSY);
+    snprintf(vm->rec_cmd_path, sizeof vm->rec_cmd_path, "%s/record.cmd", r);
+    snprintf(vm->rec_state_path, sizeof vm->rec_state_path, "%s/record.state", r);
+#else
     snprintf(vm->busy_path, sizeof vm->busy_path, "%s/%s", root && *root ? root : TG_PATH_RUN, TG_FILE_UI_BUSY);
+#endif
     if (access(RK_ANALOG_IPC "/no_menu", F_OK) == 0) { vm_log("off (no_menu)"); return; }
     vm->ui = vm_canvas_open();
     vm->ovl[0] = calloc(1, sizeof *vm->ovl[0]);
     vm->ovl[1] = calloc(1, sizeof *vm->ovl[1]);
     if (!vm->ui || !vm->ovl[0] || !vm->ovl[1] || vm_keys_open(vm) < 0) {
+#ifdef RK_PROFILE_N3_0900
+        char msg[128];
+        snprintf(msg, sizeof msg, "unavailable (ui=%d ovl0=%d ovl1=%d fd0=%d fd1=%d)",
+                 vm->ui != NULL, vm->ovl[0] != NULL, vm->ovl[1] != NULL, vm->key_fd[0], vm->key_fd[1]);
+        vm_log(msg);
+#else
         vm_log("unavailable (fonts, memory or buttons)");
+#endif
         return;
     }
     /* touch the canvas and the block tables now, not on the first 5D press (~1 s of page faults) */
@@ -127,6 +174,57 @@ static void vm_lease_ready(struct view_menu *vm)
     if (vm->ready) v0_lease_keys(vm->open ? VM_KEYS_OPEN : VM_KEYS_CLOSED);
 }
 
+#ifdef RK_PROFILE_N3_0900
+static enum vm_key vm_map(unsigned code)
+{
+    switch (code) {
+    case TG_KEY_OK_CODE: return VM_OK;
+    case TG_KEY_BACK_CODE: return VM_BACK;
+    case TG_KEY_UP_CODE: return VM_UP;
+    case TG_KEY_DOWN_CODE: return VM_DOWN;
+    case TG_KEY_LEFT_CODE: return VM_LEFT;
+    case TG_KEY_RIGHT_CODE: return VM_RIGHT;
+    default: return VM_NONE;
+    }
+}
+
+static void vm_record_toggle(struct view_menu *vm)
+{
+    if (!vm->rec_cmd_path[0]) return;
+    char tmp[272];
+    snprintf(tmp, sizeof tmp, "%s.tmp", vm->rec_cmd_path);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        vm_log("record command open failed");
+        return;
+    }
+    static const char cmd[] = "toggle\n";
+    ssize_t wr = write(fd, cmd, sizeof cmd - 1);
+    int ok = close(fd) == 0 && wr == (ssize_t)(sizeof cmd - 1);
+    if (!ok || rename(tmp, vm->rec_cmd_path) != 0) {
+        unlink(tmp);
+        vm_log("record command write failed");
+        return;
+    }
+    vm->show_until = vm_ms() + VM_AUTO_SHOW_MS;
+    vm->last_rec_poll_ms = 0;   /* pick up the updated state on the next poll */
+    vm->dirty = 1;
+}
+
+static void vm_poll_record(struct view_menu *vm, uint64_t now)
+{
+    if (!vm->rec_state_path[0] || (vm->last_rec_poll_ms && now - vm->last_rec_poll_ms < 200)) return;
+    vm->last_rec_poll_ms = now;
+    char buf[128];
+    long n = rk_read_text(vm->rec_state_path, buf, sizeof buf);
+    if (n <= 0) return;
+    int rec = rk_kv_int(buf, "rec", 0) != 0;
+    if (rec != vm->m.rec) {
+        vm->m.rec = rec;
+        vm->show_until = now + VM_AUTO_SHOW_MS;
+        vm->dirty = 1;
+    }
+#else
 static enum vm_key vm_map(int dev, unsigned code)
 {
     if (dev == 0) {
@@ -139,6 +237,7 @@ static enum vm_key vm_map(int dev, unsigned code)
         if (code == TG_KEY_RIGHT_CODE) return VM_RIGHT;
     }
     return VM_NONE;
+#endif
 }
 
 /* Read the buttons; video_up: a picture (or the waiting card) is on VIDEO0, the menu may open. */
@@ -148,12 +247,19 @@ static void vm_poll_keys(struct view_menu *vm, int video_up)
     int busy = vm_busy(vm);
     uint64_t now = vm_ms();
     for (int i = 0; i < 2; i++) {
+#ifdef RK_PROFILE_N3_0900
+        if (vm->key_fd[i] < 0) continue;
+#endif
         struct input_event ev[16];
         ssize_t r;
         while ((r = read(vm->key_fd[i], ev, sizeof ev)) > 0) {
             for (size_t j = 0; j < (size_t)r / sizeof ev[0]; j++) {
                 if (ev[j].type != EV_KEY || ev[j].value == 0) continue;
+#ifdef RK_PROFILE_N3_0900
+                enum vm_key k = vm_map(ev[j].code);
+#else
                 enum vm_key k = vm_map(i, ev[j].code);
+#endif
                 if (k == VM_NONE) continue;
                 /* DJI's own menu has the buttons while it is busy */
                 if (busy) continue;
@@ -162,8 +268,19 @@ static void vm_poll_keys(struct view_menu *vm, int video_up)
                 vm_key(vm, k);
             }
         }
+#ifdef RK_PROFILE_N3_0900
+        if (!r || (r < 0 && errno == ENODEV)) {
+            close(vm->key_fd[i]);
+            vm->key_fd[i] = -1;
+            vm_log("input disconnected; continuing VIDEO0");
+        }
     }
     vm_tick(vm, now);
+    vm_poll_record(vm, now);
+#else
+    }
+    vm_tick(vm, now);
+#endif
     if (!vm->osd_seen && now - vm->last_refresh_ms >= VM_REFRESH_MS) {
         vm->last_refresh_ms = now;
         int locked = vm->m.locked;
@@ -172,6 +289,15 @@ static void vm_poll_keys(struct view_menu *vm, int video_up)
     }
 }
 
+#ifdef RK_PROFILE_N3_0900
+/* The receiver OSD (the old top bar) under the Top bar setting. Auto: while there is no lock,
+ * while recording, and for a few seconds after a change. */
+static int vm_topbar_visible(const struct view_menu *vm)
+{
+    if (vm->m.topbar == RAVEN_TOPBAR_ON || (!vm->ready && vm->m.topbar != RAVEN_TOPBAR_OFF)) return 1;
+    if (vm->m.topbar == RAVEN_TOPBAR_OFF) return 0;
+    return vm->open || vm->m.rec || vm_ms() < vm->show_until;
+#else
 /* The receiver OSD (the old top bar) under the Top bar setting. Auto: while there is no lock and
  * for a few seconds after a change. */
 static int vm_topbar_visible(const struct view_menu *vm)
@@ -179,6 +305,7 @@ static int vm_topbar_visible(const struct view_menu *vm)
     if (vm->m.topbar == RAVEN_TOPBAR_ON || (!vm->ready && vm->m.topbar != RAVEN_TOPBAR_OFF)) return 1;
     if (vm->m.topbar == RAVEN_TOPBAR_OFF) return 0;
     return vm->open || vm_ms() < vm->show_until;
+#endif
 }
 
 /* The daemon's OSD state (NULL: none yet): the tuned channel and what the receiver sees. */
@@ -229,6 +356,9 @@ static struct vm_scene vm_scene_now(const struct view_menu *vm)
     sc.freq = vm->m.freq;
     sc.locked = vm->m.locked;
     sc.std = vm->m.std;
+#ifdef RK_PROFILE_N3_0900
+    sc.rec = vm->m.rec;
+#endif
     if (sc.bar || sc.menu) {   /* the signal is drawn in the bar and the menu header */
         sc.level = raven_signal_level(vm->m.dbm);
         sc.dbm = vm->m.dbm;

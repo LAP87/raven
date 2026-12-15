@@ -204,7 +204,11 @@ int main(int argc, char **argv)
 
     static struct view_menu vm;
     int running = view_is_running();
+#ifdef RK_PROFILE_N3_0900
+    vm_brain_init(&vm, (1u << RAVEN_ROW_RECORD) | (running ? 0u : 1u << RAVEN_ROW_EXIT));
+#else
     vm_brain_init(&vm, running ? 0u : 1u << RAVEN_ROW_EXIT);
+#endif
     vm_load_status(&vm);
     vm_load_scan(&vm);
     vm.open = 1;
