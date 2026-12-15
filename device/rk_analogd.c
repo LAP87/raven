@@ -3381,7 +3381,8 @@ int c_main(int argc, char **argv)
             if (S.live && sq != rendered_seq && nu - last_render >= RENDER_MIN_US) {
                 rendered_seq = sq;
                 last_render = nu;
-                if (g_canvas_viewer && ld_acq(&g_disp_direct_seq) == sq) {
+                u32 dsq = ld_acq(&g_disp_direct_seq);
+                if (g_canvas_viewer && dsq && (s32)(dsq - sq) >= 0) {
                     /* Field already published directly by field_done(); only refresh OSD state. */
                     struct rk_osd_state *osd = &g_shared_canvas->osd;
                     rk_osd_write_begin(osd);
@@ -3400,6 +3401,7 @@ int c_main(int argc, char **argv)
             }
         } else if (ldi(&g_stream_want)) {
             stream_pause();
+            st_rel(&g_disp_direct_seq, 0u);
             S.locked = 0;
             S.hsync = 0;
         }
