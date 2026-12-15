@@ -1326,12 +1326,14 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             rd_pos = pos;
             blk_in_done += want;
         }
-        /* the block's last chunk: its FM and level before the block goes out */
+        /* the block's last chunk: its FM, level and packed QuadFusion weights before the block goes out */
         if (!rk_cp_drain(&pw)) goto dma_failed;
         {
             uint32_t lp = rk_log2q3(pw), ln = rk_log2q3(nin / 4u);
             uint32_t lv = lp > ln ? lp - ln : 0u;
             h->info |= (lv > 255u ? 255u : lv) << 16;
+            RK_CP_INV((uintptr_t)(RK_CP_DIAG + RK_CP_D_WEIGHTS * 4u), 4u);
+            h->tick = *(const volatile uint32_t *)(uintptr_t)(RK_CP_DIAG + RK_CP_D_WEIGHTS * 4u);
             if (fast) h->cvr = (h->cvr & 0x00ffffffu) |
                                fg_block(base, ring_base, ring_len, rd_pos * sb, sb, lv, nin) << 24;
         }

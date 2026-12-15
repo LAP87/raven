@@ -34,6 +34,9 @@ struct rk_osd_state {
     char ant[12];                 /* "ANT 2", "POWER AUTO" */
     char best[24];                /* "BEST R5 5806MHZ" */
     int16_t scan_dbm[RK_OSD_SCAN_MAX];
+    uint8_t fusion_weights[4];    /* actual QuadFusion per-antenna weights (0..255, fixed order) */
+    uint8_t fusion_lanes;         /* 4 on G3, 2 on N3 (active chains: indices 2, 3) */
+    uint8_t signal_pct;           /* overall signal quality 0..100 (independent of relative weights) */
 };
 
 #define RK_OSD_ACCENT 0xff2fd3c8u /* Raven teal */

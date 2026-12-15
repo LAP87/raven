@@ -1,0 +1,262 @@
+"""Regression tests for Raven Selectable OSD modes (Classic | Rapid | Auto | Off).
+
+Covers (host-tested):
+1. Persistent config parsing/saving of osd_mode (classic/rapid/auto/off) + legacy topbar= fallback.
+2. Rapid OSD QuadFusion bar normalization: fixed antenna order (never sorted), G3 4 lanes vs N3 2
+   lanes (RXDFE2/3 indices 2 and 3), zero/max clamping, and independent signal quality percentage.
+3. Menu cycling order: Classic <-> Rapid <-> Auto <-> Off.
+4. Auto mode visibility state machine: entry hold, channel/freq change, lock loss/recovery,
+   poor-signal hysteresis (enter <= 45%, exit >= 58%), and minimum visibility duration (4000 ms).
+5. Off mode: skips OSD bar and no-video overlay while preserving menu visibility.
+6. CP job struct layout invariant (sizeof(struct rk_cp_job) == 56) after adding RK_CP_D_WEIGHTS.
+"""
+
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+TG_ANALOG = ROOT / "tinkerglass" / "twotoz_analog"
+S2_DIR = ROOT / "s2"
+
+
+def _zig_cc(src_c: Path, out_exe: Path, extra_flags=None):
+    cmd = [
+        sys.executable, "-m", "ziglang", "cc",
+        "-O2", "-UNDEBUG", "-Wall", "-Wextra", "-Werror",
+        f"-I{TG_ANALOG}",
+        f"-I{TG_ANALOG / 'ui'}",
+        f"-I{S2_DIR}",
+        str(src_c),
+        "-o", str(out_exe),
+    ]
+    if extra_flags:
+        cmd.extend(extra_flags)
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    assert res.returncode == 0, f"compile failed:\n{res.stdout}\n{res.stderr}"
+
+
+def test_osd_mode_config_persistence_and_legacy_fallback(tmp_path):
+    src = tmp_path / "test_conf.c"
+    exe = tmp_path / ("test_conf.exe" if sys.platform == "win32" else "test_conf")
+    src.write_text(r"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "analog_conf.h"
+
+int main(void) {
+    rk_conf_t c;
+
+    /* Default is Classic (2) */
+    rk_conf_parse(&c, "");
+    assert(c.topbar == 2);
+    assert(strcmp(rk_osd_mode_name(c.topbar), "classic") == 0);
+
+    /* Explicit osd_mode values */
+    rk_conf_parse(&c, "osd_mode=classic\n"); assert(c.topbar == 2);
+    rk_conf_parse(&c, "osd_mode=rapid\n");   assert(c.topbar == 3);
+    rk_conf_parse(&c, "osd_mode=auto\n");    assert(c.topbar == 1);
+    rk_conf_parse(&c, "osd_mode=off\n");     assert(c.topbar == 0);
+
+    /* osd_mode takes precedence over legacy topbar= */
+    rk_conf_parse(&c, "topbar=on\nosd_mode=rapid\n");
+    assert(c.topbar == 3);
+
+    /* Legacy topbar= fallback when osd_mode is absent */
+    rk_conf_parse(&c, "topbar=off\n");   assert(c.topbar == 0);
+    rk_conf_parse(&c, "topbar=auto\n");  assert(c.topbar == 1);
+    rk_conf_parse(&c, "topbar=on\n");    assert(c.topbar == 2);
+    rk_conf_parse(&c, "topbar=rapid\n"); assert(c.topbar == 3);
+
+    /* Round-trip save & load via TG_DATA_DIR */
+    const char *dir = getenv("TG_DATA_DIR");
+    assert(dir && *dir);
+    char conf_path[512];
+    rk_data_dir_path(conf_path, sizeof conf_path, "analog.conf");
+    int modes[4] = { 2, 3, 1, 0 };
+    for (int i = 0; i < 4; i++) {
+        remove(conf_path); /* Windows rename() does not overwrite existing files */
+        rk_conf_parse(&c, "");
+        c.topbar = modes[i];
+        assert(rk_conf_save(&c) == 0);
+        rk_conf_t loaded;
+        assert(rk_conf_load(&loaded) == 0);
+        assert(loaded.topbar == modes[i]);
+    }
+    return 0;
+}
+""")
+    _zig_cc(src, exe, extra_flags=[f"-I{tmp_path}"])
+    env = {"TG_DATA_DIR": str(tmp_path)}
+    res = subprocess.run([str(exe)], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, f"failed:\n{res.stdout}\n{res.stderr}"
+
+
+def test_rapid_fusion_bars_and_auto_hysteresis(tmp_path):
+    """Compiles raven_rapid_bar_lengths + Auto/Off/Rapid state machine logic and verifies invariants."""
+    (tmp_path / "tg_ui.h").write_text(r"""
+#ifndef MOCK_TG_UI_H
+#define MOCK_TG_UI_H
+#include <stdint.h>
+typedef struct tg_ui tg_ui;
+#define TG_UI_W 1920
+#define TG_UI_H 1080
+enum { TG_FONT_SMALL, TG_FONT_BODY, TG_FONT_STRONG, TG_FONT_TITLE };
+uint32_t *tg_ui_pixels(tg_ui *ui);
+int tg_ui_line_height(tg_ui *ui, int font);
+int tg_ui_text_width(tg_ui *ui, int font, const char *s);
+int tg_ui_text(tg_ui *ui, int font, int x, int y, const char *s, uint32_t c);
+void tg_ui_rect(tg_ui *ui, int x, int y, int w, int h, int r, uint32_t c);
+void tg_ui_outline(tg_ui *ui, int x, int y, int w, int h, int r, int t, uint32_t c);
+#endif
+""")
+    src = tmp_path / "test_osd_logic.c"
+    exe = tmp_path / ("test_osd_logic.exe" if sys.platform == "win32" else "test_osd_logic")
+    src.write_text(r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+/* Pull in rk_cp_fusion.h to assert job struct size invariant */
+#include "rk_cp_fusion.h"
+#include "rk_osd.h"
+#include "tg_ui.h"
+
+static uint32_t dummy_px[4];
+uint32_t *tg_ui_pixels(tg_ui *ui) { (void)ui; return dummy_px; }
+int tg_ui_line_height(tg_ui *ui, int font) { (void)ui; (void)font; return 32; }
+int tg_ui_text_width(tg_ui *ui, int font, const char *s) { (void)ui; (void)font; return (int)strlen(s) * 16; }
+int tg_ui_text(tg_ui *ui, int font, int x, int y, const char *s, uint32_t c) {
+    (void)ui; (void)font; (void)x; (void)y; (void)c; return (int)strlen(s) * 16;
+}
+void tg_ui_rect(tg_ui *ui, int x, int y, int w, int h, int r, uint32_t c) {
+    (void)ui; (void)x; (void)y; (void)w; (void)h; (void)r; (void)c;
+}
+void tg_ui_outline(tg_ui *ui, int x, int y, int w, int h, int r, int t, uint32_t c) {
+    (void)ui; (void)x; (void)y; (void)w; (void)h; (void)r; (void)t; (void)c;
+}
+
+#include "ui/raven_ui.c"
+
+/* Mirror of raven_menu.h Auto hysteresis and OSD step logic for deterministic time testing */
+#define AUTO_SHOW_MS    4000u
+#define AUTO_POOR_ENTER 45
+#define AUTO_POOR_EXIT  58
+
+typedef struct {
+    int mode;
+    int open;
+    int locked;
+    int signal_pct;
+    int auto_poor;
+    uint64_t show_until;
+} osd_ctrl_t;
+
+static void ctrl_auto_update(osd_ctrl_t *c, uint64_t now) {
+    if (!c->locked) { c->auto_poor = 0; return; }
+    if (c->signal_pct <= AUTO_POOR_ENTER) c->auto_poor = 1;
+    else if (c->auto_poor && c->signal_pct >= AUTO_POOR_EXIT) {
+        c->auto_poor = 0;
+        c->show_until = now + AUTO_SHOW_MS;
+    }
+}
+
+static int ctrl_visible(const osd_ctrl_t *c, uint64_t now) {
+    if (c->mode == RAVEN_TOPBAR_OFF) return 0;
+    if (c->mode == RAVEN_TOPBAR_CLASSIC || c->mode == RAVEN_TOPBAR_RAPID) return 1;
+    return c->open || !c->locked || c->auto_poor || now < c->show_until;
+}
+
+static int step_mode(int cur, int dir) {
+    static const int order[4] = {
+        RAVEN_TOPBAR_CLASSIC, RAVEN_TOPBAR_RAPID, RAVEN_TOPBAR_AUTO, RAVEN_TOPBAR_OFF
+    };
+    int idx = 0;
+    for (int i = 0; i < 4; i++) if (order[i] == cur) { idx = i; break; }
+    return order[(idx + dir + 4) % 4];
+}
+
+int main(void) {
+    /* 1. CP job struct size invariant & cache-line isolated diag slot */
+    assert(sizeof(struct rk_cp_job) == 56);
+    assert(RK_CP_D_WEIGHTS < 32 && (RK_CP_D_WEIGHTS % 8) == 0);
+
+    /* 2. Menu cycling order: Classic -> Rapid -> Auto -> Off -> Classic */
+    assert(step_mode(RAVEN_TOPBAR_CLASSIC, 1) == RAVEN_TOPBAR_RAPID);
+    assert(step_mode(RAVEN_TOPBAR_RAPID,   1) == RAVEN_TOPBAR_AUTO);
+    assert(step_mode(RAVEN_TOPBAR_AUTO,    1) == RAVEN_TOPBAR_OFF);
+    assert(step_mode(RAVEN_TOPBAR_OFF,     1) == RAVEN_TOPBAR_CLASSIC);
+    assert(step_mode(RAVEN_TOPBAR_CLASSIC,-1) == RAVEN_TOPBAR_OFF);
+
+    /* 3. G3 Rapid fusion bars: 4 lanes, fixed order (never sorted), normalized to max */
+    int g3_w[4] = { 50, 200, 100, 0 };
+    int out[4] = { -1, -1, -1, -1 }, cnt = 0;
+    raven_rapid_bar_lengths(g3_w, 4, 136, out, &cnt);
+    assert(cnt == 4);
+    assert(out[0] == 34);   /* 50/200 * 136 = 34 */
+    assert(out[1] == 136);  /* strongest -> full width */
+    assert(out[2] == 68);   /* 100/200 * 136 = 68 */
+    assert(out[3] == 0);    /* zero weight -> zero length */
+
+    /* All zero weights -> all zero bars (no divide by zero) */
+    int zero_w[4] = { 0, 0, 0, 0 };
+    raven_rapid_bar_lengths(zero_w, 4, 136, out, &cnt);
+    assert(cnt == 4 && out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0);
+
+    /* 4. N3 Rapid fusion bars: 2 lanes using RXDFE2/3 (indices 2 and 3), never sorted */
+    int n3_w[4] = { 255, 255, 60, 120 };   /* indices 0,1 must be ignored on N3 */
+    raven_rapid_bar_lengths(n3_w, 2, 136, out, &cnt);
+    assert(cnt == 2);
+    assert(out[0] == 68);   /* lane 2: 60/120 * 136 = 68 */
+    assert(out[1] == 136);  /* lane 3: 120/120 * 136 = 136 */
+    assert(out[2] == 0 && out[3] == 0);
+
+    /* 5. Auto mode: entry hold -> hides when stable -> poor hysteresis -> relock */
+    osd_ctrl_t c = { .mode = RAVEN_TOPBAR_AUTO, .locked = 1, .signal_pct = 80, .show_until = 4000u };
+    assert(ctrl_visible(&c, 1000u) == 1);   /* visible on analog entry */
+    assert(ctrl_visible(&c, 4000u) == 0);   /* hides once stable and hold expired */
+
+    /* Drop into poor signal (<= 45%) */
+    c.signal_pct = 45;
+    ctrl_auto_update(&c, 5000u);
+    assert(c.auto_poor == 1);
+    assert(ctrl_visible(&c, 5000u) == 1);
+
+    /* Hysteresis band (46..57%): must NOT hide prematurely */
+    c.signal_pct = 55;
+    ctrl_auto_update(&c, 6000u);
+    assert(c.auto_poor == 1);
+    assert(ctrl_visible(&c, 6000u) == 1);
+
+    /* Recover >= 58%: exits poor state, holds for minimum duration 4000 ms */
+    c.signal_pct = 58;
+    ctrl_auto_update(&c, 7000u);
+    assert(c.auto_poor == 0);
+    assert(ctrl_visible(&c, 10999u) == 1);
+    assert(ctrl_visible(&c, 11000u) == 0);
+
+    /* Signal loss keeps Auto visible indefinitely until lock returns + hold */
+    c.locked = 0; c.signal_pct = 0;
+    ctrl_auto_update(&c, 12000u);
+    assert(ctrl_visible(&c, 20000u) == 1);
+
+    /* 6. Off mode: always hidden regardless of lock/poor/menu */
+    c.mode = RAVEN_TOPBAR_OFF;
+    c.open = 1;
+    assert(ctrl_visible(&c, 20000u) == 0);
+
+    /* 7. Classic and Rapid: always visible */
+    c.mode = RAVEN_TOPBAR_CLASSIC; c.open = 0; c.locked = 1; c.signal_pct = 90;
+    assert(ctrl_visible(&c, 50000u) == 1);
+    c.mode = RAVEN_TOPBAR_RAPID;
+    assert(ctrl_visible(&c, 50000u) == 1);
+
+    return 0;
+}
+""")
+    _zig_cc(src, exe, extra_flags=[f"-I{tmp_path}"])
+    res = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert res.returncode == 0, f"failed:\n{res.stdout}\n{res.stderr}"

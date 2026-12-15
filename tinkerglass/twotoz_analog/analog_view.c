@@ -74,7 +74,7 @@ static struct rk_osd_state osd_state;
 static struct rk_osd_raster osd_raster;
 static int osd_ready;
 
-static void update_osd(void)
+static void update_osd(int need_raster)
 {
     if (!shared_canvas) {
         osd_ready = 0;
@@ -87,11 +87,11 @@ static void update_osd(void)
         if (!osd_ready || memcmp((const char *)&next + skip, (const char *)&osd_state + skip,
                                  sizeof(next) - skip) != 0) {
             osd_state = next;
-            rk_osd_rasterize(&osd_state, &osd_raster);
+            if (need_raster) rk_osd_rasterize(&osd_state, &osd_raster);
             osd_ready = 1;
         }
     }
-    v0_osd = osd_ready ? &osd_raster : NULL;
+    v0_osd = (osd_ready && need_raster) ? &osd_raster : NULL;
 }
 
 /* The OSD on a native-height NV12 copy in cached memory (the tg_ui fallback path). */
@@ -779,7 +779,7 @@ static int present_video(tg_ui *ui, const struct fps_counter *fps)
     if (native_frame) {
         memcpy(nv12, native_frame->pixels.y, luma_size);
         memcpy(nv12 + luma_size, native_frame->pixels.uv, luma_size / 2u);
-        update_osd();
+        update_osd(1);
         compose_osd_native(nv12, nv12 + luma_size, height);
     } else {
         convert_frame();
@@ -1061,12 +1061,15 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         if (frame_watch >= 0) drain_canvas_watch(&frame_watch);
         uint32_t previous_sequence = shared_sequence;
         int status = start->demod_ready ? read_canvas(&shown) : -1;
-        if (!beam.front || !last_osd_us || (loop_us - last_osd_us >= 100000u)) {
+        if (!last_osd_us || (loop_us - last_osd_us >= 100000u)) {
             last_osd_us = loop_us;
-            update_osd();
             #ifndef RK_NO_RAVEN_MENU
+            int need_raster = !vm.ready && vm_topbar_visible(&vm);
+            update_osd(need_raster);
             vm_osd(&vm, osd_ready ? &osd_state : NULL);
             if (vm.ready || !vm_topbar_visible(&vm)) v0_osd = NULL;   /* the RAVEN bar replaces the old OSD */
+            #else
+            update_osd(1);
             #endif
         }
         if (native_frame) {

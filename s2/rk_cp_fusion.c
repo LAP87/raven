@@ -160,6 +160,21 @@ static void rk_cp_main(uint32_t stock_rbar12, uint32_t stock_rasr12)
             diag[RK_CP_D_CP_CYCLES_MIN] = cycles;
         diag[RK_CP_D_CP_COUNT] = diag[RK_CP_D_CP_COUNT] + 1u;
         diag[RK_CP_D_CP_SAMPLES] = job->count;
+        {
+            /* Pack actual QuadFusion antenna weights (L1 magnitude of complex Q13 weight,
+             * scaled 0..255; sum(|re|+|im|) <= 8192) into one 32-bit telemetry word. */
+            uint32_t packed = 0u;
+            for (unsigned a = 0u; a < 4u; ++a) {
+                uint32_t w = fusion.weights[a];
+                int32_t re = (int16_t)(w & 0xffffu);
+                int32_t im = (int16_t)(w >> 16);
+                uint32_t mag = (uint32_t)(re < 0 ? -re : re) + (uint32_t)(im < 0 ? -im : im);
+                uint32_t q = (mag * 255u + 4096u) >> 13;
+                if (q > 255u) q = 255u;
+                packed |= q << (a * 8u);
+            }
+            diag[RK_CP_D_WEIGHTS] = packed;
+        }
         done = request;
         __atomic_store_n(&job->done, done, __ATOMIC_RELEASE);
     }

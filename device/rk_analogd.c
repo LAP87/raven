@@ -1528,10 +1528,13 @@ static void reader_main(void)
     sti(&g_reader_busy, 0);
 }
 
+static u32 g_fusion_weights;
+
 static void agc_block(const u32 *h)
 {
     static u32 seq;
     u32 info = h[7];
+    st_rel(&g_fusion_weights, h[4]);
     u32 lv = (info >> 16) & 0xffu, gn = info >> 25;
     st_rel(&g_lvl, lv | (gn << 8) | ((++seq & 0xffffu) << 16));
     g_gain_level_cdb = (lv * 3760u + 500u) / 1000u;
@@ -2374,6 +2377,28 @@ static void osd_state(struct rk_osd_state *o, u32 show_lock, u32 show_std)
     freq_label(S.freq_mhz, lab);
     copy_str(o->band, sizeof(o->band), lab);
     copy_str(o->ant, sizeof(o->ant), osd_antenna());
+    {
+        u32 fw = ld_acq(&g_fusion_weights);
+        o->fusion_weights[0] = (u8)(fw & 0xffu);
+        o->fusion_weights[1] = (u8)((fw >> 8) & 0xffu);
+        o->fusion_weights[2] = (u8)((fw >> 16) & 0xffu);
+        o->fusion_weights[3] = (u8)((fw >> 24) & 0xffu);
+#ifdef RK_N3
+        o->fusion_lanes = 2u;
+#else
+        o->fusion_lanes = 4u;
+#endif
+        if (!show_lock) {
+            o->signal_pct = 0u;
+        } else {
+            /* Overall signal quality percentage (0..100) derived from dBm,
+             * independent of relative fusion weights. */
+            s32 q = ((S.dbm + 95) * 100) / 45;
+            if (q < 0) q = 0;
+            if (q > 100) q = 100;
+            o->signal_pct = (u8)q;
+        }
+    }
     o->scan_n = 0;
     if (g_scan_n && now_ms() < g_scan_shown_until) {
         u32 n = g_scan_n < RK_OSD_SCAN_MAX ? g_scan_n : RK_OSD_SCAN_MAX;

@@ -191,35 +191,50 @@ static void vm_poll_keys(struct view_menu *vm, int video_up)
     }
 }
 
-/* The receiver OSD (the old top bar) under the Top bar setting. Auto: while there is no lock and
- * for a few seconds after a change. */
+/* OSD visibility under OSD Mode (Classic | Rapid | Auto | Off). */
 static int vm_topbar_visible(const struct view_menu *vm)
 {
-    if (vm->m.topbar == RAVEN_TOPBAR_ON || (!vm->ready && vm->m.topbar != RAVEN_TOPBAR_OFF)) return 1;
     if (vm->m.topbar == RAVEN_TOPBAR_OFF) return 0;
-    return vm->open || vm_ms() < vm->show_until;
+    if (vm->m.topbar == RAVEN_TOPBAR_CLASSIC || vm->m.topbar == RAVEN_TOPBAR_RAPID || !vm->ready) return 1;
+    return vm->open || !vm->m.locked || vm->auto_poor || vm_ms() < vm->show_until;
 }
 
-/* The daemon's OSD state (NULL: none yet): the tuned channel and what the receiver sees. */
+/* The daemon's OSD state (NULL: none yet): tuned channel, signal quality, and QuadFusion weights. */
 static void vm_osd(struct view_menu *vm, const struct rk_osd_state *st)
 {
     if (!st) return;
     uint64_t now = vm_ms();
     vm->osd_seen = 1;
     int locked = (st->flags & RK_OSD_LOCK) != 0;
-    if (st->freq_mhz && (int)st->freq_mhz != vm->m.freq) vm->show_until = now + VM_AUTO_SHOW_MS;
+    int chan_changed = (st->freq_mhz && (int)st->freq_mhz != vm->m.freq);
     if (st->freq_mhz) vm->m.freq = (int)st->freq_mhz;
     int b = rk_band_index(st->band[0]);
     if (b >= 0 && st->band[1] >= '1' && st->band[1] <= '8') {
+        int ch = st->band[1] - '1';
+        if (b != vm->m.band || ch != vm->m.ch) chan_changed = 1;
         vm->m.band = b;
-        vm->m.ch = st->band[1] - '1';
+        vm->m.ch = ch;
     }
+    if (chan_changed) vm->show_until = now + VM_AUTO_SHOW_MS;
     vm->m.dbm = st->dbm;
+    vm->m.signal_pct = locked ? (st->signal_pct <= 100u ? (int)st->signal_pct : 100) : 0;
+    vm->m.fusion_lanes = (st->fusion_lanes == 2u) ? 2 : 4;
+    for (int i = 0; i < 4; i++) {
+        int raw_q8 = (int)st->fusion_weights[i] << 8;
+        if (!vm->fusion_smooth_init) vm->fusion_w_q8[i] = raw_q8;
+        else vm->fusion_w_q8[i] += ((raw_q8 - vm->fusion_w_q8[i]) * 3) / 8;
+        int v = (vm->fusion_w_q8[i] + 128) >> 8;
+        if (v < 0) v = 0;
+        if (v > 255) v = 255;
+        vm->m.fusion_w[i] = v;
+    }
+    vm->fusion_smooth_init = 1;
     vm->m.std = !locked ? RAVEN_STD_NONE : st->std == 2 ? RAVEN_STD_PAL : st->std == 1 ? RAVEN_STD_NTSC : RAVEN_STD_NONE;
     if (locked != vm->m.locked) {
         vm->m.locked = locked;
         vm_lock_changed(vm, now);
     }
+    vm_auto_update(vm, now);
 }
 
 /* The view's frame rate for the bar: fields in, frames shown, per second (fps_frame). */
@@ -235,8 +250,9 @@ static struct vm_scene vm_scene_now(const struct view_menu *vm)
     memset(&sc, 0, sizeof sc);
     sc.bar = vm_topbar_visible(vm);
     sc.menu = vm->open;
-    sc.novideo = !vm->m.locked && vm_ms() - vm->nolock_since >= VM_NOVIDEO_MS;
+    sc.novideo = (vm->m.topbar != RAVEN_TOPBAR_OFF) && !vm->m.locked && vm_ms() - vm->nolock_since >= VM_NOVIDEO_MS;
     if (!sc.bar && !sc.menu && !sc.novideo) return sc;
+    sc.osd_mode = sc.bar ? vm->m.topbar : 0;
     sc.sel = vm->sel;
     if (sc.menu) {
         sc.screen = vm->screen;
@@ -246,13 +262,19 @@ static struct vm_scene vm_scene_now(const struct view_menu *vm)
     sc.band = vm->m.band;
     sc.ch = vm->m.ch;
     sc.freq = vm->m.freq;
-    sc.locked = vm->m.locked;
-    sc.std = vm->m.std;
-    if (sc.bar || sc.menu) {   /* the signal is drawn in the bar and the menu header */
+    if (sc.bar && sc.osd_mode == RAVEN_TOPBAR_RAPID) {
+        sc.signal_pct = vm->m.signal_pct;
+        raven_rapid_bar_lengths(vm->m.fusion_w, vm->m.fusion_lanes, RAVEN_RAPID_BAR_MAX_W, sc.fusion_bar, NULL);
+    }
+    if (sc.menu || sc.novideo || (sc.bar && sc.osd_mode != RAVEN_TOPBAR_RAPID)) {
+        sc.locked = vm->m.locked;
+        sc.std = vm->m.std;
+    }
+    if (sc.menu || (sc.bar && sc.osd_mode != RAVEN_TOPBAR_RAPID)) {
         sc.level = raven_signal_level(vm->m.dbm);
         sc.dbm = vm->m.dbm;
     }
-    if (sc.bar) {              /* the frame rate too (it changes once a second at most) */
+    if (sc.bar && sc.osd_mode != RAVEN_TOPBAR_RAPID) {
         sc.fps_feed = vm->m.fps_feed;
         sc.fps_out = vm->m.fps_out;
     }
@@ -279,8 +301,13 @@ static void *vm_thread(void *arg)
         for (unsigned y = bb_top; y < bb_bottom; y++) memset(px + (size_t)y * TG_UI_W, 0, TG_UI_W * 4u);
         int top = TG_UI_H, bottom = 0, t, b;
         if (sc.bar) {
-            raven_draw_topbar(vm->ui, &m);
-            raven_topbar_rows(&t, &b);
+            if (sc.osd_mode == RAVEN_TOPBAR_RAPID) {
+                raven_draw_rapid_osd(vm->ui, &m);
+                raven_rapid_osd_rows(&t, &b);
+            } else {
+                raven_draw_topbar(vm->ui, &m);
+                raven_topbar_rows(&t, &b);
+            }
             if (t < top) top = t;
             if (b > bottom) bottom = b;
         }
@@ -322,8 +349,15 @@ static void vm_render(struct view_menu *vm)
     if (!vm->dirty) {
         if (!memcmp(&sc, &vm->want, sizeof sc)) return;
         struct vm_scene a = sc, b = vm->want;
-        a.level = b.level = a.dbm = b.dbm = 0;
-        if (!memcmp(&a, &b, sizeof a) && now - vm->last_req_ms < VM_SIGNAL_MS) return;
+        if (sc.osd_mode == RAVEN_TOPBAR_RAPID && vm->want.osd_mode == RAVEN_TOPBAR_RAPID) {
+            a.signal_pct = b.signal_pct = 0;
+            memset(a.fusion_bar, 0, sizeof a.fusion_bar);
+            memset(b.fusion_bar, 0, sizeof b.fusion_bar);
+            if (!memcmp(&a, &b, sizeof a) && now - vm->last_req_ms < VM_RAPID_MS) return;
+        } else {
+            a.level = b.level = a.dbm = b.dbm = 0;
+            if (!memcmp(&a, &b, sizeof a) && now - vm->last_req_ms < VM_SIGNAL_MS) return;
+        }
     }
     vm->dirty = 0;
     vm->want = sc;
