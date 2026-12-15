@@ -95,7 +95,17 @@ def gen_header() -> str:
         f"#define TG_INDEX_FORMAT {d['index_format']}",
         "",
     ]
-    L += [f"#define TG_PATH_{_up(k)} {_str(v)}" for k, v in d["paths"].items()]
+    for k, v in d["paths"].items():
+        if k == "current" and d["paths"].get("current_n3"):
+            L += ["#ifdef RK_N3",
+                  f"#define TG_PATH_CURRENT {_str(d['paths']['current_n3'])}",
+                  "#else",
+                  f"#define TG_PATH_CURRENT {_str(v)}",
+                  "#endif"]
+            continue
+        if k == "current_n3":
+            continue
+        L.append(f"#define TG_PATH_{_up(k)} {_str(v)}")
     L.append("")
     L += [f"#define TG_FILE_{_up(k)} {_str(v)}" for k, v in d["files"].items()]
     L.append("")
@@ -201,13 +211,15 @@ def ram_descriptor(d: dict, root: str) -> dict:
     All paths are relative to `root` except run_root/ipc/data_root, which are absolute (the N3 bins
     are built with -DRK_N3, so their IPC is the writable /data run root, not /dev/raven-analog)."""
     return {
-        "root": "/data/raven/ram",
+        "root": "/data/raven/current",
         "data_root": d["paths"]["data_root"],
         "run_root": d["paths"]["run"],
         "ipc": f'{d["paths"]["run"]}/raven-analog',
-        "push": [f"{root}/", f'{d["files"]["ui_fonts"]}/'],
+        "push": [f"{root}/", f'{d["files"]["ui_fonts"]}/', "bin/", "core/", "lib/",
+                 "NOTICE", "boot.rc", "menu"],
         "entry": f"{root}/bin/analog_view",
         "daemon": f"{root}/bin/rk_analogd",
+        "tgd": d["files"]["tgd"],
         "fonts": d["files"]["ui_fonts"],
         "args": [],
     }
@@ -314,12 +326,13 @@ class Builder:
     version: str
     files: dict[str, tuple[Path, str, str]] = field(default_factory=dict)   # rel -> (local, mode, label)
     log: callable = print
+    extra_cflags: list[str] = field(default_factory=list)
 
     def common(self) -> list[str]:
         return ["-O2", "-g0", "-Wall", "-Wextra", "-Wno-unused-parameter", "-std=gnu11", "-ffunction-sections",
                 "-fdata-sections", "-fstack-protector-strong", "-D_FORTIFY_SOURCE=2",
                 f'-DTG_BUILD_VERSION="{self.version}"', f'-DRAVEN_VERSION="v{self.version}"',
-                "-I", RT / "sdk", "-I", RT / "common"]
+                "-I", RT / "sdk", "-I", RT / "common", *self.extra_cflags]
 
     LD = ["-Wl,--gc-sections", "-Wl,-z,max-page-size=4096", "-Wl,--build-id=none", "-Wl,-z,relro,-z,now"]
 
@@ -516,7 +529,10 @@ def build(out: Path, channel: str | None = None, log=print, *, profile=STANDALON
     shutil.rmtree(work, ignore_errors=True)
     stage = work / "files"
     stage.mkdir(parents=True)
-    b = Builder(tc, stage, version, log=log)
+    # The N3 runs its runtime from /data (no /vendor install): compile the whole runtime, not only
+    # the receiver bins, with -DRK_N3 so tg_contract.h resolves TG_PATH_CURRENT to /data/raven/current.
+    model_cflags = ["-DRK_N3"] if metadata["model"] == "N3" else []
+    b = Builder(tc, stage, version, log=log, extra_cflags=model_cflags)
     common = RT / "common"
     ui = RT / "lib" / "ui"
 
@@ -548,9 +564,6 @@ def build(out: Path, channel: str | None = None, log=print, *, profile=STANDALON
     pre = manifest["build"]["preload"]
     # The N3 receiver bins put their IPC on the writable /data/raven/run root (analog_conf.h);
     # without -DRK_N3 they fall back to /dev/raven-analog, which is a read-only devtmpfs on the N3.
-    # The flasher's N3 RAM-daemon route launches analog_view straight from /data, so this path has
-    # to resolve to the data run root there.
-    model_cflags = ["-DRK_N3"] if metadata["model"] == "N3" else []
     b.compile("lib", preload_path(MOD), _glob(mod_dir, pre["src"]),
               cflags=[*pre.get("cflags", []), *model_cflags, *[x for i in pre.get("include", []) for x in ("-I", mod_dir / i)]],
               libs=["dl", *pre.get("libs", [])])

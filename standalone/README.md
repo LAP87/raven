@@ -63,13 +63,19 @@ install by different routes, because the N3's SELinux policy is far stricter (se
 - **G3** installs a version tree under `/vendor/raven` (`tgd commit`), with boot start.
 - **N3** cannot: `/vendor` is not writable for any reachable domain, the staged `tgd` is not
   executable, and there is no runtime SELinux-permissive toggle. So the N3 package installs
-  **nothing in `/vendor`** — the flasher runs it as a non-persistent RAM-daemon trial from
-  `/data` instead (the `ram` block in the release entry, `ram_descriptor` in
-  `host/raven_analog/standalone.py`): it launches `analog_view` straight from `/data` under the
-  root ADB shell, which loads the hook, starts `rk_analogd` and draws `VIDEO0`. No `/vendor`
-  write, no SELinux toggle, nothing to brick; a power cycle returns the goggles to stock. Boot
-  start is unavailable. The N3 bins are built with `-DRK_N3` so their IPC is the writable
-  `/data/raven/run` root (`/dev/raven-analog` is read-only there).
+  **nothing in `/vendor`** - the flasher extracts the whole standalone runtime under
+  `/data/raven/current` (the `ram` block in the release entry, `ram_descriptor` in
+  `host/raven_analog/standalone.py`). The N3 binaries are built with `-DRK_N3`, so
+  `TG_PATH_CURRENT` resolves to `/data/raven/current`. Over the root ADB shell
+  (`u:r:su:s0`) the flasher starts `tgd start --detach`; tgd stops the stock UI (a surviving
+  `dji_glasses` in `dji_services` is killed through the N3 service lane) and spawns the
+  preloaded `dji_glasses` (`core.display` gives the GUI-hide lease and 5D key filter). It then
+  launches `mods/twotoz_analog/bin/analog_view` with `TG_MOD_ID=twotoz_analog` and
+  `RK_GUI_ALPHA=0`: the hook and `rk_analogd` run from `/data`, and the analog picture is
+  presented on `VIDEO0` beneath the hidden stock OSD. No `/vendor` write, no SELinux toggle,
+  nothing to brick; a power cycle returns the goggles to stock. Boot start is unavailable.
+  The receiver IPC is the writable `/data/raven/run/raven-analog` (`/dev/raven-analog` is
+  read-only on the N3).
 
 Standalone output in `build/`, per profile `<p>` (`g3_1600` or `n3_0900`):
 
@@ -101,16 +107,26 @@ healthy pause boot start, and a firmware update stops it.
 
 ### N3 (RAM-daemon trial from `/data`, no `/vendor`)
 
-Everything runs under the root ADB shell (`u:r:su:s0`); SELinux is never toggled.
+Everything runs under the root ADB shell (`u:r:su:s0`); SELinux is never toggled and no policy
+change is needed.
 
 1. ADB on, check the firmware (01.00.0900) and that no RAM trial of ours is already running.
-2. Stage the `ram` block's `push` paths from the package (`mods/twotoz_analog/`, `lib/ui/`) onto
-   `/data/raven/ram`; `mkdir -p /data/raven/run`.
-3. `chmod 755` the staged `analog_view` and `rk_analogd`; launch
-   `TG_UI_FONTS=/data/raven/ram/lib/ui setsid /data/raven/ram/mods/twotoz_analog/bin/analog_view …`
-   detached. It loads the hook, starts `rk_analogd` and draws `VIDEO0`; its own 5D UI drives
+2. Stage the `ram` block's `push` paths from the package (the runtime `bin/`, `core/`, `lib/`,
+   `mods/twotoz_analog/`, plus `menu`/`NOTICE`/`boot.rc`) and `index` under
+   `/data/raven/current`; create `/data/raven/run`. Build the N3 runtime with `-DRK_N3` so
+   `TG_PATH_CURRENT` is `/data/raven/current`.
+3. Stop the stock UI: `setprop ctl.stop dji_glasses`; if its `dji_services` process survives,
+   kill it over the N3 service lane (the blackbox log export runs in `dji_services`).
+4. `/data/raven/current/bin/tgd start --detach`: tgd spawns the preloaded `dji_glasses`
+   (`lib/loader.so` + `core.display/menu/background/sounds` + `twotoz_analog.so`, `TG_EXPECT=5`),
+   which provides the `core.display` GUI-hide lease and 5D key filter. Wait for its loader health
+   and `breadcrumb=done`.
+5. Launch `TG_UI_FONTS=/data/raven/current/lib/ui TG_MOD_ID=twotoz_analog RK_GUI_ALPHA=0
+   setsid /data/raven/current/mods/twotoz_analog/bin/analog_view` detached. It loads the hook,
+   starts `rk_analogd` and draws `VIDEO0` beneath the hidden OSD; its own 5D menu drives
    scan/channel.
-4. Watch the receiver come up through its IPC (`/data/raven/run/raven-analog/analog.status`).
+6. Watch the receiver come up through its IPC (`/data/raven/run/raven-analog/analog.status`).
 
-Uninstall / leave RAM: `analog_view stop` (stock digital restored), kill the processes, then
-`rm -rf /data/raven`. A power cycle alone also returns the goggles to fully stock.
+Uninstall / leave RAM: stop `analog_view`, `tgd stop` (stops the modded `dji_glasses` and
+restores the stock UI), then `rm -rf /data/raven`. A power cycle alone also returns the goggles
+to fully stock.

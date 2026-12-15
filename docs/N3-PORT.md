@@ -436,29 +436,35 @@ Confirmed live on an N3 0900 by an independent audit of the flasher (`raven-webf
 
 #### The N3 route: a non-persistent RAM-daemon trial, no /vendor, no SELinux toggle (2026-12-14)
 
-So on the N3 the flasher does **not** install the `dji_glasses` UI mod at all — that half needs
-its `loader.so`/`core.*.so` where `dji_services` can `dlopen` them, i.e. flat files in `/vendor`,
-the one thing the policy allows there. Instead it runs the receiver exactly as the proven bench
-bringup does, but driven over ADB from the browser:
+So on the N3 the flasher does **not** install the `dji_glasses` UI mod into `/vendor` - that half
+needs its `loader.so`/`core.*.so` where `dji_services` can `dlopen` them, i.e. flat files in
+`/vendor`, the one thing the policy forbids/won't allow for `su` and cannot reliably write. Instead
+it extracts the whole standalone runtime under `/data/raven/current` and starts the modded
+`dji_glasses` there in the root ADB domain (`u:r:su:s0`):
 
-- stage the receiver bins and the UI fonts from the package onto a `/data` root the flasher owns
-  (`/data/raven/ram`, fonts via `TG_UI_FONTS`), under the root ADB shell (`u:r:su:s0`);
-- launch `mods/twotoz_analog/bin/analog_view` from there. It loads the Sparrow2 hook on-device
-  (`sparrow_load.h`), starts `rk_analogd` next to it and draws native `VIDEO0` itself; its own 5D
-  UI drives scan/channel (no DJI Select-Aircraft entry on the N3). The daemon, hook image and
-  logo resolve relative to `/proc/self/exe`, so the tree runs from `/data` with no `/vendor`
-  reference;
-- the receiver IPC is the writable `/data/raven/run/raven-analog` — the N3 package is built with
+- the N3 binaries are built with `-DRK_N3`, so `TG_PATH_CURRENT` resolves to `/data/raven/current`
+  (G3 keeps `/vendor/raven/current`); the flasher stages the full package (`bin/`, `core/`, `lib/`,
+  `mods/twotoz_analog/`, `menu`, `index`) under that root from memory;
+- it stops the stock UI (`ctl.stop dji_glasses`); a `dji_glasses` in `dji_services` that survives
+  is killed through the N3 service lane (the blackbox log export runs in `dji_services`);
+- `/data/raven/current/bin/tgd start --detach` spawns the preloaded `dji_glasses` in `su:s0` with
+  `core.display`, `core.menu`, `core.background`, `core.sounds` and `twotoz_analog.so`;
+  `core.display` gives the GUI-hide lease and filters the 5D keys;
+- `mods/twotoz_analog/bin/analog_view` is launched with `TG_MOD_ID=twotoz_analog` and
+  `RK_GUI_ALPHA=0`; it loads the Sparrow2 hook on-device (`sparrow_load.h`), starts `rk_analogd`
+  next to it and draws native `VIDEO0` itself;
+- the receiver IPC is the writable `/data/raven/run/raven-analog` - the N3 package is built with
   `-DRK_N3` (`analog_conf.h`), because `/dev/raven-analog` is a read-only devtmpfs on the N3;
-- teardown needs no SELinux toggle: `analog_view stop` (stock digital restored), kill the
-  processes, `rm -rf /data/raven`.
+- teardown needs no SELinux toggle: stop `analog_view`, `tgd stop` (stops the modded
+  `dji_glasses`, restores the stock UI), remove `/data/raven`.
 
 The release entry for an N3 profile carries this as a `ram` block (`ram_descriptor` in
 `host/raven_analog/standalone.py`). Nothing is written to `/vendor` and SELinux is never toggled,
 so there is no brick path; after a power cycle the goggles are fully stock. Evidence level: the
-daemon + `analog_view` on native `VIDEO0` is **verified on N3 hardware** (PC-assisted bench,
-`rk_analogd --ipc /data/local/tmp/raven-analog`); the flasher-driven launch and staging are
-**host-tested**, not yet verified end to end on hardware.
+modded `dji_glasses` + `analog_view` hybrid and native `VIDEO0` are **verified on N3 hardware**
+(2026-12-15), and the receiver daemon on N3 is verified; the flasher-driven extraction/start with
+the service-lane stock-UI cleanup is **host-tested**, not yet verified end to end in a browser on
+hardware.
 
 ## Zero-overrun continuous streaming, dual-site search hold & cal alignment (2026-12-13)
 

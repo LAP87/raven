@@ -9,7 +9,11 @@
 
 #define TG_PATH_VENDOR_MOUNT "/vendor"
 #define TG_PATH_VENDOR_ROOT "/vendor/raven"
+#ifdef RK_N3
+#define TG_PATH_CURRENT "/data/raven/current"
+#else
 #define TG_PATH_CURRENT "/vendor/raven/current"
+#endif
 #define TG_PATH_BOOT_RC "/vendor/raven/boot.rc"
 #define TG_PATH_CACHE_DIR "/cache/upgrade_test"
 #define TG_PATH_BOOTMODE "/sys/devices/platform/soc/soc:bootmode/bootmode"

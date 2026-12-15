@@ -7,6 +7,7 @@
     "vendor_mount": "/vendor",
     "vendor_root": "/vendor/raven",
     "current": "/vendor/raven/current",
+    "current_n3": "/data/raven/current",
     "boot_rc": "/vendor/raven/boot.rc",
     "cache_dir": "/cache/upgrade_test",
     "bootmode": "/sys/devices/platform/soc/soc:bootmode/bootmode",
