@@ -30,9 +30,9 @@
 #define RK_FG_HIGH_N    30000u      /* samples: 2 ms (one block at 15.36 MS/s) */
 #define RK_FG_WAIT_N    250000u     /* 16 ms under RK_FG_LOW before the first step up: a fade is shorter */
 #define RK_FG_UP_N      30000u      /* then one step every 2 ms */
-/* Real ADC IQ clipping thresholds (strided peak/clip probe from CP, chip limit ~1600) */
-#define RK_FG_PEAK_HARD 1580u       /* real ADC saturation hit: 12 dB down at once */
-#define RK_FG_PEAK_TOP  1500u       /* near real ADC saturation: 6 dB down at once */
+/* Real 8-bit IQ8X4 clipping thresholds (signed int8_t samples in [-128, +127]) */
+#define RK_FG_PEAK_HARD 126u        /* hitting 8-bit rail (±126..128): 12 dB down at once */
+#define RK_FG_PEAK_TOP  120u        /* near 8-bit rail (~95% full-scale): 6 dB down at once */
 #define RK_FG_CLIP_HARD 3u          /* >= 3 clipped probes in chunk -> hard step down */
 #define RK_FG_CLIP_TOP  1u          /* >= 1 clipped probe in chunk -> top step down */
 

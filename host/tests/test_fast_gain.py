@@ -87,17 +87,17 @@ def test_real_adc_clip_probe_catches_short_burst_under_mean_lv(tmp_path):
 int main(void) {
     struct rk_fastgain g;
     rk_fastgain_init(&g, -10, 30);
-    /* Clean mid-level signal (lv=158, no clip) holds steady */
-    assert(rk_fastgain_block_ex(&g, 32736u, 158u, 0u, 900u) == 0);
+    /* Clean mid-level 8-bit IQ8X4 signal (lv=158, peak=80/127, no clip) holds steady */
+    assert(rk_fastgain_block_ex(&g, 32736u, 158u, 0u, 80u) == 0);
     /* Short clip burst: block mean lv=158 is below RK_FG_TOP(167), but 1 clipped probe triggers 6 dB down */
-    assert(rk_fastgain_block_ex(&g, 32736u, 158u, 1u, 1560u) == 3);
-    /* Severe clip burst (>= 3 clipped probes or peak >= 1580) triggers 12 dB down even at lv=150 */
-    assert(rk_fastgain_block_ex(&g, 32736u, 150u, 3u, 1590u) == 6);
+    assert(rk_fastgain_block_ex(&g, 32736u, 158u, 1u, 122u) == 3);
+    /* Severe clip burst (>= 3 clipped probes or peak >= 126) triggers 12 dB down even at lv=150 */
+    assert(rk_fastgain_block_ex(&g, 32736u, 150u, 3u, 127u) == 6);
     assert(g.d == 9);
-    /* Low signal without clipping still steps up */
+    /* Low signal without clipping (peak=20/127) still steps up */
     int moved_up = 0;
     for (int i = 0; i < 30; i++) {
-        if (rk_fastgain_block_ex(&g, 32736u, 120u, 0u, 200u) < 0) moved_up = 1;
+        if (rk_fastgain_block_ex(&g, 32736u, 120u, 0u, 20u) < 0) moved_up = 1;
     }
     assert(moved_up == 1);
     return 0;
