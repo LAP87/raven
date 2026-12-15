@@ -527,7 +527,6 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         }
 
         unsigned top = rk_scale_row_start(row, height, V0_PANEL_H);
-        unsigned uv_top = 2u * rk_scale_row_start(row / 2u, height / 2u, V0_PANEL_H / 2u);
         unsigned bottom = 2u * rk_scale_row_start(end / 2u, height / 2u, V0_PANEL_H / 2u);
 
         /* Phase-measurement mode prior to locking VSync phase & seeding `beam->front` */
