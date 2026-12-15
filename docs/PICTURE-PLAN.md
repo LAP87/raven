@@ -200,6 +200,32 @@ for coherent lines in a row (8, a miss costs 2, so noise stays grey); once locke
 0 % grey lines, 0.02 % / 0.6 % wrong hue, no hue wobble; FM noise at 12 dB: no grey lines, wrong
 hue 25 % -> 9 % (NTSC). Goldens re-recorded (the first field locks 4 lines later; hue steadier).
 
+## N3 picture tuning (build with `-DRK_N3`)
+
+`rk_cvbs_demod.c` defaults the N3 package to the following (overridable by the existing
+`<ipc>/...` files through `rk_cvbs_stream.h` setters):
+
+- **NTSC setup off** (`<ipc>/ntsc_setup` = `off`/`on`/`auto`). FPV cameras are zero-setup; adding
+  the broadcast 7.5 IRE setup shifted the black point up into dark scene content and clipped it
+  to solid Y=16 blotches alongside the FM noise. The adaptive detector (`auto`) now averages
+  32-sample patches and accumulates across the N3 stream's periodic short gaps; it still needs a
+  scene with real near-blank content, so zero-setup is the safer default for this receiver.
+- **Noise-aware black pedestal** (`<ipc>/black_lift`, thousandths of the span at max level,
+  N3 default 100). The black point is lowered by `lift * level / 256` of the span and the span
+  rescaled, so white stays put while noisy near-black compresses into dark grey instead of
+  hard-clipping. This is applied only in Auto/Rescue.
+- **Sync-tip noise only in Auto's meter** (`<ipc>/pq_click_w`, N3 default 0). On the N3 stream,
+  active whites and impulse spikes reach the legacy ±98-code click threshold thousands of times
+  per field; counting each as 0.02 of the noise power made Auto read ~4.3 dB on a ~27 dB signal,
+  pinning it to maximum blur and killing colour. Declick still repairs the samples; the noise
+  estimate now comes from the sync tip alone.
+- **Colour fades to grey over 26..12 dB** (`<ipc>/pq_col_hi`, `pq_col_lo`, tenths of a dB; N3
+  defaults 260/120) instead of the G3 12..5 dB, so a noisy signal stays clean B/W while a good
+  one keeps colour. Chroma is cored by up to `pq_core` YUV codes at high level (N3 default 2),
+  and `chroma_pct` defaults to 60 to trim ACC cross-colour on weak bursts. Live N3 at 24–35 dB
+  measured SNR: solid black pixels dropped from ~5–6 % of active pixels to ~0.2–1.1 %, with
+  the dark regions retaining detail and colour only where the source has it.
+
 ## On the goggles (to do)
 
 1. `analog.status` while flying out: `pq_snr_cdb` should fall smoothly, `pq_level` follow,
