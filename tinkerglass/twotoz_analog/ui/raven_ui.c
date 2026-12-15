@@ -471,10 +471,11 @@ void raven_draw_toast(tg_ui *ui, const raven_model *m)
 #define NOVIDEO_H 150
 #define NOVIDEO_Y (TG_UI_H - NOVIDEO_H - 150)
 #define TOPBAR_H 84
-#define RAPID_OSD_H 80
+#define RAPID_OSD_TOP 10
+#define RAPID_OSD_H 78
 
 void raven_topbar_rows(int *top, int *bottom) { *top = 0; *bottom = TOPBAR_H; }
-void raven_rapid_osd_rows(int *top, int *bottom) { *top = 0; *bottom = RAPID_OSD_H; }
+void raven_rapid_osd_rows(int *top, int *bottom) { *top = RAPID_OSD_TOP; *bottom = RAPID_OSD_H; }
 void raven_novideo_rows(int *top, int *bottom) { *top = NOVIDEO_Y; *bottom = NOVIDEO_Y + NOVIDEO_H; }
 
 void raven_rapid_bar_lengths(const int weights[4], int lanes, int signal_pct, int max_w, int out_w[4], int *out_count)

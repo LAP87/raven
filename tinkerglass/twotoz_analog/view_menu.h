@@ -263,8 +263,11 @@ static struct vm_scene vm_scene_now(const struct view_menu *vm)
     sc.ch = vm->m.ch;
     sc.freq = vm->m.freq;
     if (sc.bar && sc.osd_mode == RAVEN_TOPBAR_RAPID) {
+        int raw_bar[4];
         raven_rapid_bar_lengths(vm->m.fusion_w, vm->m.fusion_lanes, vm->m.signal_pct,
-                                RAVEN_RAPID_BAR_MAX_W, sc.fusion_bar, NULL);
+                                RAVEN_RAPID_BAR_MAX_W, raw_bar, NULL);
+        /* Quantize to 4-px steps so 1-px RF jitter doesn't trigger full overlay rebuilds */
+        for (int i = 0; i < 4; i++) sc.fusion_bar[i] = raw_bar[i] & ~3;
     }
     if (sc.menu || sc.novideo || (sc.bar && sc.osd_mode != RAVEN_TOPBAR_RAPID)) {
         sc.locked = vm->m.locked;
@@ -286,7 +289,7 @@ static struct vm_scene vm_scene_now(const struct view_menu *vm)
 static void *vm_thread(void *arg)
 {
     struct view_menu *vm = arg;
-    int front = -1;
+    int front = -1, prev_rapid_only = 0;
     unsigned bb_top = 0, bb_bottom = 0;
     pthread_mutex_lock(&vm->mu);
     for (;;) {
@@ -298,7 +301,17 @@ static void *vm_thread(void *arg)
         pthread_mutex_unlock(&vm->mu);
 
         uint32_t *px = vm->ui->px;
-        for (unsigned y = bb_top; y < bb_bottom; y++) memset(px + (size_t)y * TG_UI_W, 0, TG_UI_W * 4u);
+        if (prev_rapid_only) {
+            /* Clear only the two Rapid OSD X-spans (top-left pill + top-center bars) */
+            for (unsigned y = bb_top; y < bb_bottom; y++) {
+                uint32_t *row = px + (size_t)y * TG_UI_W;
+                memset(row + 24, 0, 320u * 4u);
+                memset(row + 800, 0, 320u * 4u);
+            }
+        } else {
+            for (unsigned y = bb_top; y < bb_bottom; y++) memset(px + (size_t)y * TG_UI_W, 0, TG_UI_W * 4u);
+        }
+        prev_rapid_only = sc.bar && !sc.menu && !sc.novideo && sc.osd_mode == RAVEN_TOPBAR_RAPID;
         int top = TG_UI_H, bottom = 0, t, b;
         if (sc.bar) {
             if (sc.osd_mode == RAVEN_TOPBAR_RAPID) {
