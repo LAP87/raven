@@ -219,36 +219,85 @@ static inline void v0_detail(const uint8_t *in, uint8_t *out)
  * two land half a field line apart, as they were filmed. Chroma rows are left in place. */
 static int v0_vshift;
 
-static inline void v0_resample(const struct v0_filter *f, const uint8_t *src,
-                               unsigned height, unsigned first, unsigned end,
-                               unsigned top, unsigned bottom, unsigned uv,
-                               uint8_t *dst, unsigned stride,
-                               void *ctx, int (*active)(void *, unsigned, unsigned),
-                               void (*blend)(void *, unsigned, unsigned, uint8_t *))
+/* Field-scoped 4-row horizontal cubic cache: preserves horizontally-filtered rows across
+ * streaming stripe calls of the same field (keyed by plane, source generation, geometry,
+ * picture settings, and caller-owned worker instance). */
+struct v0_row_cache {
+    uint8_t rows[4][1920] __attribute__((aligned(64)));
+    unsigned tag[4];
+    unsigned width, height, uv, pq_level;
+    int vshift;
+    uint32_t gen;
+    const uint8_t *src_base;
+    uint32_t hits, misses;
+};
+
+static inline void v0_row_cache_reset(struct v0_row_cache *rc)
 {
-    uint8_t cache[4][1920] __attribute__((aligned(64)));
-    unsigned tag[4] = {~0u, ~0u, ~0u, ~0u};
+    if (!rc) return;
+    rc->tag[0] = rc->tag[1] = rc->tag[2] = rc->tag[3] = ~0u;
+    rc->gen = 0u;
+    rc->src_base = NULL;
+}
+
+static inline void v0_resample_cached(const struct v0_filter *f, const uint8_t *src,
+                                      unsigned height, unsigned first, unsigned end,
+                                      unsigned avail_end, unsigned top, unsigned bottom,
+                                      unsigned uv, uint8_t *dst, unsigned stride,
+                                      void *ctx, int (*active)(void *, unsigned, unsigned),
+                                      void (*blend)(void *, unsigned, unsigned, uint8_t *),
+                                      struct v0_row_cache *rc, uint32_t gen,
+                                      const uint8_t *src_base)
+{
+    uint8_t local_cache[4][1920] __attribute__((aligned(64)));
+    unsigned local_tag[4] = {~0u, ~0u, ~0u, ~0u};
     /* sharpening: full on a clean field, none from half the picture level up */
     const unsigned pq = v0_pq_level < 128u ? v0_pq_level : 128u;
     const unsigned d_floor = 3u + pq / 32u, d_cap = 12u * (128u - pq) / 128u;
     const int shift = uv ? 0 : v0_vshift < -3 ? -3 : v0_vshift > 3 ? 3 : v0_vshift;
+    uint8_t (*cache)[1920] = local_cache;
+    unsigned *tag = local_tag;
+    if (rc) {
+        if (rc->width != f->width || rc->height != height || rc->uv != uv ||
+            rc->pq_level != pq || rc->vshift != shift || rc->gen != gen ||
+            rc->src_base != src_base) {
+            rc->tag[0] = rc->tag[1] = rc->tag[2] = rc->tag[3] = ~0u;
+            rc->width = f->width;
+            rc->height = height;
+            rc->uv = uv;
+            rc->pq_level = pq;
+            rc->vshift = shift;
+            rc->gen = gen;
+            rc->src_base = src_base;
+        }
+        cache = rc->rows;
+        tag = rc->tag;
+    }
+    unsigned max_row = avail_end > end ? avail_end : end;
+    if (max_row > height) max_row = height;
+    unsigned min_row = src_base ? 0u : first;
     unsigned panel = 1080 >> uv, pad = (1920 - f->width) / 2;
     for (unsigned y = top; y < bottom; ++y) {
-        /* Centre aligned, clamp to published stripe boundaries. */
+        /* Centre aligned; use true lookahead within [min_row, max_row) when available. */
         int q = (int)(((2*y+1)*height*2 + panel/2) / panel) - 2 - shift;
-        if (q < (int)first*4) q = first*4;
-        if (q > (int)(end-1)*4) q = (end-1)*4;
+        if (q < (int)min_row*4) q = (int)min_row*4;
+        if (q > (int)(max_row-1)*4) q = (int)(max_row-1)*4;
         unsigned a = (unsigned)q / 4, rows[4];
         for (unsigned k = 0; k < 4; ++k) {
             int i = (int)a - 1 + (int)k;
-            if (i < (int)first) i = first;
-            if (i > (int)end - 1) i = end - 1;
+            if (i < (int)min_row) i = (int)min_row;
+            if (i < (int)first && !src_base && tag[(unsigned)i & 3u] != (unsigned)i) i = (int)first;
+            if (i > (int)max_row - 1) i = (int)max_row - 1;
             rows[k] = (unsigned)i;
         }
         for (unsigned k = (q & 3) ? 0 : 1; k < ((q & 3) ? 4u : 2u); ++k) {
             unsigned i = rows[k];
-            if (tag[i&3] == i) continue;
-            const uint8_t *line = src + (i-first)*640;
+            if (tag[i&3] == i) {
+                if (rc) rc->hits++;
+                continue;
+            }
+            if (rc) rc->misses++;
+            const uint8_t *line = src_base ? (src_base + i*640) : (src + (i-first)*640);
             uint8_t detail[640] __attribute__((aligned(64)));
             if (!uv && d_cap) {
                 v0_detail_k(line, detail, d_floor, d_cap);
@@ -271,5 +320,16 @@ static inline void v0_resample(const struct v0_filter *f, const uint8_t *src,
             memcpy(target, row, 1920);
         }
     }
+}
+
+static inline void v0_resample(const struct v0_filter *f, const uint8_t *src,
+                               unsigned height, unsigned first, unsigned end,
+                               unsigned top, unsigned bottom, unsigned uv,
+                               uint8_t *dst, unsigned stride,
+                               void *ctx, int (*active)(void *, unsigned, unsigned),
+                               void (*blend)(void *, unsigned, unsigned, uint8_t *))
+{
+    v0_resample_cached(f, src, height, first, end, end, top, bottom, uv, dst, stride,
+                       ctx, active, blend, NULL, 0u, NULL);
 }
 #endif

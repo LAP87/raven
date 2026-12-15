@@ -677,6 +677,9 @@ static struct {
     uint64_t done_us;
     int done_busy;
     uint32_t line_ns;
+    uint32_t cancel_to;            /* lines < cancel_to (signed diff) are skipped when cancel_on */
+    int cancel_on;
+    uint32_t cancelled_lines;      /* total obsolete pixel lines skipped by rk_cvbs_decode_cancel */
     void (*wait)(uint32_t *word, uint32_t seen);
     void (*wake)(uint32_t *word);
     fm_cvbs_demod_t *d;
@@ -1606,7 +1609,9 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
         f->cn = cn;
     }
 
-    /* 3. pixel positions: the table, or clamped to this short line (as the float path) */
+    /* 3. pixel positions: the table, or clamped to this short line (as the float path).
+     * Reuse invariant table entries for [0, x_clamp) and compute the clamped boundary once
+     * instead of recomputing 640 trig pairs on every short line. */
     const int16_t *i0 = TX.i0, *ip = TX.ip, *in = TX.in, *f0 = TX.f0, *fp = TX.fp, *fn = TX.fn;
     const int16_t *cc = TX.c, *cs = TX.s;
     const int sc_margin = (int)sc_half_f + 2;
@@ -1614,15 +1619,40 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
         const float w_sc = TWO_PI_F * fsc / fs;
         const float act_start = (is_pal ? 10.6f : 9.75f) * us_to_s;
         const float step = ((is_pal ? 52.0f : 52.4f) * us_to_s) / (float)CVBS_OUT_W;
+        float fmax = (float)(n - sc_margin - 2);
+        if (fmax < 0.0f) fmax = 0.0f;
+        int x_clamp = 0;
+        if (fmax >= (float)sc_margin) {
+            if (fmax >= act_start) {
+                x_clamp = (int)((fmax - act_start) / step);
+                if (x_clamp > CVBS_OUT_W) x_clamp = CVBS_OUT_W;
+                while (x_clamp < CVBS_OUT_W && act_start + (float)x_clamp * step <= fmax) x_clamp++;
+                while (x_clamp > 0 && act_start + (float)(x_clamp - 1) * step > fmax) x_clamp--;
+            }
+        }
         int16_t *ti0 = s->ti0, *tip = s->tip, *tin = s->tin, *tf0 = s->tf0, *tfp = s->tfp, *tfn = s->tfn;
-        for (int x = 0; x < CVBS_OUT_W; x++) {
-            float fpos = act_start + (float)x * step;
-            if (fpos < (float)sc_margin) fpos = (float)sc_margin;
-            if (fpos > (float)(n - sc_margin - 2)) fpos = (float)(n - sc_margin - 2);
-            if (fpos < 0.0f) fpos = 0.0f;
-            rk_fx_pixel(fpos, sc_half_f, w_sc, x, ti0, tf0, tip, tfp, tin, tfn, f->tc, f->ts);
-            if (tip[x] < 0) { tip[x] = 0; tfp[x] = 0; }
-            if (tin[x] > n) { tin[x] = (int16_t)n; tfn[x] = 0; }
+        if (x_clamp > 0) {
+            const unsigned bytes = (unsigned)x_clamp * (unsigned)sizeof(int16_t);
+            __builtin_memcpy(ti0, TX.i0, bytes);
+            __builtin_memcpy(tf0, TX.f0, bytes);
+            __builtin_memcpy(tip, TX.ip, bytes);
+            __builtin_memcpy(tfp, TX.fp, bytes);
+            __builtin_memcpy(tin, TX.in, bytes);
+            __builtin_memcpy(tfn, TX.fn, bytes);
+            __builtin_memcpy(f->tc, TX.c, bytes);
+            __builtin_memcpy(f->ts, TX.s, bytes);
+        }
+        if (x_clamp < CVBS_OUT_W) {
+            int16_t ci0, cf0, cip, cfp, cin, cfn, cc0, cs0;
+            rk_fx_pixel(fmax, sc_half_f, w_sc, 0, &ci0, &cf0, &cip, &cfp, &cin, &cfn, &cc0, &cs0);
+            if (cip < 0) { cip = 0; cfp = 0; }
+            if (cin > n) { cin = (int16_t)n; cfn = 0; }
+            for (int x = x_clamp; x < CVBS_OUT_W; x++) {
+                ti0[x] = ci0; tf0[x] = cf0;
+                tip[x] = cip; tfp[x] = cfp;
+                tin[x] = cin; tfn[x] = cfn;
+                f->tc[x] = cc0; f->ts[x] = cs0;
+            }
         }
         i0 = ti0; ip = tip; in = tin; f0 = tf0; fp = tfp; fn = tfn; cc = f->tc; cs = f->ts;
     }
@@ -2054,6 +2084,12 @@ static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
 }
 
 
+static inline int rk_lq_cancelled(uint32_t n)
+{
+    return __atomic_load_n(&g_lq.cancel_on, __ATOMIC_ACQUIRE) &&
+           (int32_t)(__atomic_load_n(&g_lq.cancel_to, __ATOMIC_RELAXED) - n) > 0;
+}
+
 void rk_cvbs_decode_drain(void)
 {
     for (;;) {
@@ -2062,6 +2098,47 @@ void rk_cvbs_decode_drain(void)
         if (g_lq.mode == 2) rk_lq_sleep_sync(r);
         else rk_lq_run_one();
     }
+}
+
+void rk_cvbs_decode_cancel(void)
+{
+    if (!g_lq.mode) return;
+    const uint32_t target = g_lq.w;
+    uint32_t r = __atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST);
+    if (r == target) return;
+    if (g_lq.mode == 1) {
+        uint32_t skipped = 0;
+        for (uint32_t n = r; n != target; n++) {
+            const struct rk_line_rec *rec = &g_lq.rec[n % RK_LQ_N];
+            if (rec->marker) {
+                if (g_field_end) {
+                    struct rk_cvbs_field_end fe = rec->fe;
+                    fe.rendered = 0;
+                    g_field_end(&fe);
+                }
+            } else {
+                skipped++;
+            }
+        }
+        if (skipped) __atomic_fetch_add(&g_lq.cancelled_lines, skipped, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_lq.claim, target, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_lq.r, target, __ATOMIC_SEQ_CST);
+        return;
+    }
+    __atomic_store_n(&g_lq.cancel_to, target, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_lq.cancel_on, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_lq.waiting_w, __ATOMIC_SEQ_CST) > 0) g_lq.wake(&g_lq.w);
+    for (;;) {
+        r = __atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST);
+        if (r == target) break;
+        rk_lq_sleep_sync(r);
+    }
+    __atomic_store_n(&g_lq.cancel_on, 0, __ATOMIC_SEQ_CST);
+}
+
+uint32_t rk_cvbs_decode_cancelled(void)
+{
+    return __atomic_load_n(&g_lq.cancelled_lines, __ATOMIC_RELAXED);
 }
 
 int rk_cvbs_decode_async(int mode, void (*wait)(uint32_t *word, uint32_t seen), void (*wake)(uint32_t *word))
@@ -2098,6 +2175,7 @@ unsigned rk_cvbs_decode_line_ns(void)
 struct rk_lq_batch {
     uint32_t base;                           /* the batch's first line: line n's front is fr[n - base] */
     uint32_t start, done;
+    uint8_t skipped[RK_DECODE_BATCH];
     uint64_t front_ticks[RK_DECODE_BATCH];
     uint64_t t, front_us, back_us;           /* work time (g_now_us), for rk_lq_work */
     uint32_t lines;
@@ -2140,7 +2218,20 @@ static void rk_lq_batch_backs(struct rk_lq_batch *b, struct rk_front *fr, int me
         const uint32_t n = b->start + i;
         struct rk_line_rec *rec = &g_lq.rec[n % RK_LQ_N];
         if (rec->marker) {
-            if (g_field_end) g_field_end(&rec->fe);
+            if (g_field_end) {
+                if (rk_lq_cancelled(n)) {
+                    struct rk_cvbs_field_end fe = rec->fe;
+                    fe.rendered = 0;
+                    g_field_end(&fe);
+                } else {
+                    g_field_end(&rec->fe);
+                }
+            }
+            rk_lq_done_n(n, 0, 0, 0);
+            continue;
+        }
+        if (b->skipped[i] || rk_lq_cancelled(n)) {
+            if (!b->skipped[i]) __atomic_fetch_add(&g_lq.cancelled_lines, 1u, __ATOMIC_RELAXED);
             rk_lq_done_n(n, 0, 0, 0);
             continue;
         }
@@ -2172,7 +2263,15 @@ static void rk_lq_decode_batch(uint32_t c, uint32_t k, int me)
     for (uint32_t i = 0; i < k; i++) {
         const uint32_t n = c + i;
         struct rk_line_rec *rec = &g_lq.rec[n % RK_LQ_N];
+        b.skipped[b.done] = 0;
         if (!rec->marker) {
+            if (rk_lq_cancelled(n)) {
+                b.skipped[b.done] = 1;
+                b.front_ticks[b.done] = 0;
+                __atomic_fetch_add(&g_lq.cancelled_lines, 1u, __ATOMIC_RELAXED);
+                b.done++;
+                continue;
+            }
             const uint32_t field = rec->v.frames_completed;
             if (auto_level && !(have_field && level_field == field) &&
                 !(__atomic_load_n(&g_lq.bseen, __ATOMIC_RELAXED) &&
@@ -2185,6 +2284,13 @@ static void rk_lq_decode_batch(uint32_t c, uint32_t k, int me)
                     rk_lq_sleep(&g_lq.r, r, &g_lq.waiting_r);
                 }
                 if (g_now_us) b.t = g_now_us();
+                if (rk_lq_cancelled(n)) {
+                    b.skipped[b.done] = 1;
+                    b.front_ticks[b.done] = 0;
+                    __atomic_fetch_add(&g_lq.cancelled_lines, 1u, __ATOMIC_RELAXED);
+                    b.done++;
+                    continue;
+                }
                 rk_pq_field(field);
                 have_field = 1;
                 level_field = field;
