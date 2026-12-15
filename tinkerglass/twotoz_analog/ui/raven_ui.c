@@ -533,7 +533,7 @@ void raven_draw_rapid_osd(tg_ui *ui, const raven_model *m)
     int stack_h = nbars * bar_h + (nbars - 1) * bar_gap;
     int bar_y0 = cy - stack_h / 2;
 
-    int pad_x = 12, pad_y = 8;
+    int pad_x = 16, pad_y = 8;
     tg_ui_rect(ui, bar_x - pad_x, bar_y0 - pad_y, RAVEN_RAPID_BAR_MAX_W + pad_x * 2, stack_h + pad_y * 2, 10, pill_bg);
 
     for (int i = 0; i < nbars; i++) {

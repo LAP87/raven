@@ -112,7 +112,7 @@ void raven_clear(tg_ui *ui);
 
 /* Rapid OSD bar geometry and normalization (fixed antenna order, normalized to max weight
  * and scaled by overall signal quality so bar length shows both fusion share and signal). */
-#define RAVEN_RAPID_BAR_MAX_W 136
+#define RAVEN_RAPID_BAR_MAX_W 240
 void raven_rapid_bar_lengths(const int weights[4], int lanes, int signal_pct, int max_w, int out_w[4], int *out_count);
 
 /* Screens. Each draws on top of what is on the canvas; call raven_clear first for a frame. */
