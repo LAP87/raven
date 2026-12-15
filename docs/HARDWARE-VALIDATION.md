@@ -183,6 +183,24 @@ front's scratch is per worker, its output per line of the batch (~10 KB).
   worker: that floor comes from uneven block arrival, not the decoder. (Runs with signal
   dropouts, -67 dBm average or no carrier, are left out.)
 
+### Receive threads at SCHED_FIFO 1 (dropped fields)
+
+Measured 2026-12-13 on the goggles (PAL source, picture Auto at level ~200, two decode workers):
+at nice 0 the decode workers lost their cores mid-field. The system was ~85 % busy:
+`dji_media_serve` re-reads the durations of the ten background-record files (`0.mov`..`9.mov`)
+about every 3 s (one binder thread, ~0.5 core), plus the GUI. `st_dec_pct` read 100-117 % (it counts
+wall time, so preemption included) while the workers used ~0.7 core of CPU. The reader, demod and
+decode threads now set themselves SCHED_FIFO 1 (`<ipc>/rt_prio`, 0 = off; status `rt_prio`,
+`rt_threads`). All of them block (futex, USB reap, nanosleep); RT throttling is 950 ms / 1 s.
+
+| Receive threads | fields/s | shed / 30 s | decode backlog max | `st_dec_pct` |
+|---|---|---|---|---|
+| nice 0 | 44.9 | 162 | 20-50 ms | 99-117 |
+| nice -10 (renice, live) | 47.3 | 83 | | |
+| SCHED_FIFO 1 | 50.0 | 0 | ~1 ms | 85-89 |
+
+Every field reached VIDEO0 (`st_video0` = `st_fields`); the DJI UI and DVR were reported fine.
+
 ### Scaler threads (latency)
 
 The cubic scaler takes ~5 ms of A53 time per whole field (1620 output rows of 1920 bytes;

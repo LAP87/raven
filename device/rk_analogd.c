@@ -1010,6 +1010,23 @@ static u8 g_decode_stack[DECODE_WORKERS_MAX][256 * 1024] __attribute__((aligned(
  * decode in the demod thread (the old path, for A/B). */
 static int g_decode_thread = 2;
 
+/* The receive threads (reader, demod, decode workers) run SCHED_FIFO at this priority; <ipc>/rt_prio
+ * sets it, 0 leaves them SCHED_OTHER. Measured 2026-12-13 (PAL, Auto at level ~200): at nice 0
+ * dji_media_serve's background-record polling (~0.5 core in bursts every ~3 s) and the GUI took
+ * the cores from the decode workers mid-field: 44.9 fields/s, ~5 shed/s, backlog 20-50 ms. At
+ * FIFO 1: 50.0 fields/s, 0 shed, backlog ~1 ms. Every one of these threads blocks (futex, USB
+ * reap, nanosleep) and the kernel's RT throttling (950 ms / 1 s) bounds a runaway. */
+static int g_rt_prio = 1;
+static int g_rt_ok;   /* how many receive threads got it (status rt_threads) */
+#define SYS_sched_setscheduler 119
+static void rt_self(void)
+{
+    if (g_rt_prio <= 0) return;
+    struct { int prio; } sp = { g_rt_prio > 10 ? 10 : g_rt_prio };
+    if (sc6(SYS_sched_setscheduler, 0, 1 /* SCHED_FIFO */, (u64)&sp, 0, 0, 0) == 0)
+        __atomic_fetch_add(&g_rt_ok, 1, __ATOMIC_RELAXED);
+}
+
 static void nap_us(u32 us)
 {
     struct timespec ts = { 0, (s64)us * 1000 };
@@ -1376,6 +1393,7 @@ static int stream_request(struct cap_reader *reader, u32 req_no, int *next)
 static void reader_main(void)
 {
     u32 req_no = 0;
+    rt_self();
     while (!g_quit) {
         if (!ldi(&g_stream_want) || g_usb < 0) { sti(&g_reader_busy, 0); nap_us(2000); continue; }
         sti(&g_reader_busy, 1);
@@ -1640,6 +1658,7 @@ static void demod_main(void)
     int pend_begin = 1;
     u32 pend_gap = 0;
     u32 fed = rk_cvbs_feed_count();
+    rt_self();
     rk_beam_skew_init(&g_beam_skew, 0);
     while (!g_quit) {
         direct_release(fed, rd);
@@ -1784,6 +1803,7 @@ static void lq_wake(uint32_t *word)
 static uint64_t decoder_clock_us(void) { return (uint64_t)now_us(); }   /* u64 is not uint64_t */
 static void decode_main(void)
 {
+    rt_self();
     rk_cvbs_decode_worker(&g_quit);
 }
 
@@ -2755,6 +2775,8 @@ static void write_status(void)
             p = p_u64(p, wk[i] * 100u / hz);
         }
         p = p_str(p, "\ndecode_thread="); p = p_u64(p, (u64)g_decode_thread);
+        p = p_str(p, "\nrt_prio="); p = p_u64(p, (u64)(g_rt_prio > 0 ? g_rt_prio : 0));
+        p = p_str(p, "\nrt_threads="); p = p_u64(p, (u64)__atomic_load_n(&g_rt_ok, __ATOMIC_RELAXED));
         p = p_str(p, "\ncvbs_acc="); p = p_u64(p, (u64)rk_cvbs_acc());
         p = p_str(p, "\npicture="); p = p_str(p, rk_cvbs_picture() == 0 ? "sharp" : rk_cvbs_picture() == 2 ? "rescue" : "auto");
         p = p_str(p, "\npq_level="); p = p_u64(p, (u64)rk_cvbs_pq_level());
@@ -3070,6 +3092,9 @@ static void load_config_files(void)
         u32 k = parse_u32(t, NULL);
         g_decode_thread = (int)(k > DECODE_WORKERS_MAX ? DECODE_WORKERS_MAX : k);
     }
+    scpy(path, g_ipc_dir); scat(path, "/rt_prio");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; g_rt_prio = (int)parse_u32(t, NULL); }
     /* colour: 1 (default) ACC + phase colour killer + NTSC setup, 0 the old colour path */
     scpy(path, g_ipc_dir); scat(path, "/cvbs_acc");
     n = read_file(path, t, sizeof(t) - 1);
