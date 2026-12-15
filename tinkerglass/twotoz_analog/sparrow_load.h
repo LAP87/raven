@@ -509,7 +509,8 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
     }
     close(fd); fd = -1;
 
-    (void)sp_agent(logf, 1, 3000);
+    /* hybrid N3 trial: keep dji_sdrs_agent stopped while the hook owns the receiver */
+    (void)logf;
 
     {
         char band4_path[256];
