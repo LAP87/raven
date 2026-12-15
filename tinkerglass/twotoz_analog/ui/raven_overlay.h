@@ -122,6 +122,11 @@ static inline void raven_ovl_build(struct raven_ovl *o, const uint32_t *argb, un
         uint32_t last = 0;
         uint8_t lp = 0, la = 255;          /* a transparent pixel: pre 0, ia 255 (identity) */
         for (unsigned b = bl; b < br; b++) {
+            const uint64_t *p64 = (const uint64_t *)(p + 16u * b);
+            if (!(p64[0] | p64[1] | p64[2] | p64[3] | p64[4] | p64[5] | p64[6] | p64[7])) {
+                o->yb[y][b] = RAVEN_OVL_FLAT | (255u << 8);
+                continue;
+            }
             int flat = 1;
             for (unsigned k = 0; k < 16u; k++) {
                 uint32_t c = p[16u * b + k];
@@ -159,6 +164,13 @@ static inline void raven_ovl_build(struct raven_ovl *o, const uint32_t *argb, un
         int last_ok = 0;
         uint8_t lu = 0, lv = 0, la = 255;
         for (unsigned b = bl; b < br; b++) {
+            const uint64_t *q0 = (const uint64_t *)(p0 + 16u * b);
+            const uint64_t *q1 = (const uint64_t *)(p1 + 16u * b);
+            if (!((q0[0] | q0[1] | q0[2] | q0[3] | q0[4] | q0[5] | q0[6] | q0[7]) |
+                  (q1[0] | q1[1] | q1[2] | q1[3] | q1[4] | q1[5] | q1[6] | q1[7]))) {
+                o->cb[cy][b] = RAVEN_OVL_FLAT | (255u << 16);
+                continue;
+            }
             int flat = 1;
             for (unsigned k = 0; k < 8u; k++) {
                 unsigned x = 16u * b + 2u * k;

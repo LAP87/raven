@@ -1,0 +1,667 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Host regressions for v0.1.08 fastpath optimizations:
+- Fused rk_fx_yuv_nv12 vs reference rk_fx_yuv + rk_nv12_row (bit-exact)
+- In-place rk_pq_luma vs stack-copy reference (bit-exact)
+- Zero-copy beam watermark slot pinning (rk_canvas_reserve + beam.reader_slot + slot_gen)
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _compile_and_run(tmp_path: Path, name: str, code: str, extra_flags: list[str] | None = None) -> str:
+    src = tmp_path / f"{name}.c"
+    exe = tmp_path / (f"{name}.exe" if os.name == "nt" else name)
+    src.write_text(code, encoding="utf-8")
+    cmd = [
+        sys.executable, "-m", "ziglang", "cc",
+        "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+        "-UNDEBUG",
+        f"-I{ROOT / 's2'}",
+        f"-I{ROOT / 'device'}",
+        f"-I{ROOT / 'third_party' / 'opendji' / 'sdr'}",
+        f"-I{ROOT / 'tinkerglass' / 'twotoz_analog'}",
+        str(src),
+        *(extra_flags or []),
+        "-o", str(exe),
+    ]
+    if os.name != "nt":
+        cmd.append("-lm")
+    subprocess.run(cmd, check=True)
+    res = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+    return res.stdout
+
+
+def test_fused_yuv_nv12_and_inplace_pq_luma_bit_exact(tmp_path: Path) -> None:
+    """rk_fx_yuv_nv12 must match rk_fx_yuv + rk_nv12_row, and in-place rk_pq_luma must match copy ref."""
+    code = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "rk_cvbs_demod.c"
+
+static uint32_t rng = 0x51a7c0deu;
+static int32_t next_s32(int32_t lo, int32_t hi)
+{
+    rng = rng * 1664525u + 1013904223u;
+    uint32_t span = (uint32_t)(hi - lo + 1);
+    return lo + (int32_t)((rng >> 8) % span);
+}
+
+static void rk_pq_luma_ref(int16_t *ycol, int level)
+{
+    const int k = (level * RK_PQ_STEPS + RK_PQ_ONE / 2) / RK_PQ_ONE;
+    if (k <= 0) return;
+    rk_pq_tables();
+    const int32_t t0 = g_pq_taps[k][0], t1 = g_pq_taps[k][1], t2 = g_pq_taps[k][2], t3 = g_pq_taps[k][3];
+    int16_t src[CVBS_OUT_W + 6];
+    for (int x = 0; x < CVBS_OUT_W; x++) src[x + 3] = ycol[x];
+    src[0] = src[1] = src[2] = ycol[0];
+    src[CVBS_OUT_W + 3] = src[CVBS_OUT_W + 4] = src[CVBS_OUT_W + 5] = ycol[CVBS_OUT_W - 1];
+    const int16_t *s = src + 3;
+    for (int x = 0; x < CVBS_OUT_W; x++) {
+        int32_t a = t0 * s[x] + t1 * (s[x - 1] + s[x + 1]) + t2 * (s[x - 2] + s[x + 2]) +
+                    t3 * (s[x - 3] + s[x + 3]);
+        ycol[x] = (int16_t)((a + 8192) >> 14);
+    }
+}
+
+int main(void)
+{
+    /* 1. Fused rk_fx_yuv_nv12 vs rk_fx_yuv + rk_nv12_row */
+    struct rk_fx_mat m;
+    rk_fx_matrix(1.15f, 1.05f, &m);
+
+    int16_t ycol[CVBS_OUT_W];
+    int32_t ucol[CVBS_OUT_W], vcol[CVBS_OUT_W];
+    uint8_t y8[CVBS_OUT_W], cb8[CVBS_OUT_W], cr8[CVBS_OUT_W];
+    uint8_t ry[CVBS_OUT_W], ruv[CVBS_OUT_W], rhist[CVBS_OUT_W];
+    uint8_t fy[CVBS_OUT_W], fuv[CVBS_OUT_W], fhist[CVBS_OUT_W];
+
+    for (int trial = 0; trial < 40; trial++) {
+        for (int x = 0; x < CVBS_OUT_W; x++) {
+            ycol[x] = (int16_t)next_s32(-12000, 12000);
+            ucol[x] = next_s32(-40000, 40000);
+            vcol[x] = next_s32(-40000, 40000);
+            rhist[x] = fhist[x] = (uint8_t)next_s32(16, 240);
+        }
+        int use_chroma = (trial & 1) != 0;
+        int top = (trial & 2) != 0;
+        int has_hist = (trial & 4) != 0 || top;
+
+        struct rk_nv12_out o_ref = { .y = ry, .uv = ruv, .hist = has_hist ? rhist : NULL, .top = top };
+        struct rk_nv12_out o_fus = { .y = fy, .uv = fuv, .hist = has_hist ? fhist : NULL, .top = top };
+
+        rk_fx_yuv(ycol, use_chroma ? ucol : NULL, use_chroma ? vcol : NULL, &m, y8, cb8, cr8);
+        rk_nv12_row(&o_ref, y8, cb8, cr8);
+        rk_fx_yuv_nv12(ycol, use_chroma ? ucol : NULL, use_chroma ? vcol : NULL, &m, &o_fus);
+
+        assert(memcmp(ry, fy, sizeof(ry)) == 0);
+        assert(memcmp(ruv, fuv, sizeof(ruv)) == 0);
+        assert(memcmp(rhist, fhist, sizeof(rhist)) == 0);
+    }
+
+    /* 2. In-place rk_pq_luma vs reference */
+    for (int level = 0; level <= RK_PQ_ONE; level += 16) {
+        int16_t a[CVBS_OUT_W], b[CVBS_OUT_W];
+        for (int x = 0; x < CVBS_OUT_W; x++)
+            a[x] = b[x] = (int16_t)next_s32(-20000, 20000);
+        rk_pq_luma(a, level);
+        rk_pq_luma_ref(b, level);
+        assert(memcmp(a, b, sizeof(a)) == 0);
+    }
+
+    printf("fused_yuv_nv12_and_pq_luma: OK\n");
+    return 0;
+}
+'''
+    out = _compile_and_run(tmp_path, "fused_yuv_test", code, extra_flags=["-DRK_NEON=0"])
+    assert "OK" in out
+
+
+def test_zero_copy_beam_slot_ownership(tmp_path: Path) -> None:
+    """Zero-copy beam stripes hold no pixel arrays and beam.reader_slot blocks slot reuse."""
+    code = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "rk_canvas.h"
+
+int main(void)
+{
+    /* Stripe descriptor must be compact metadata only (no Y/UV pixel copy arrays). */
+    assert(sizeof(struct rk_beam_stripe) <= 32u);
+    assert(RK_CANVAS_SLOTS == RK_BEAM_CANVAS_SLOTS);
+    assert(RK_CANVAS_SLOTS == 5u);
+
+    static struct rk_canvas_shared shared;
+    memset(&shared, 0, sizeof(shared));
+    uint32_t reserved[RK_CANVAS_SLOTS] = {0};
+
+    /* Pin slot 1 as beam.reader_slot, slot 2 as front, slot 3 as whole-field reader. */
+    shared.beam.reader_slot = 1u;
+    shared.front = 2u;
+    shared.reader = 3u;
+
+    /* rk_canvas_reserve must skip slots 1, 2, 3 and return slot 4, then slot 5, then 0. */
+    unsigned s1 = rk_canvas_reserve(&shared, reserved);
+    unsigned s2 = rk_canvas_reserve(&shared, reserved);
+    unsigned s3 = rk_canvas_reserve(&shared, reserved);
+    assert(s1 == 4u);
+    assert(s2 == 5u);
+    assert(s3 == 0u);
+
+    /* Unpin beam.reader_slot: slot 1 becomes reservable again. */
+    shared.beam.reader_slot = 0u;
+    unsigned s4 = rk_canvas_reserve(&shared, reserved);
+    assert(s4 == 1u);
+
+    printf("zero_copy_beam_ownership: OK (stripe=%zu B)\n", sizeof(struct rk_beam_stripe));
+    return 0;
+}
+'''
+    out = _compile_and_run(tmp_path, "beam_zc_test", code)
+    assert "OK" in out
+
+
+def test_zero_copy_beam_concurrent_stress(tmp_path: Path) -> None:
+    """Concurrent producer/consumer stress test for Dekker slot_gen + beam.reader_slot pinning."""
+    code = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <sched.h>
+#endif
+
+#include "rk_canvas.h"
+
+static struct rk_canvas_shared g_shared;
+static uint32_t g_reserved[RK_CANVAS_SLOTS];
+static volatile int g_done;
+static uint32_t g_verified_reads;
+static uint32_t g_stale_aborts;
+
+/* Deterministic 64-byte canary pattern derived from slot generation. */
+static inline uint8_t gen_byte(uint32_t gen, unsigned idx)
+{
+    return (uint8_t)((gen * 37u + idx * 13u + 7u) & 0xffu);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI consumer_main(LPVOID arg)
+#else
+static void *consumer_main(void *arg)
+#endif
+{
+    (void)arg;
+    struct rk_beam_ring *ring = &g_shared.beam;
+    while (!__atomic_load_n(&g_done, __ATOMIC_ACQUIRE) || rk_beam_peek(ring)) {
+        const struct rk_beam_stripe *s = rk_beam_peek(ring);
+        if (!s) {
+#ifdef _WIN32
+            SwitchToThread();
+#else
+            sched_yield();
+#endif
+            continue;
+        }
+        uint16_t slot = s->slot;
+        uint32_t sgen = s->slot_gen;
+        uint32_t field = s->field;
+        rk_beam_consume(ring);
+        if (slot < 1u || slot > RK_BEAM_CANVAS_SLOTS) continue;
+
+        /* Exact same Dekker pin-then-verify sequence as video0_beam.h */
+        __atomic_store_n(&ring->reader_slot, (uint32_t)slot, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&ring->slot_gen[slot - 1u], __ATOMIC_SEQ_CST) != sgen ||
+            field == __atomic_load_n(&ring->invalid_field, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&ring->reader_slot, 0u, __ATOMIC_SEQ_CST);
+            g_stale_aborts++;
+            continue;
+        }
+
+        /* Read 4096 bytes of Y and 2048 bytes of UV and assert zero concurrent overwrite. */
+        const struct rk_nv12_pixels *px = &g_shared.frames[slot - 1u].pixels;
+        for (unsigned i = 0; i < 4096u; i++) {
+            assert(px->y[i] == gen_byte(sgen, i));
+        }
+        for (unsigned i = 0; i < 2048u; i++) {
+            assert(px->uv[i] == gen_byte(sgen ^ 0x5au, i));
+        }
+        __atomic_store_n(&ring->reader_slot, 0u, __ATOMIC_SEQ_CST);
+        g_verified_reads++;
+    }
+    return 0;
+}
+
+int main(void)
+{
+    memset(&g_shared, 0, sizeof(g_shared));
+    memset(g_reserved, 0, sizeof(g_reserved));
+    g_done = 0;
+    g_verified_reads = 0;
+    g_stale_aborts = 0;
+
+#ifdef _WIN32
+    HANDLE th = CreateThread(NULL, 0, consumer_main, NULL, 0, NULL);
+    assert(th != NULL);
+#else
+    pthread_t th;
+    assert(pthread_create(&th, NULL, consumer_main, NULL) == 0);
+#endif
+
+    for (uint32_t iter = 1u; iter <= 15000u; iter++) {
+        unsigned slot = rk_canvas_reserve(&g_shared, g_reserved);
+        if (!slot) {
+            /* All slots busy: yield briefly and retry */
+            iter--;
+#ifdef _WIN32
+            SwitchToThread();
+#else
+            sched_yield();
+#endif
+            continue;
+        }
+        uint32_t sgen = __atomic_load_n(&g_shared.beam.slot_gen[slot - 1u], __ATOMIC_RELAXED);
+        struct rk_nv12_pixels *px = &g_shared.frames[slot - 1u].pixels;
+        for (unsigned i = 0; i < 4096u; i++) px->y[i] = gen_byte(sgen, i);
+        for (unsigned i = 0; i < 2048u; i++) px->uv[i] = gen_byte(sgen ^ 0x5au, i);
+
+        struct rk_beam_stripe *st = rk_beam_reserve(&g_shared.beam);
+        if (st) {
+            st->field = iter;
+            st->slot = (uint16_t)slot;
+            st->slot_gen = sgen;
+            st->row = 0u;
+            st->end = 8u;
+            st->height = 240u;
+            st->vshift = 0;
+            st->ready_us = iter;
+            rk_beam_submit(&g_shared.beam);
+        }
+        /* Release immediately to maximize slot-reuse contention against the consumer! */
+        rk_canvas_release_slot(g_reserved, slot);
+    }
+
+    __atomic_store_n(&g_done, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
+#else
+    pthread_join(th, NULL);
+#endif
+
+    assert(g_verified_reads > 0u);
+    printf("concurrent_stress: OK (verified=%u, stale_aborts=%u)\n", g_verified_reads, g_stale_aborts);
+    return 0;
+}
+'''
+    flags = [] if os.name == "nt" else ["-lpthread"]
+    out = _compile_and_run(tmp_path, "beam_stress_test", code, extra_flags=flags)
+    assert "OK" in out
+
+
+def test_fused_yuv_nv12_aarch64_neon_bit_exact(tmp_path: Path) -> None:
+    """Compile rk_fx_yuv_nv12 with RK_NEON=1 for aarch64 and verify bit-exactness under qemu-aarch64."""
+    src = tmp_path / "neon_nv12_test.c"
+    exe = tmp_path / "neon_nv12_test_aarch64"
+    src.write_text(r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#if !defined(__aarch64__) || !RK_NEON
+#error "Expected AArch64 with RK_NEON=1"
+#endif
+
+#include "rk_cvbs_demod.c"
+
+static uint32_t rng = 0x9e3779b9u;
+static int32_t next_s32(int32_t lo, int32_t hi)
+{
+    rng = rng * 1664525u + 1013904223u;
+    uint32_t span = (uint32_t)(hi - lo + 1);
+    return lo + (int32_t)((rng >> 8) % span);
+}
+
+/* Pure scalar reference for rk_fx_yuv + rk_nv12_row (independent of RK_NEON). */
+static void scalar_ref_yuv_nv12(const int16_t *ycol, const int32_t *ucol, const int32_t *vcol,
+                                const struct rk_fx_mat *m, struct rk_nv12_out *o)
+{
+    uint8_t cb8[CVBS_OUT_W], cr8[CVBS_OUT_W];
+    for (int x = 0; x < CVBS_OUT_W; x++) {
+        int32_t yy = ycol[x], u = ucol ? ucol[x] : 0, v = vcol ? vcol[x] : 0;
+        o->y[x] = (uint8_t)rk_fx_level(m->ky * yy + m->ku * u + m->kv * v, m, 16, 16, 235);
+        cb8[x] = ucol ? (uint8_t)rk_fx_level(m->bu * u + m->bv * v, m, 128, 16, 240) : 128u;
+        cr8[x] = ucol ? (uint8_t)rk_fx_level(m->ru * u + m->rv * v, m, 128, 16, 240) : 128u;
+    }
+    for (int k = 0; k < CVBS_OUT_W / 2; k++) {
+        uint32_t cb = (cb8[2 * k] + cb8[2 * k + 1] + 1u) >> 1;
+        uint32_t cr = (cr8[2 * k] + cr8[2 * k + 1] + 1u) >> 1;
+        if (o->top) {
+            o->uv[2 * k]     = (uint8_t)((o->hist[2 * k]     + cb + 1u) >> 1);
+            o->uv[2 * k + 1] = (uint8_t)((o->hist[2 * k + 1] + cr + 1u) >> 1);
+        } else {
+            o->uv[2 * k]     = (uint8_t)cb;
+            o->uv[2 * k + 1] = (uint8_t)cr;
+            if (o->hist) {
+                o->hist[2 * k]     = (uint8_t)cb;
+                o->hist[2 * k + 1] = (uint8_t)cr;
+            }
+        }
+    }
+}
+
+int main(void)
+{
+    struct rk_fx_mat m;
+    rk_fx_matrix(1.15f, 1.05f, &m);
+
+    int16_t ycol[CVBS_OUT_W];
+    int32_t ucol[CVBS_OUT_W], vcol[CVBS_OUT_W];
+    uint8_t ry[CVBS_OUT_W], ruv[CVBS_OUT_W], rhist[CVBS_OUT_W];
+    uint8_t ny[CVBS_OUT_W], nuv[CVBS_OUT_W], nhist[CVBS_OUT_W];
+
+    for (int trial = 0; trial < 40; trial++) {
+        for (int x = 0; x < CVBS_OUT_W; x++) {
+            ycol[x] = (int16_t)next_s32(-12000, 12000);
+            ucol[x] = next_s32(-40000, 40000);
+            vcol[x] = next_s32(-40000, 40000);
+            rhist[x] = nhist[x] = (uint8_t)next_s32(16, 240);
+        }
+        int use_chroma = (trial & 1) != 0;
+        int top = (trial & 2) != 0;
+        int has_hist = (trial & 4) != 0 || top;
+
+        struct rk_nv12_out o_ref  = { .y = ry, .uv = ruv, .hist = has_hist ? rhist : NULL, .top = top };
+        struct rk_nv12_out o_neon = { .y = ny, .uv = nuv, .hist = has_hist ? nhist : NULL, .top = top };
+
+        scalar_ref_yuv_nv12(ycol, use_chroma ? ucol : NULL, use_chroma ? vcol : NULL, &m, &o_ref);
+        rk_fx_yuv_nv12(ycol, use_chroma ? ucol : NULL, use_chroma ? vcol : NULL, &m, &o_neon);
+
+        assert(memcmp(ry, ny, sizeof(ry)) == 0);
+        assert(memcmp(ruv, nuv, sizeof(ruv)) == 0);
+        assert(memcmp(rhist, nhist, sizeof(rhist)) == 0);
+    }
+    printf("aarch64_neon_fused_yuv_nv12: OK\n");
+    return 0;
+}
+''', encoding="utf-8")
+
+    cmd = [
+        sys.executable, "-m", "ziglang", "cc",
+        "-target", "aarch64-linux-musl", "-static",
+        "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+        "-UNDEBUG", "-DRK_NEON=1",
+        f"-I{ROOT / 's2'}",
+        f"-I{ROOT / 'device'}",
+        f"-I{ROOT / 'third_party' / 'opendji' / 'sdr'}",
+        str(src), "-lm", "-o", str(exe),
+    ]
+    subprocess.run(cmd, check=True)
+    qemu = shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
+    if not qemu:
+        pytest.skip("qemu-aarch64 not installed on host (aarch64 NEON binary compiled cleanly)")
+    res = subprocess.run([qemu, str(exe)], check=True, capture_output=True, text=True)
+    assert "OK" in res.stdout
+
+
+def test_beam_bicubic_lookahead_matches_whole_field_bit_exact(tmp_path: Path) -> None:
+    """Beam rendering with rk_scale_ready_bottom + v0_vertical_multi must match whole-field bit-exact."""
+    code = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "rk_canvas.h"
+#include "video0_scale.h"
+
+static void verify_mode(unsigned width, unsigned height, int vshift)
+{
+    struct v0_filter flt = {0};
+    v0_filter_init(&flt, width);
+    static uint8_t src_y[288 * 640];
+    static uint8_t src_uv[144 * 640];
+    for (unsigned y = 0; y < height; y++)
+        for (unsigned x = 0; x < 640; x++)
+            src_y[y * 640 + x] = (uint8_t)((y * 7u + x * 3u + 19u) & 0xffu);
+    for (unsigned y = 0; y < height / 2u; y++)
+        for (unsigned x = 0; x < 640; x++)
+            src_uv[y * 640 + x] = (uint8_t)((y * 5u + x * 11u + 64u) & 0xffu);
+
+    static uint8_t whole_y[1080 * 1920], beam_y[1080 * 1920];
+    static uint8_t whole_uv[540 * 1920], beam_uv[540 * 1920];
+    memset(whole_y, 0xaa, sizeof(whole_y));
+    memset(beam_y, 0x55, sizeof(beam_y));
+    memset(whole_uv, 0xaa, sizeof(whole_uv));
+    memset(beam_uv, 0x55, sizeof(beam_uv));
+
+    v0_pq_level = 0u;
+    v0_vshift = vshift;
+
+    /* Whole-field reference */
+    v0_resample(&flt, src_y, height, 0u, height, 0u, 1080u, 0u, whole_y, 1920u, NULL, NULL, NULL);
+    v0_resample(&flt, src_uv, height / 2u, 0u, height / 2u, 0u, 540u, 1u, whole_uv, 1920u, NULL, NULL, NULL);
+
+    /* Streaming 8-row beam stripes using rk_scale_ready_bottom (no internal clamping!) */
+    struct v0_row_cache rc[2];
+    v0_row_cache_reset(&rc[0]);
+    v0_row_cache_reset(&rc[1]);
+    unsigned rendered_y = 0u, rendered_uv = 0u;
+    for (unsigned end = 8u; end <= height; end += 8u) {
+        unsigned ready_y = rk_scale_ready_bottom(end, height, 1080u, vshift);
+        unsigned ready_uv = rk_scale_ready_bottom(end / 2u, height / 2u, 540u, 0);
+        assert(ready_y >= rendered_y && ready_y <= 1080u);
+        assert(ready_uv >= rendered_uv && ready_uv <= 540u);
+        if (ready_y > rendered_y) {
+            v0_resample_cached(&flt, src_y, height, 0u, end, end, rendered_y, ready_y, 0u,
+                               beam_y, 1920u, NULL, NULL, NULL, &rc[0], 1u, src_y);
+            rendered_y = ready_y;
+        }
+        if (ready_uv > rendered_uv) {
+            v0_resample_cached(&flt, src_uv, height / 2u, 0u, end / 2u, end / 2u, rendered_uv, ready_uv, 1u,
+                               beam_uv, 1920u, NULL, NULL, NULL, &rc[1], 1u, src_uv);
+            rendered_uv = ready_uv;
+        }
+    }
+    assert(rendered_y == 1080u);
+    assert(rendered_uv == 540u);
+    assert(memcmp(whole_y, beam_y, sizeof(whole_y)) == 0);
+    assert(memcmp(whole_uv, beam_uv, sizeof(whole_uv)) == 0);
+}
+
+int main(void)
+{
+    verify_mode(1440u, 240u, 0);
+    verify_mode(1440u, 240u, 1);
+    verify_mode(1440u, 240u, -1);
+    verify_mode(1920u, 288u, 0);
+    verify_mode(1920u, 288u, 1);
+    verify_mode(1920u, 288u, -1);
+    printf("beam_bicubic_lookahead_exact: OK\n");
+    return 0;
+}
+'''
+    out = _compile_and_run(tmp_path, "beam_lookahead_test", code)
+    assert "OK" in out
+
+
+def test_unified_usb_fm_ring_concurrent_80_slots(tmp_path):
+    """Real 2-thread concurrent stress test of the 80-slot (32 USB + 48 FM) zero-copy pool:
+    reader thread swaps USB URB slots into FM ring (with split-URB fallback, bad-packet return,
+    and full-ring drops) while demod/decoder thread holds slots with delayed release + backlog_skip
+    and checks payload integrity before and right before release."""
+    code = r'''
+#include <assert.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define CAP_URBS 32u
+#define SB_N     48u
+#define SB_POOL  (CAP_URBS + SB_N)
+#define SLOT_W   32u
+#define N_BLOCKS 20000u
+
+static uint32_t g_pool[SB_POOL][SLOT_W];
+static uint8_t  g_urb_slot[CAP_URBS];
+static uint8_t  g_free_stack[SB_POOL];
+static uint32_t g_free_n;
+static uint8_t  g_sring_idx[SB_N];
+static uint32_t g_sw, g_sr, g_reclaimed;
+static volatile int g_done;
+static uint64_t g_verified, g_zc, g_copy, g_drop;
+
+static void reclaim(void)
+{
+    uint32_t sr = __atomic_load_n(&g_sr, __ATOMIC_ACQUIRE);
+    while (g_reclaimed != sr) {
+        g_free_stack[g_free_n++] = g_sring_idx[g_reclaimed % SB_N];
+        g_reclaimed++;
+    }
+}
+
+static void fill_slot(uint8_t idx, uint32_t seq)
+{
+    uint32_t *p = g_pool[idx];
+    uint32_t tag = (seq << 8) ^ (uint32_t)idx ^ 0xA55A1234u;
+    for (uint32_t i = 0; i < SLOT_W; i++) p[i] = tag + i * 0x9e3779b9u;
+}
+
+static void verify_slot(uint8_t idx)
+{
+    const uint32_t *p = g_pool[idx];
+    uint32_t tag = p[0];
+    assert(((tag ^ 0xA55A1234u) & 0xffu) == (uint32_t)idx);
+    for (uint32_t i = 1; i < SLOT_W; i++) {
+        assert(p[i] == tag + i * 0x9e3779b9u);
+    }
+}
+
+static void *consumer_fn(void *arg)
+{
+    (void)arg;
+    uint32_t rd = 0, held_rd[8], held_n = 0;
+    uint32_t rng = 0xCAFEBABEu;
+    for (;;) {
+        uint32_t w = __atomic_load_n(&g_sw, __ATOMIC_ACQUIRE);
+        if (rd == w) {
+            if (g_done) break;
+            continue;
+        }
+        rng = rng * 1664525u + 1013904223u;
+        /* Simulate occasional backlog_skip */
+        if (w - rd > 24u) rd = w - 8u;
+        uint32_t cur = rd++;
+        uint8_t idx = g_sring_idx[cur % SB_N];
+        verify_slot(idx);
+        /* Hold up to 6 slots to simulate async decoder workers before advancing g_sr */
+        held_rd[held_n++] = cur;
+        if (held_n >= 6u || (rng & 3u) == 0u) {
+            uint32_t release_to = held_rd[0] + 1u;
+            verify_slot(g_sring_idx[held_rd[0] % SB_N]);
+            g_verified++;
+            memmove(held_rd, held_rd + 1, (held_n - 1u) * sizeof(uint32_t));
+            held_n--;
+            __atomic_store_n(&g_sr, release_to, __ATOMIC_RELEASE);
+        }
+    }
+    /* Drain held slots and advance g_sr to g_sw */
+    for (uint32_t i = 0; i < held_n; i++) {
+        verify_slot(g_sring_idx[held_rd[i] % SB_N]);
+        g_verified++;
+    }
+    __atomic_store_n(&g_sr, __atomic_load_n(&g_sw, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    return NULL;
+}
+
+int main(void)
+{
+    for (uint32_t i = 0; i < CAP_URBS; i++) g_urb_slot[i] = (uint8_t)i;
+    for (uint32_t i = CAP_URBS; i < SB_POOL; i++) g_free_stack[g_free_n++] = (uint8_t)i;
+
+    pthread_t th;
+    assert(pthread_create(&th, NULL, consumer_fn, NULL) == 0);
+
+    uint32_t rng = 0x12345678u;
+    for (uint32_t seq = 1; seq <= N_BLOCKS; seq++) {
+        rng = rng * 1664525u + 1013904223u;
+        reclaim();
+        uint32_t w = g_sw;
+        int save = (w - __atomic_load_n(&g_sr, __ATOMIC_ACQUIRE) < SB_N) && (g_free_n > 0u);
+        uint32_t ui = (rng >> 8) % CAP_URBS;
+        int full_urb = ((rng >> 16) & 7u) != 0u;
+        int bad_pkt  = ((rng >> 20) & 31u) == 0u;
+
+        if (full_urb) {
+            if (save) {
+                uint8_t slot_idx = g_urb_slot[ui];
+                fill_slot(slot_idx, seq);
+                g_urb_slot[ui] = g_free_stack[--g_free_n];
+                if (bad_pkt) {
+                    g_free_stack[g_free_n++] = slot_idx;
+                } else {
+                    g_sring_idx[w % SB_N] = slot_idx;
+                    __atomic_store_n(&g_sw, w + 1u, __ATOMIC_RELEASE);
+                    g_zc++;
+                }
+            } else {
+                g_drop++;
+                sched_yield();
+            }
+        } else if (save) {
+            uint8_t slot_idx = g_free_stack[--g_free_n];
+            fill_slot(slot_idx, seq);
+            if (bad_pkt) {
+                g_free_stack[g_free_n++] = slot_idx;
+            } else {
+                g_sring_idx[w % SB_N] = slot_idx;
+                __atomic_store_n(&g_sw, w + 1u, __ATOMIC_RELEASE);
+                g_copy++;
+            }
+        } else {
+            g_drop++;
+            sched_yield();
+        }
+    }
+
+    __atomic_store_n(&g_done, 1, __ATOMIC_RELEASE);
+    assert(pthread_join(th, NULL) == 0);
+    reclaim();
+
+    /* Verify exact 80-slot permutation with zero leaks */
+    uint8_t seen[SB_POOL] = {0};
+    assert(g_free_n == SB_N);
+    for (uint32_t i = 0; i < CAP_URBS; i++) { assert(!seen[g_urb_slot[i]]); seen[g_urb_slot[i]] = 1; }
+    for (uint32_t i = 0; i < g_free_n; i++) { assert(!seen[g_free_stack[i]]); seen[g_free_stack[i]] = 1; }
+    assert(g_zc > 1000u && g_copy > 100u && g_verified > 1000u);
+    printf("unified_usb_fm_ring_concurrent: OK (zc=%llu copy=%llu drop=%llu verified=%llu)\n",
+           (unsigned long long)g_zc, (unsigned long long)g_copy,
+           (unsigned long long)g_drop, (unsigned long long)g_verified);
+    return 0;
+}
+'''
+    out = _compile_and_run(tmp_path, "unified_usb_fm_concurrent_test", code, extra_flags=["-lpthread"])
+    assert "OK" in out

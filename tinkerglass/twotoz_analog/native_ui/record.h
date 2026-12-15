@@ -13,5 +13,6 @@ void record_start(const tg_host *host);
 void record_step(int analog);
 int record_runs(void);
 int record_press(int trigger, int long_press);
+void record_invalidate_bg_cache(void);
 
 #endif

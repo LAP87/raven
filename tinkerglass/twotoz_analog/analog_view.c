@@ -74,7 +74,7 @@ static struct rk_osd_state osd_state;
 static struct rk_osd_raster osd_raster;
 static int osd_ready;
 
-static void update_osd(void)
+static void update_osd(int need_raster)
 {
     if (!shared_canvas) {
         osd_ready = 0;
@@ -87,11 +87,11 @@ static void update_osd(void)
         if (!osd_ready || memcmp((const char *)&next + skip, (const char *)&osd_state + skip,
                                  sizeof(next) - skip) != 0) {
             osd_state = next;
-            rk_osd_rasterize(&osd_state, &osd_raster);
+            if (need_raster) rk_osd_rasterize(&osd_state, &osd_raster);
             osd_ready = 1;
         }
     }
-    v0_osd = osd_ready ? &osd_raster : NULL;
+    v0_osd = (osd_ready && need_raster) ? &osd_raster : NULL;
 }
 
 /* The OSD on a native-height NV12 copy in cached memory (the tg_ui fallback path). */
@@ -779,7 +779,7 @@ static int present_video(tg_ui *ui, const struct fps_counter *fps)
     if (native_frame) {
         memcpy(nv12, native_frame->pixels.y, luma_size);
         memcpy(nv12 + luma_size, native_frame->pixels.uv, luma_size / 2u);
-        update_osd();
+        update_osd(1);
         compose_osd_native(nv12, nv12 + luma_size, height);
     } else {
         convert_frame();
@@ -998,8 +998,17 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
 
     int return_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     v0_observe_returns(return_fd, NULL);
-    while (!stop_requested()) {
-        receiver_running(start);
+    uint64_t last_housekeep_us = 0u, last_osd_us = 0u;
+    int cached_paused = 0;
+    while (1) {
+        uint64_t loop_us = v0_now_us();
+        int housekeep_due = !beam.front || !last_housekeep_us || (loop_us - last_housekeep_us >= 100000u);
+        if (housekeep_due) {
+            last_housekeep_us = loop_us;
+            if (stop_requested()) break;
+            receiver_running(start);
+            cached_paused = start->demod_ready ? list_paused() : 0;
+        }
         vstats.loops++;
 #ifndef RK_NO_RAVEN_MENU
         vstats.menu_allowed = v0_menu_allowed();
@@ -1008,7 +1017,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         vm_poll_keys(&vm, vstats.menu_allowed);
         vstats.menu_open = vm.open;
 #endif
-        view_stats_tick(&vstats);
+        if (housekeep_due) view_stats_tick(&vstats);
 #ifndef RK_NO_RAVEN_MENU
         if (vm.want_exit) {
             fprintf(stderr, "menu: exit to digital\n");
@@ -1017,16 +1026,21 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         if (use_beam != vm.m.beam) {
             use_beam = vm.m.beam;
             if (!use_beam) v0_beam_stop(&beam, shared_canvas ? &shared_canvas->beam : NULL);
-            else if (V0.active && shared_canvas && !aspect.crop) v0_beam_start(&beam, allow_panel_sync);
+            else if (V0.active && shared_canvas && !aspect.crop) {
+                v0_beam_start(&beam, allow_panel_sync);
+                beam.frames = shared_canvas->frames;
+            }
         }
-        int state = aspect.crop ? RAVEN_CROPPED :
-            (!shared_canvas || beam.failed || beam.pacer.fallback_whole || (V0.active && beam.clock_fd < 0))
-                ? RAVEN_FALLBACK : beam.front && beam.completed_us &&
-                  v0_now_us() - beam.completed_us < 100000u ? RAVEN_ACTIVE : RAVEN_SYNCING;
-        if (vm.m.beam_state != state) { vm.m.beam_state = state; vm.dirty = 1; }
-        vm_render(&vm);
+        if (housekeep_due || vm.dirty || vm.open) {
+            int state = aspect.crop ? RAVEN_CROPPED :
+                (!shared_canvas || beam.failed || beam.pacer.fallback_whole || (V0.active && beam.clock_fd < 0))
+                    ? RAVEN_FALLBACK : beam.front && beam.completed_us &&
+                      loop_us - beam.completed_us < 100000u ? RAVEN_ACTIVE : RAVEN_SYNCING;
+            if (vm.m.beam_state != state) { vm.m.beam_state = state; vm.dirty = 1; }
+            vm_render(&vm);
+        }
 #endif
-        if (start->demod_ready && list_paused()) {
+        if (start->demod_ready && cached_paused) {
             if (V0.active) {
                 v0_beam_stop(&beam, shared_canvas ? &shared_canvas->beam : NULL);
                 beam_height = 0u;
@@ -1047,11 +1061,17 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         if (frame_watch >= 0) drain_canvas_watch(&frame_watch);
         uint32_t previous_sequence = shared_sequence;
         int status = start->demod_ready ? read_canvas(&shown) : -1;
-        update_osd();
-        #ifndef RK_NO_RAVEN_MENU
-        vm_osd(&vm, osd_ready ? &osd_state : NULL);
-        if (vm.ready || !vm_topbar_visible(&vm)) v0_osd = NULL;   /* the RAVEN bar replaces the old OSD */
-        #endif
+        if (!last_osd_us || (loop_us - last_osd_us >= 100000u)) {
+            last_osd_us = loop_us;
+            #ifndef RK_NO_RAVEN_MENU
+            int need_raster = !vm.ready && vm_topbar_visible(&vm);
+            update_osd(need_raster);
+            vm_osd(&vm, osd_ready ? &osd_state : NULL);
+            if (vm.ready || !vm_topbar_visible(&vm)) v0_osd = NULL;   /* the RAVEN bar replaces the old OSD */
+            #else
+            update_osd(1);
+            #endif
+        }
         if (native_frame) {
             unsigned mode = 2;
 #ifndef RK_NO_RAVEN_MENU
@@ -1067,7 +1087,10 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             /* Beam deadlines refer to uncropped panel rows. Zoom needs full fields. */
             if (use_beam && shared_canvas && V0.active && !!was_cropped != !!aspect.crop) {
                 if (aspect.crop) v0_beam_stop(&beam, &shared_canvas->beam);
-                else v0_beam_start(&beam, allow_panel_sync);
+                else {
+                    v0_beam_start(&beam, allow_panel_sync);
+                    beam.frames = shared_canvas->frames;
+                }
             }
         }
         if (use_beam && !aspect.crop && V0.active && shared_canvas && start->demod_ready) {
@@ -1088,7 +1111,10 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     if (!stop_peek()) snprintf(failure, sizeof failure, "%s", v0_error);
                     break;
                 }
-                if (use_beam && shared_canvas && !aspect.crop) v0_beam_start(&beam, allow_panel_sync);
+                if (use_beam && shared_canvas && !aspect.crop) {
+                    v0_beam_start(&beam, allow_panel_sync);
+                    beam.frames = shared_canvas->frames;
+                }
             }
             struct timespec now = {0};
             clock_gettime(CLOCK_MONOTONIC, &now);

@@ -151,6 +151,7 @@ static void rk_cp_main(uint32_t stock_rbar12, uint32_t stock_rasr12)
             continue;
         }
         uint32_t c0 = CP_REG(0xe0001004u);
+        uint32_t pos0 = job->position;
         rk_cp_serve(job, &fusion, RK_CP_RING_BASE, RK_CP_RING_END);
         uint32_t cycles = CP_REG(0xe0001004u) - c0;
         diag[RK_CP_D_CP_CYCLES] = cycles;
@@ -160,6 +161,44 @@ static void rk_cp_main(uint32_t stock_rbar12, uint32_t stock_rasr12)
             diag[RK_CP_D_CP_CYCLES_MIN] = cycles;
         diag[RK_CP_D_CP_COUNT] = diag[RK_CP_D_CP_COUNT] + 1u;
         diag[RK_CP_D_CP_SAMPLES] = job->count;
+        {
+            /* Pack actual QuadFusion antenna weights (L1 magnitude of complex Q13 weight,
+             * scaled 0..255; sum(|re|+|im|) <= 8192) into one 32-bit telemetry word. */
+            uint32_t packed = 0u;
+            for (unsigned a = 0u; a < 4u; ++a) {
+                uint32_t w = fusion.weights[a];
+                int32_t re = (int16_t)(w & 0xffffu);
+                int32_t im = (int16_t)(w >> 16);
+                uint32_t mag = (uint32_t)(re < 0 ? -re : re) + (uint32_t)(im < 0 ? -im : im);
+                uint32_t q = (mag * 255u + 4096u) >> 13;
+                if (q > 255u) q = 255u;
+                packed |= q << (a * 8u);
+            }
+            diag[RK_CP_D_WEIGHTS] = packed;
+            /* Strided real 8-bit IQ8X4 peak & clip probe (hot in CP D-cache after rk_cp_serve;
+             * each 8-byte record holds 8 signed int8_t I/Q samples in [-128, +127]). */
+            uint32_t peak = 0u, clips = 0u;
+            if (!job->error && job->ring_n) {
+                const uint32_t *ring = (const uint32_t *)(uintptr_t)job->ring;
+                uint32_t rn = job->ring_n, st = job->stride, cnt = job->count, p = pos0;
+                for (uint32_t s = 0u; s < cnt; s += 64u) {
+                    const int8_t *bytes = (const int8_t *)(ring + p * st);
+                    uint32_t row_clip = 0u;
+                    for (uint32_t b = 0u; b < 8u; ++b) {
+                        int32_t v = bytes[b];
+                        uint32_t av = (uint32_t)(v < 0 ? -v : v);
+                        if (av > peak) peak = av;
+                        if (av >= 122u) row_clip = 1u;
+                    }
+                    clips += row_clip;
+                    p += 64u;
+                    if (p >= rn) p -= rn;
+                }
+            }
+            if (peak > 0xffffu) peak = 0xffffu;
+            if (clips > 0xffffu) clips = 0xffffu;
+            diag[RK_CP_D_CLIP] = (clips << 16) | peak;
+        }
         done = request;
         __atomic_store_n(&job->done, done, __ATOMIC_RELEASE);
     }
