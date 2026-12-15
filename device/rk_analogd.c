@@ -3348,6 +3348,26 @@ static void load_config_files(void)
     scpy(path, g_ipc_dir); scat(path, "/pq_col_lo");
     n = read_file(path, t, sizeof(t) - 1);
     if (n > 0) { t[n] = 0; rk_cvbs_set_pq_col_lo((float)parse_u32(t, NULL) / 10.0f); }
+    scpy(path, g_ipc_dir); scat(path, "/pq_col_hi");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; rk_cvbs_set_pq_col_hi((float)parse_u32(t, NULL) / 10.0f); }
+    scpy(path, g_ipc_dir); scat(path, "/pq_click_w");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; rk_cvbs_set_pq_click_w(parse_u32(t, NULL)); }
+    scpy(path, g_ipc_dir); scat(path, "/black_lift");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; rk_cvbs_set_black_lift(parse_u32(t, NULL)); }
+    scpy(path, g_ipc_dir); scat(path, "/pq_core");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; rk_cvbs_set_pq_core(parse_u32(t, NULL)); }
+    scpy(path, g_ipc_dir); scat(path, "/ntsc_setup");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) {
+        t[n] = 0;
+        if (starts_with(t, "off") || t[0] == '0') rk_cvbs_set_setup_mode(0);
+        else if (starts_with(t, "on") || t[0] == '1') rk_cvbs_set_setup_mode(1);
+        else rk_cvbs_set_setup_mode(2);
+    }
     /* RX-away fence threshold in level codes (0.376 dB each); 0 disables. Default g_fence_drop. */
     scpy(path, g_ipc_dir); scat(path, "/rx_fence");
     n = read_file(path, t, sizeof(t) - 1);
