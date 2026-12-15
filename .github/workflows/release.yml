@@ -1,9 +1,12 @@
-# Attach the standalone package to a GitHub release, so the web flasher lists it.
+# Attach the standalone package(s) to a GitHub release, so the web flasher lists them.
 #
-# The flasher's server reads the releases of this repository: each release carries
-# raven-<version>-<git>.json (the entry: id, title, notes, date, git, mod_version, firmware,
-# standalone {size, sha256}) and raven-<version>-<git>-standalone.zip. A pre-release shows on the
+# The flasher's server reads the releases of this repository: each release carries, per packaged
+# profile (g3_1600 ported and n3_0900 bring-up), raven-<version>-<git>-<profile>.json
+# (the entry: id, title, notes, date, git, mod_version, model, firmware, status, standalone {size, sha256})
+# and the matching raven-<version>-<git>-<profile>-standalone.zip. A pre-release shows on the
 # flasher's test channel, a v* tag on stable.
+#
+# Then announces the release in Discord (DISCORD_WEBHOOK secret, .github/scripts/discord_release.py).
 #
 # Runs when a release is published, or by hand for an existing tag (Actions > release > Run). A tag
 # made before the standalone runtime existed (v0.1.00) cannot build it: give `ref` (e.g. main).
@@ -43,12 +46,22 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
       - name: Host tests
         run: python -m pytest -q host/tests
-      - name: Standalone package
+      - name: Standalone package(s)
         working-directory: host
-        run: python -m raven_analog.standalone build --out ../build
+        # one per packaged profile: g3_1600 (ported) and n3_0900 (bring-up, boot-start off)
+        run: |
+          python -m raven_analog.standalone build --out ../build --profile g3_1600
+          python -m raven_analog.standalone build --out ../build --profile n3_0900
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -l build/raven-*
           gh release upload "$TAG" build/raven-*-standalone.zip build/raven-*.json --clobber -R "$GITHUB_REPOSITORY"
+      - name: Announce in Discord
+        # after the files are attached, so the flasher already lists the build; does nothing
+        # without the DISCORD_WEBHOOK secret
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+        run: python .github/scripts/discord_release.py "$TAG"

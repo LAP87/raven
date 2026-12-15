@@ -1,10 +1,12 @@
-# Build Raven (QuadFusion on the CP, Goggles 3 1600) and publish downloadable artifacts.
+# Build Raven (QuadFusion on the CP; Goggles 3 1600 and Goggles N3 0900) and publish artifacts.
 #
 #   test-and-hook   host tests (incl. the qemu-arm kernel check), the Sparrow2 hook and CP image,
 #                   rk_analogd. Artifact "s2-hooks-and-daemon".
 #   standalone      the standalone package (Raven with its own runtime, no tinkerglass) and its
-#                   release entry, as the web flasher installs it. Artifact "raven-standalone".
-#                   release.yml attaches the same build to a GitHub release.
+#                   release entry, as the web flasher installs it, for each packaged profile
+#                   (g3_1600 ported and n3_0900 bring-up). Plus the receiver-image diagnostics
+#                   for both profiles. Artifacts "raven-standalone" and "receiver-checks".
+#                   release.yml attaches the package(s) to a GitHub release.
 #
 # The tinkerglass package is built locally (python -m raven_analog.tryout build), see AGENTS.md.
 name: build
@@ -62,9 +64,14 @@ jobs:
       - name: Contract header is current
         working-directory: host
         run: python -m raven_analog.standalone gen --check
-      - name: Standalone package
+      - name: Verify G3 and N3 receiver builds and both standalone packages
         working-directory: host
-        run: python -m raven_analog.standalone build --out ../build
+        run: python tests/check_packages.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: receiver-checks
+          path: build/checks/*-check.json
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: raven-standalone

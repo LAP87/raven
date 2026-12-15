@@ -163,6 +163,109 @@ int main(void)
 ''', extra_includes=[stubs])
 
 
+def test_n3_standalone_presentation(tmp_path):
+    stubs = _viewer_stubs(tmp_path)
+    (stubs / "sys" / "system_properties.h").write_text(
+        '#pragma once\n#define PROP_VALUE_MAX 92\n'
+        'static const char *service_state = "";\n'
+        'static inline int __system_property_get(const char *n, char *v) {\n'
+        '    if (strcmp(n, "init.svc.dji_glasses")) return 0;\n'
+        '    strcpy(v, service_state); return (int)strlen(v);\n}\n',
+        encoding="utf-8")
+    _run_c(tmp_path, "standalone", r'''
+#include <assert.h>
+#include <unistd.h>
+#define RK_N3 1
+static unsigned waits;
+static int fake_sleep(unsigned us) { if (us == 20000) waits++; return 0; }
+#define usleep fake_sleep
+#include "video0_plane.h"
+
+enum { STRIDE = 2048, H = V0_PANEL_H };
+static uint8_t y[H][STRIDE], uv[H/2][STRIDE];
+static uint32_t src[640*360], menu[H * V0_PANEL_W];
+static struct raven_ovl overlay;
+static uint8_t fb[V0_FRM_SZ];
+static int sync_mem(void *mem, uint32_t op) { (void)mem; (void)op; return 0; }
+static int submit(void *d, int8_t plane, void *f) {
+    (void)d;
+    assert(plane == V0_VIDEO0 && f == fb);
+    return 0;
+}
+
+int main(void)
+{
+    char tmp[] = "/tmp/raven-view-XXXXXX";
+    assert(mkdtemp(tmp) && !setenv("TG_RUN_ROOT", tmp, 1));
+    unsetenv("TG_MOD_ID");
+    /* A missing core.display must not block every successive frame. */
+    V0.active = 1;
+    V0.plane = V0_VIDEO0;
+    assert(!v0_menu_allowed());
+    for (int i = 0; i < 60; i++) assert(!v0_after_submit());
+    assert(waits == 50 && V0.standalone && V0.lease == -1);
+    assert(!v0_menu_allowed());
+    service_state = "stopped";
+    assert(v0_menu_allowed());
+    service_state = "running";
+    assert(!v0_menu_allowed());
+
+    /* The menu also has to be present in file-canvas pictures. */
+    for (int row = 10; row < 20; row++)
+        for (int x = 20; x < 80; x++) menu[row * V0_PANEL_W + x] = 0xffffffffu;
+    raven_ovl_build(&overlay, menu, 10, 20);
+    v0_menu = &overlay;
+    V0H.mem_sync = sync_mem;
+    V0H.push_frame = submit;
+    V0.buf[0] = (v0_buf_t){.y = y, .uv = &uv[0][0], .stride = STRIDE, .fb = fb};
+    V0.marker_until_us = v0_now_us() + 5000000u;
+    assert(v0_present_frame(src, NULL, 360, 0, NULL, NULL, 0, NULL) == 0);
+    assert(y[12][25] > 200 && y[12][100] == 16);
+    assert(y[108][56] == 235 && uv[54][56] == 128 && y[108][1920] == 0);
+    assert(V0.returned == 0);
+    v0_on_pop(NULL, V0_VIDEO0, fb, NULL);
+    assert(V0.returned == 1);
+    V0.marker_until_us = 1;
+    assert(v0_present_frame(src, NULL, 360, 0, NULL, NULL, 0, NULL) == 0);
+    assert(y[108][56] == 16);
+    v0_on_pop(NULL, V0_VIDEO0, fb, NULL);
+    static struct rk_nv12_pixels native;
+    memset(native.y, 72, sizeof native.y);
+    memset(native.uv, 128, sizeof native.uv);
+    v0_scale_one_thread = 1;
+    V0.marker_until_us = v0_now_us() + 5000000u;
+    assert(!v0_present_frame(NULL, &native, 240, 0, NULL, NULL, 0, NULL));
+    assert(y[108][56] == 235 && y[200][900] == 72 && y[12][25] > 200);
+    v0_on_pop(NULL, V0_VIDEO0, fb, NULL);
+    assert(V0.returned == 3);
+    v0_menu = NULL;
+    /* A stripe with no menu or fonts touches only its assigned output rows. */
+    memset(y, 0, sizeof y);
+    memset(uv, 0, sizeof uv);
+    v0_scale_nv12_rows(native.y, native.uv, 240, 24, 28, 0, &y[0][0], &uv[0][0], STRIDE);
+    assert(!y[107][56] && y[108][56] == 235 && !y[126][56]);
+    assert(!uv[53][56] && uv[54][56] == 128 && !uv[63][56]);
+    v0_close_plane();
+    assert(!V0.standalone && !v0_menu_allowed() && !V0.marker_until_us);
+
+    /* A stale acknowledgement cannot hand buttons to a standalone viewer. */
+    V0.active = 1;
+    FILE *f = fopen(V0.ack_path, "w");
+    assert(f && !fclose(f));
+    assert(!v0_after_submit() && V0.standalone && !v0_menu_allowed());
+    v0_close_plane();
+    /* An acknowledged lease must still work in an integrated app session. */
+    V0.active = 1;
+    assert(!setenv("TG_MOD_ID", "twotoz_analog", 1));
+    assert(!v0_after_submit() && V0.lease >= 0 && !V0.standalone);
+    assert(v0_menu_allowed());
+    v0_close_plane();
+    assert(!unlink(V0.ack_path) && !rmdir(tmp));
+    return 0;
+}
+''', extra_includes=[stubs])
+
+
 def test_video0_buffer_wake_and_verified_panel_sync(tmp_path):
     _run_c(tmp_path, "panel", r'''
 #include <assert.h>

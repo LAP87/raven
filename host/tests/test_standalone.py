@@ -5,6 +5,8 @@ import re
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from raven_analog import standalone as sa  # noqa: E402
 
@@ -26,7 +28,7 @@ def test_contract_is_ravens_own_tree():
             assert v.startswith("/data/raven"), k
     assert d["init"]["boot_trigger_property"] == "dji.raven.boot"
     assert "usb" not in d
-    assert sa.firmware()["firmware"].keys() == {"01.00.1600"}
+    assert sa.firmware()["firmware"].keys() == {"01.00.1600", "01.00.0900"}
 
 
 def test_boot_rc_matches_the_contract():
@@ -153,3 +155,61 @@ def test_build_version_comes_from_git_refs(monkeypatch):
     assert v("0.1.06", {"RAVEN_VERSION": "v9.9.9", "TAG": "v0.1.07"}) == "9.9.9"
     monkeypatch.setattr(sa, "_git", lambda *a: "v0.1.09" if a[0] == "rev-parse" else "")
     assert v("0.1.06", {}) == "0.1.09"
+
+
+def test_release_profiles_are_distinct(tmp_path):
+    g3 = sa.target("g3_1600")
+    n3 = sa.target("n3_0900")
+    assert (g3["model"], g3["firmware"], g3["lanes"]) == ("G3", ["01.00.1600"], 4)
+    assert (n3["model"], n3["firmware"], n3["lanes"]) == ("N3", ["01.00.0900"], 2)
+    # Both ship an installable package: G3 ported, N3 bring-up (boot-start off). The receiver and
+    # the on-goggles loader are both profile-driven, so both firmwares are packaged.
+    fw = sa.firmware()["firmware"]
+    assert fw["01.00.1600"]["status"] == "supported" and fw["01.00.1600"]["boot_start"] is True
+    assert fw["01.00.0900"]["status"] == "bringup" and fw["01.00.0900"]["boot_start"] is False
+    assert {fw["01.00.1600"]["status"], fw["01.00.0900"]["status"]} <= sa.PACKAGED_STATUS
+    # an unported/unknown profile is still refused before the toolchain is needed
+    with pytest.raises(sa.BuildError, match="unknown profile"):
+        sa.build(tmp_path, profile="../g3_1600")
+    assert not list(tmp_path.iterdir())
+
+
+def test_n3_ram_descriptor_runs_from_data_without_vendor():
+    """The N3 release entry's RAM-daemon descriptor keeps the whole trial on /data: nothing it
+    names touches /vendor, the launched binary and daemon sit in the mod's bin dir, and the IPC and
+    run roots are the writable /data run root the N3 bins are built for (-DRK_N3)."""
+    d = sa.device()
+    root = sa.mod_root(sa.MOD)
+    ram = sa.ram_descriptor(d, root)
+    assert ram["entry"] == f"{root}/bin/analog_view"
+    assert ram["daemon"] == f"{root}/bin/rk_analogd"
+    assert ram["fonts"] == d["files"]["ui_fonts"]
+    assert ram["run_root"] == d["paths"]["run"] and ram["run_root"].startswith("/data/raven")
+    assert ram["ipc"].startswith(ram["run_root"] + "/")
+    assert ram["data_root"] == d["paths"]["data_root"]
+    assert ram["root"].startswith("/data/") and ram["data_root"].startswith("/data/")
+    # every file prefix the flasher uploads is inside the package tree, none under /vendor
+    assert ram["push"] and all(not p.startswith("/") for p in ram["push"])
+    assert f"{root}/" in ram["push"]
+    for v in (ram["entry"], ram["daemon"], ram["fonts"], *ram["push"]):
+        assert "/vendor" not in v
+
+
+def test_wrong_profile_data_is_rejected(monkeypatch):
+    from raven_analog import profiles
+    n3 = profiles.load("n3_0900")
+    monkeypatch.setattr(profiles, "load", lambda _: n3)
+    with pytest.raises(sa.BuildError, match="identity mismatch"):
+        sa.target("g3_1600")
+
+
+def test_viewer_rejects_mixed_assets_and_config():
+    from raven_analog import profiles
+    g3, n3 = "g3_1600", "n3_0900"
+    names = bytes(1).join(name.encode() for name in sa.image_names(g3))
+    viewer = names + profiles.load(g3).cfg_blob()
+    sa.validate_viewer(viewer, g3)
+    for wrong in (names + profiles.load(n3).cfg_blob(), viewer + sa.image_names(n3)[1].encode(),
+                  viewer.replace(b"g3_1600", b"n3_0900", 1)):
+        with pytest.raises(sa.BuildError, match="viewer"):
+            sa.validate_viewer(wrong, g3)

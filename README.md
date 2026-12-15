@@ -52,6 +52,8 @@ needed, and the only thing it adds to DJI's menus is **ANALOG** in *Select Aircr
 
 Deep dive: **[How QuadFusion works](docs/CP-FUSION.md)** · questions and flight reports: **[Discord](https://discord.gg/dETRDc6Jw2)**
 
+Goggles N3 (`zv300`) is **not a supported target**: the radio has two live chains instead of four and the CP image is G3-linked. What a port would need is in **[N3 port notes](docs/N3-PORT.md)**.
+
 ## ✦ For developers: try on tinkerglass
 
 ```sh

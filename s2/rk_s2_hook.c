@@ -69,16 +69,30 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
  * agent reflashes stock firmware. Give up the CPU for one tick every RK_STREAM_YIELD_MS
  * ticks; 0 disables it. */
 #ifndef RK_STREAM_YIELD_MS
+#if RK_RING_LEN < 0xb4000u
+/* On short-ring profiles (N3: 4 ms vs G3: 6 ms), yield 1 tick every 20 ms (50 Hz) so
+ * low-priority stock tasks (wq, logtask, dev_info_db) never starve while raven_sdr runs
+ * above noisy background loggers/reporters (ui_rpt @ 0x14, local_cmd @ 0x0e, logtask @ 0x06). */
+#define RK_STREAM_YIELD_MS 20
+#else
 #define RK_STREAM_YIELD_MS 50
+#endif
 #endif
 /* Priority of the hook's tasks. At 0x1a the stream sat above nearly every stock task, so the
  * die ran at 99-100 % CPU and a low-priority stock task holding a read lock on the device
  * database (dev_info_db) could not run to release it. dev_mgr_t's write lock waits 100 s
  * (rw_lock.c line 143), then asserts and the die resets (2026-12-11, three of three stalls).
  * kal_task_create hands this value to FreeRTOS as is (higher = more urgent, idle = 0). At 1
- * every stock task preempts the stream when it has work; the stream still gets the rest. */
+ * every stock task preempts the stream when it has work; the stream still gets the rest.
+ * On N3's 4 ms ring, stock tasks at 0x06..0x14 preempt raven_sdr for 7-18 ms (~39 % CPU),
+ * overflowing the ring; 0x15 sits just above ui_rpt (0x14) and below ipc_sendbuf (0x18) /
+ * ipc_recuperet (0x1a) / KAL manager (0x1f), paired with RK_STREAM_YIELD_MS=20. */
 #ifndef RK_TASK_PRIO
+#if RK_RING_LEN < 0xb4000u
+#define RK_TASK_PRIO 0x15u
+#else
 #define RK_TASK_PRIO 1u
+#endif
 #endif
 #define DSB() __asm__ volatile("dsb sy\n\t" ::: "memory")
 #define DSB_ISB() __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory")
@@ -142,7 +156,14 @@ struct __attribute__((packed)) odji_rsp {
 
 /* Runtime L1C/DTCM layout, sent by the host from the firmware profile. */
 #define RK_CFG_MAGIC   0x46434b52u /* "RKCF" */
+#define LAYOUT_N3      1u  /* 3 words: bw (bits 23:16), slot0 nf<<16|flags, slot1 flag<<16|nf;
+                            * cur_nf in bits 31:16 (OpenDJI N3 hook, verified on fw 0900) */
 #define LAYOUT_G3      2u  /* 5 scan words (slot0 A/B, slot1 A/B, slot1 bw), cur_nf in bits 15:0 */
+
+static inline uint32_t layout_slots(uint32_t layout)
+{
+    return layout == LAYOUT_N3 ? 3u : 5u;
+}
 
 struct __attribute__((packed)) rk_cfg {
     uint32_t magic;
@@ -234,7 +255,7 @@ static int is_write_forbidden(uint32_t addr)
 static int cfg_ok(void)
 {
     return g_cfg.magic == RK_CFG_MAGIC &&
-           g_cfg.layout == LAYOUT_G3;
+           (g_cfg.layout == LAYOUT_G3 || g_cfg.layout == LAYOUT_N3);
 }
 
 static int cfg_addr_ok(uint32_t a)
@@ -246,10 +267,10 @@ static int cfg_addr_ok(uint32_t a)
 static int validate_cfg(const struct rk_cfg *c)
 {
     if (c->magic != RK_CFG_MAGIC) return 0;
-    if (c->layout != LAYOUT_G3) return 0;
+    if (c->layout != LAYOUT_G3 && c->layout != LAYOUT_N3) return 0;
     if (!cfg_addr_ok(c->dump_base_ptr) || !cfg_addr_ok(c->rxdfe_dump_ctl) ||
         !cfg_addr_ok(c->rf_cur_nf)) return 0;
-    for (uint32_t i = 0; i < 5u; i++) {
+    for (uint32_t i = 0; i < layout_slots(c->layout); i++) {
         if (!cfg_addr_ok(c->slot[i])) return 0;
     }
     return 1;
@@ -302,15 +323,28 @@ RK_COLD static uint32_t set_bw_code(uint32_t bw)
         REG32(g_cfg.slot[3]) = w3;
         REG32(g_cfg.slot[4]) = w4;
         (void)code_swap(G3_L1C_RX_COUNT, G3_RX_COUNT_ALL, G3_RX_COUNT_STOCK);
+    } else if (g_cfg.layout == LAYOUT_N3) {
+        /* N3 bw word: bits 23:16, low 16 (0x0402) preserved. Same write OpenDJI's N3 hook
+         * uses (set_bw_code), verified on fw 0900. */
+        uint32_t cur = REG32(g_cfg.slot[0]);
+        REG32(g_cfg.slot[0]) = (cur & 0x0000ffffu) | (bw << 16);
     }
     DSB();
     return REG32(g_cfg.slot[0]);
 }
 
-/* G3 01.00.1600 verified SHARERAM search branch & L1C DTCM DC-cal registers */
-#define G3_SEARCH_BR         0x7302a690u
-#define G3_SEARCH_STOCK      0xe027e146u
-#define G3_SEARCH_HOLD       0xe11ae11bu
+/* G3 01.00.1600 L1C DTCM DC-cal registers; search-hold site comes from profile_gen.h */
+#ifndef RK_SEARCH_BR
+#define RK_SEARCH_BR         0u
+#define RK_SEARCH_STOCK      0u
+#define RK_SEARCH_HOLD       0u
+#define RK_SEARCH_TICK_CHAIN 0u
+#endif
+#ifndef RK_SEARCH_BR2
+#define RK_SEARCH_BR2        0u
+#define RK_SEARCH_STOCK2     0u
+#define RK_SEARCH_HOLD2      0u
+#endif
 #define G3_DC_BASE           0x7120ebd4u
 #define G3_DC_STEP           0x1cu
 #define G3_DC_WORDS          8u
@@ -318,6 +352,29 @@ RK_COLD static uint32_t set_bw_code(uint32_t bw)
 #define G3_DC_TRACK          0x00000100u
 #define RXDFE_POWER(i)       (0x52041038u + 0x1000u * (i))
 #define RXDFE_TICKS(i)       (0x520410b8u + 0x1000u * (i))
+
+/* N3 0900: the stock L1C2 search/AGC cycle mutes the receiver in STRONG/WEAK/DEAD phases
+ * (~0.6 s, docs/N3-PORT.md). The DMA keeps writing through the mute, so a layout probe taken
+ * then sees repeated zero records and refuses. RXDFE2's power word is the gate indicator
+ * (RXDFE0 is idle on N3); wait for a STRONG window before arming/probing the picture stream.
+ * The daemon fences the later DEAD phases from the per-block level; only the start is gated. */
+#define N3_RX_PWR_REG   0x52043018u
+#define N3_RX_PWR_MIN   0x00000400u
+
+static void wait_active_rx_phase(uint32_t max_ms)
+{
+    if (g_cfg.layout != LAYOUT_N3) return;
+    /* Require RXDFE2's sample tick counter to advance alongside power >= N3_RX_PWR_MIN:
+     * power holds its last value across a closed RX window, so checking ticks prevents
+     * search_hold from freezing a closed window (which caused 0xE000E112 on first arm). */
+    uint32_t prev_t = REG32(RXDFE_TICKS(RK_SEARCH_TICK_CHAIN));
+    for (uint32_t ms = 0; ms < max_ms; ms++) {
+        VTASK_DELAY(1);
+        uint32_t cur_t = REG32(RXDFE_TICKS(RK_SEARCH_TICK_CHAIN));
+        if (cur_t != prev_t && REG32(N3_RX_PWR_REG) >= N3_RX_PWR_MIN) return;
+        prev_t = cur_t;
+    }
+}
 
 static uint8_t  g_search_held;
 static uint8_t  g_dc_slow;
@@ -327,18 +384,33 @@ static struct rk_prof_stats_v2 g_prof_v2;
 
 static inline uint32_t rk_iq_dst(void)
 {
-    return (cfg_ok() && g_cfg.layout == LAYOUT_G3) ? RK_QUIET_RING_BASE : IQ_DUMP_DST;
+    return cfg_ok() ? RK_QUIET_RING_BASE : IQ_DUMP_DST;
 }
 
 static inline uint32_t rk_iq_max(void)
 {
-    return (cfg_ok() && g_cfg.layout == LAYOUT_G3) ? RK_QUIET_RING_LEN : IQ_DUMP_MAX;
+    return cfg_ok() ? RK_QUIET_RING_LEN : IQ_DUMP_MAX;
+}
+
+static uint32_t read_cur_nf(void)
+{
+    uint32_t v = REG32(g_cfg.rf_cur_nf);
+    /* N3 0900: cur_nf in bits 31:16 (OpenDJI N3 hook); G3: bits 15:0 */
+    return g_cfg.layout == LAYOUT_N3 ? ((v >> 16) & 0xffffu) : (v & 0xffffu);
+}
+
+static uint32_t read_slot_nf(void)
+{
+    return g_cfg.layout == LAYOUT_N3
+        ? ((REG32(g_cfg.slot[1]) >> 16) & 0xffffu)
+        : (REG32(g_cfg.slot[0]) & 0xffffu);
 }
 
 static void search_release(void)
 {
-    if (g_search_held && g_cfg.layout == LAYOUT_G3) {
-        REG32(G3_SEARCH_BR) = G3_SEARCH_STOCK;
+    if (g_search_held && RK_SEARCH_BR != 0u) {
+        REG32(RK_SEARCH_BR) = RK_SEARCH_STOCK;
+        if (RK_SEARCH_BR2 != 0u) REG32(RK_SEARCH_BR2) = RK_SEARCH_STOCK2;
         DSB_ISB();
     }
     g_search_held = 0u;
@@ -348,33 +420,45 @@ static void search_release(void)
  * which changes no receiver, bandwidth or path mode (a scan retunes 39 times). */
 RK_COLD static uint32_t search_hold(uint32_t settle)
 {
-    if (g_cfg.layout != LAYOUT_G3) return ST_BAD_CFG;
-    uint32_t cur = REG32(G3_SEARCH_BR);
-    if (cur != G3_SEARCH_STOCK && cur != G3_SEARCH_HOLD) return ST_BAD_CFG;
+    if (RK_SEARCH_BR == 0u) return ST_BAD_CFG;
+    if (g_cfg.layout != LAYOUT_G3 && g_cfg.layout != LAYOUT_N3) return ST_BAD_CFG;
+    uint32_t cur = REG32(RK_SEARCH_BR);
+    if (cur != RK_SEARCH_STOCK && cur != RK_SEARCH_HOLD) return ST_BAD_CFG;
+    if (RK_SEARCH_BR2 != 0u) {
+        uint32_t cur2 = REG32(RK_SEARCH_BR2);
+        if (cur2 != RK_SEARCH_STOCK2 && cur2 != RK_SEARCH_HOLD2) return ST_BAD_CFG;
+    }
     uint32_t ms = 0u;
     for (; ms < 400u; ms++) {
-        if (((REG32(g_cfg.rf_cur_nf) ^ REG32(g_cfg.slot[0])) & 0xffffu) == 0u) break;
+        if (read_cur_nf() == read_slot_nf()) break;
         VTASK_DELAY(1);
     }
     if (ms > 0u) VTASK_DELAY(35);
-    if (settle && cur == G3_SEARCH_STOCK) {
+    if (settle && cur == RK_SEARCH_STOCK) {
         /* The radio takes the receivers, bandwidth and antenna path modes when it prepares a window,
          * and the next window is already prepared while one is open: held too early, a window from
          * before a tune, a bandwidth change or rk_cal_align stays for the whole stream. So two
-         * windows close first, each seen by receiver 0's ms counter standing still for 3 ms.
+         * windows close first, each seen by the active receiver's ms counter standing still for 3 ms.
          * After upstream tinkerglass hook.c 4038b72 (WIN_PREPARED; MIT, LAP87 and contributors):
          * fresh starts at 20 MHz were right 0 of 3 after none, 2 of 4 after one, 8 of 8 after two.
          * At most 600 ms. */
-        uint32_t was = REG32(RXDFE_TICKS(0u)), still = 0u, closed = 0u;
+        uint32_t was = REG32(RXDFE_TICKS(RK_SEARCH_TICK_CHAIN)), still = 0u, closed = 0u;
         for (uint32_t k = 0; k < 600u && closed < 2u; k++) {
             VTASK_DELAY(1);
-            uint32_t t = REG32(RXDFE_TICKS(0u));
+            uint32_t t = REG32(RXDFE_TICKS(RK_SEARCH_TICK_CHAIN));
             if (t != was) still = 0u;
             else if (++still == 3u) closed++;
             was = t;
         }
     }
-    REG32(G3_SEARCH_BR) = G3_SEARCH_HOLD;
+    /* On N3, wait until the receiver is in its STRONG phase before holding, otherwise we would
+     * freeze it in a muted (DEAD/WEAK) AGC phase. */
+    if (g_cfg.layout == LAYOUT_N3 && cur == RK_SEARCH_STOCK) wait_active_rx_phase(800u);
+    if (RK_SEARCH_BR2 != 0u) {
+        REG32(RK_SEARCH_BR2) = RK_SEARCH_HOLD2;
+        DSB_ISB();
+    }
+    REG32(RK_SEARCH_BR) = RK_SEARCH_HOLD;
     DSB_ISB();
     g_search_held = 1u;
     return ST_OK;
@@ -392,7 +476,16 @@ RK_COLD static uint32_t search_hold(uint32_t settle)
  * The external amplifiers (~18 dB) stay as the window opened them; the table alone covers 86 dB.
  * If the window is not one this can work in, or a bus does not answer, it leaves the gain
  * alone and reports itself off: rk_analogd's own loop takes over. */
-#define RF_BUS(i)        (0x52008800u + 0x800u * ((uint32_t)(i) >> 1))
+#ifndef RK_GAIN_BUS
+#define RK_GAIN_BUS          0u
+#define RK_GAIN_GO           0u
+#define RK_GAIN_WORD         0u
+#define RK_GAIN_TABLE_PTR    0u
+#define RK_GAIN_TABLE_MIN    0u
+#define RK_GAIN_TABLE_MAX    0u
+#define RK_GAIN_CHAINS       0u
+#endif
+#define RF_BUS(i)        (RK_GAIN_BUS + 0x800u * ((uint32_t)(i) >> 1))
 #define RF_BUS_WORD      0x14u          /* register << 8 | value */
 #define RF_BUS_GO        0x1cu
 #define RF_BUS_DONE      0x44u          /* bit 1: written */
@@ -400,8 +493,8 @@ RK_COLD static uint32_t search_hold(uint32_t settle)
 #define RF_GAIN_REG(i)   (((i) & 1u) ? 0x2d00u : 0x2500u)
 /* What the L1 core last set: an antenna's gain byte in bits 17-24, the step asked for in 7-12,
  * the external amplifier in bit 6 */
-#define L1C_GAIN_WORD(i) (0x7126c028u + 4u * (i))
-#define L1C_GAIN_TABLE   0x7126c0e0u    /* the band's table in shared memory, a word a step */
+#define L1C_GAIN_WORD(i) (RK_GAIN_WORD + 4u * (i))
+#define L1C_GAIN_TABLE   RK_GAIN_TABLE_PTR   /* the band's table in shared memory, a word a step */
 #define FG_DB0           45             /* the highest step's gain in dB, with the external amplifier */
 #define FG_DB_MAX        36             /* more only amplifies noise */
 #define FG_GAIN_ZERO     64             /* reported: gain dB + this, 7 bits */
@@ -421,7 +514,7 @@ static int rf_write(uint32_t i, uint32_t word)
     const uint32_t bus = RF_BUS(i);
     REG32(bus + RF_BUS_ACK) = 2u;       /* a done bit left over would pass for this write */
     REG32(bus + RF_BUS_WORD) = word;
-    REG32(bus + RF_BUS_GO) = (((0x52100000u + 0x1000u * (i >> 1)) >> 8) << 1) | 1u;
+    REG32(bus + RF_BUS_GO) = (((RK_GAIN_GO + 0x1000u * (i >> 1)) >> 8) << 1) | 1u;
     for (uint32_t k = 0; k < 2000u; k++)
         if (REG32(bus + RF_BUS_DONE) & 2u) { REG32(bus + RF_BUS_ACK) = 2u; return 1; }
     return 0;
@@ -431,7 +524,7 @@ static int rf_write(uint32_t i, uint32_t word)
 RK_COLD static void rf_gain_set(void)
 {
     uint32_t ok = 1u;
-    for (uint32_t i = 0; i < 4u; i++) {
+    for (uint32_t i = 0; i < RK_GAIN_CHAINS; i++) {
         if (!(i & 1u)) ok &= (uint32_t)rf_write(i, 0x7c00u);
         ok &= (uint32_t)rf_write(i, RF_GAIN_REG(i) | g_fg.table[(int32_t)g_fg.at[i] + g_fg.g.d]);
     }
@@ -441,8 +534,9 @@ RK_COLD static void rf_gain_set(void)
 /* At each request: is the window one this can work in, and still the one it began with? */
 RK_COLD static void fg_look(uint32_t ring_n)
 {
-    uint32_t w[4], same = 1u, ok = REG32(G3_SEARCH_BR) == G3_SEARCH_HOLD;
-    for (uint32_t i = 0; i < 4u; i++) {
+    if (RK_SEARCH_BR == 0u || RK_GAIN_CHAINS == 0u) { g_fg.on = 0u; return; }
+    uint32_t w[4], same = 1u, ok = REG32(RK_SEARCH_BR) == RK_SEARCH_HOLD;
+    for (uint32_t i = 0; i < RK_GAIN_CHAINS; i++) {
         w[i] = REG32(L1C_GAIN_WORD(i));
         same &= w[i] == g_fg.word[i];
         ok &= (w[i] >> 6) & 1u & (((w[i] ^ w[0]) & 0x1f80u) == 0u);
@@ -450,10 +544,10 @@ RK_COLD static void fg_look(uint32_t ring_n)
     if (g_fg.failed || (g_fg.on && same && ok)) return;
     g_fg.on = 0u;
     const uint32_t t = REG32(L1C_GAIN_TABLE);
-    if (!ok || t < 0x73002b54u || t > 0x73003000u || (t & 3u)) return;
+    if (!ok || t < RK_GAIN_TABLE_MIN || t > RK_GAIN_TABLE_MAX || (t & 3u)) return;
     int32_t lo = 0, hi = (int32_t)RK_FG_STEPS;
     for (uint32_t k = 0; k < RK_FG_STEPS; k++) g_fg.table[k] = (uint8_t)REG32(t + 4u * k);
-    for (uint32_t i = 0; i < 4u; i++) {
+    for (uint32_t i = 0; i < RK_GAIN_CHAINS; i++) {
         uint32_t k = 0u;
         while (k < RK_FG_STEPS && g_fg.table[k] != ((w[i] >> 17) & 0xffu)) k++;
         if (k == RK_FG_STEPS) return;
@@ -494,6 +588,8 @@ static uint32_t fg_block(uint32_t base, uint32_t ring_base, uint32_t ring_len, u
 
 static uint32_t set_dc_cal(int slow)
 {
+    /* G3-only: the N3 DC-cal register block is not mapped. No-op success. */
+    if (g_cfg.layout == LAYOUT_N3) return ST_OK;
     if (g_cfg.layout != LAYOUT_G3) return ST_BAD_CFG;
     if (slow) {
         if (!g_dc_slow) {
@@ -523,6 +619,8 @@ static void restore_digital_stock(void)
     if (g_cfg.layout == LAYOUT_G3) {
         for (uint32_t i = 0; i < 5u; i++) REG32(g_cfg.slot[i]) = g_cfg.stock[i];
         (void)code_swap(G3_L1C_RX_COUNT, G3_RX_COUNT_ALL, G3_RX_COUNT_STOCK);
+    } else if (g_cfg.layout == LAYOUT_N3) {
+        for (uint32_t i = 0; i < 3u; i++) REG32(g_cfg.slot[i]) = g_cfg.stock[i];
     }
     DSB();
 }
@@ -543,12 +641,6 @@ static void gate_reassert(void)
     DSB();
 }
 
-static uint32_t read_cur_nf(void)
-{
-    uint32_t v = REG32(g_cfg.rf_cur_nf);
-    return v & 0xffffu;   /* G3: cur_nf in bits 15:0 */
-}
-
 RK_COLD static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
 {
     int was_held = g_search_held;
@@ -561,6 +653,13 @@ RK_COLD static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
         REG32(g_cfg.slot[1]) = flg | (nf << 16);
         REG32(g_cfg.slot[3]) = bw0 | nf;
         REG32(g_cfg.slot[4]) = bw1 | nf;
+    } else if (g_cfg.layout == LAYOUT_N3) {
+        /* N3: nf0 in slot0 bits 31:16 (low 16 = 0x0200 flags), nf1 in slot1 bits 15:0
+         * (high 16 = 0x0001 flag). Same writes OpenDJI's N3 hook uses, verified on 0900. */
+        uint32_t w0 = (REG32(g_cfg.slot[1]) & 0x0000ffffu) | (nf << 16);
+        uint32_t w1 = (REG32(g_cfg.slot[2]) & 0xffff0000u) | nf;
+        REG32(g_cfg.slot[1]) = w0;
+        REG32(g_cfg.slot[2]) = w1;
     }
     DSB();
     uint32_t cur = 0u, ms = 0u;
@@ -572,7 +671,7 @@ RK_COLD static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
     if (cur == nf && ms > 0u) {
         VTASK_DELAY(35); /* RFIC PLL/AGC settle after CUR_NF updates (OpenDJI measurement) */
     }
-    if (was_held && cur == nf) (void)search_hold(0u);
+    if (was_held) (void)search_hold(0u);
     if (out_ms) *out_ms = ms;
     return cur;
 }
@@ -738,7 +837,7 @@ RK_COLD static uint32_t run_iq_capture(uint32_t cfg, uint32_t len, uint32_t ant_
  * The ring is read in 32-byte bursts (four 8-byte samples, LDM) instead of one uncached word per
  * sample, which is what limited CMD_IQ_STREAM_I8 to ~10 MB/s. */
 #define RK_BLK_MAGIC  0x31424b52u   /* "RKB1" */
-_Static_assert(2u * RK_FM_BLOCK_MAX == RK_OUT_BYTES, "USB ping-pong fits in the output window");
+_Static_assert(RK_FM_BLOCK_MAX <= RK_OUT_BYTES, "block buffer fits in the output window");
 #define RK_FMT_FM_S8  5u         /* one signed phase-difference byte per IQ sample */
 struct __attribute__((packed)) rk_blk_hdr {
     uint32_t magic, seq;
@@ -881,8 +980,10 @@ static uint64_t rk_dma_observe(struct rk_dma_cursor *cursor, uint32_t sample, ui
 static void rk_dma_wait(uint32_t *start)
 {
     uint32_t now = rk_dwt_cycles();
-    /* Poll briefly for the current cache line/span to complete. Yield when it stalls. */
-    if (!g_prof.cpt || now - *start >= g_prof.cpt / 10u) {
+    /* Poll through normal DMA burst cadence; yield only on a genuine >= 1 ms stall so
+     * catching up to DMA does not hand the CPU to long stock AP tasks mid-block.
+     * Cooperative yielding for low-priority stock tasks is handled by RK_STREAM_YIELD_MS. */
+    if (!g_prof.cpt || now - *start >= g_prof.cpt) {
         VTASK_DELAY(1);
         *start = rk_dwt_cycles();
         g_prof_v2.wait_cycles += *start - now;
@@ -905,8 +1006,33 @@ static void rk_dma_wait(uint32_t *start)
  * facts: G3 layout only. */
 #define RK_L1C_CAL_MODE(a)   (0x7120eb50u + 2u * 0x70u + (a) * 0x1cu)
 #define RK_L1C_CAL_RESULT(a) (0x73194b30u + (a) * 0x24u)
+#define N3_L1C_CAL_RESULT(a) (0x73195c40u + (a) * 0x24u)
 static void rk_cal_align(void)
 {
+    if (g_cfg.layout == LAYOUT_N3) {
+        /* N3 0900 (za530_lite): L1C (0x7103a180) reads 5.8 GHz (band 3) cal results directly
+         * from SHARERAM 0x73195c40 + a*0x24 (+0x00 mode, +0x04..+0x10 taps c0..c3, +0x20 valid).
+         * Live-verified 2026-12-13: RXDFE2 was mode 3 while RXDFE3 was mode 2; shifting mode 3 -> 2
+         * with taps (0, c0, c1, c2+c3) flipped RXDFE2 descriptor 0x712136b0 from 0xb503 -> 0xb502. */
+        for (uint32_t i = 0; i < 4u; i++) {
+            const uint32_t r = N3_L1C_CAL_RESULT(i);
+            if ((REG32(r) & 0xffu) != 3u || REG32(r + 0x20u) != 1u) continue;
+            const int32_t c0 = (int32_t)REG32(r + 0x04u);
+            const int32_t c1 = (int32_t)REG32(r + 0x08u);
+            const int32_t c2 = (int32_t)REG32(r + 0x0cu);
+            const int32_t c3 = (int32_t)REG32(r + 0x10u);
+            const int32_t t3 = c2 + c3;
+            if (c0 < -512 || c0 > 511 || c1 < -512 || c1 > 511 || t3 < -512 || t3 > 511) continue;
+            REG32(r)         = (REG32(r) & ~0xffu) | 2u;
+            REG32(r + 0x04u) = 0u;
+            REG32(r + 0x08u) = (uint32_t)c0;
+            REG32(r + 0x0cu) = (uint32_t)c1;
+            REG32(r + 0x10u) = (uint32_t)t3;
+        }
+        DSB();
+        return;
+    }
+    if (g_cfg.layout != LAYOUT_G3) return;
     for (uint32_t i = 0; i < 4u; i++) {
         const uint32_t e = REG32(RK_L1C_CAL_MODE(i));
         if ((e & 0xffffu) || ((e >> 16) & 0xffu) != 3u) continue;  /* not calibrated, or mode 2 */
@@ -990,7 +1116,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
                                               RK_FM_IQ8X4_FLAG | RK_FM_SHORT_BLOCK_FLAG);
     /* one gain for all four receivers, as upstream tinkerglass does for IQ8X4 (hook.c fg_frame) */
     const uint32_t fast = (decim & RK_FM_FAST_GAIN_FLAG) != 0;
-    if (ant_sel != 3u || fmt != RK_FMT_FM_S8 || !(decim & RK_FM_IQ8X4_FLAG) || g_cfg.layout != LAYOUT_G3) {
+    if (ant_sel != 3u || fmt != RK_FMT_FM_S8 || !(decim & RK_FM_IQ8X4_FLAG) || !cfg_ok()) {
         struct odji_rsp no = { ODJI_MAGIC, CMD_IQ_STREAM_BLK, ST_UNKNOWN, 0u };
         if (!continuous) (void)usb_send_all(dev, (const uint8_t *)&no, sizeof(no));
         return;
@@ -1041,6 +1167,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
         /* a window held from before the alignment keeps the old path modes for the whole
          * stream (two antennas silent, upstream 4038b72): hold again in a fresh one */
         if (g_search_held) { search_release(); (void)search_hold(1u); }
+        wait_active_rx_phase(900u);   /* N3: start in a STRONG window, not an AGC mute */
         dump_arm_dst(base, ring_base, 0x00103100u, ring_len, 0x0fu, 0xffffu, 1u);
         cursor.cycles = rk_dwt_cycles();
         /* IQ8X4 is never streamed on trust: a rate or byte layout that is not IQ8X4 ends the
@@ -1120,7 +1247,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
 #endif
         if (b == nblk) break;
         uint32_t blk_c0 = rk_dwt_cycles();
-        uint32_t blk_in_done = 0u, blk_out_done = 0u;
+        uint32_t blk_in_done = 0u, blk_out_done = 0u, blk_resyncs = 0u;
         uint64_t pw = 0u;
         struct rk_blk_hdr *h = (struct rk_blk_hdr *)out;
         uint8_t *dst = out + sizeof(struct rk_blk_hdr);
@@ -1144,10 +1271,17 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             if (backlog * sb > g_prof.max_backlog_bytes)
                 g_prof.max_backlog_bytes = (uint32_t)(backlog * sb);
             if (backlog > ring_n * 3u / 4u) {
-                /* behind: the ring is being overwritten under us. A header describes one
-                 * contiguous run, so the block ends here (dma_failed below) */
+                /* behind: the ring is being overwritten under us. Resync cleanly to a fresh
+                 * point near the write pointer, drop any in-flight CP chunk so it cannot write
+                 * into the restarted block, and flag `skipped` on this block's header instead
+                 * of aborting the whole USB request. Cap retries per block so we never loop. */
                 uint64_t to = (wnow - ring_n / 4u) & ~(uint64_t)7u;
                 if (to >= rd_abs) {
+                    if (g_cp.count) {
+                        uint64_t drop = 0u;
+                        if (!rk_cp_drain(&drop)) goto dma_failed;
+                        rk_cp_begin();
+                    }
                     skipped = 1u;
                     rd_pos = (wr_s + ring_n - (uint32_t)(wnow - to)) % ring_n;
                     rd_abs = to;
@@ -1155,6 +1289,8 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
                     blk_in_done = blk_out_done = 0u;
                     pw = 0u;
                     g_prof.overruns++;
+                    RK_CP_COUNT(RK_CP_D_OVERRUN);
+                    if (++blk_resyncs > 4u) goto dma_failed;
                 }
             }
             uint32_t until_end = ring_n - rd_pos;
@@ -1175,19 +1311,11 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
                 h->tick = st[0]; h->cvr = st[1];
                 h->nsamp = nsamp;
                 h->info = fmt | (1u << 8) | ((skipped ? 1u : 0u) << 24) | (agc_code << 25);
-                if (skipped) {
-                    RK_CP_COUNT(RK_CP_D_OVERRUN);
-                    goto dma_failed;
-                }
+                skipped = 0u;
             }
 
-            /* the AP's own reads of the ring (the gain look); the CP drops its own lines */
-            uint32_t tc0 = rk_dwt_cycles();
-            rk_dcache_inv(ring_base + rd_pos * sb, want * sb);
+            /* CP reads and invalidates its own ring lines inside rk_cp_serve; AP never reads the ring. */
             uint32_t tc1 = rk_dwt_cycles();
-            g_prof.inv_cycles += tc1 - tc0;
-            g_prof_v2.inv_cycles += tc1 - tc0;
-
             uint32_t pos = rd_pos;
             if (!rk_cp_push(ring_base, ring_n, &pos, want, sb / 4u, dst + blk_out_done, &pw)) goto dma_failed;
             blk_out_done += want;
@@ -1261,13 +1389,17 @@ RK_COLD static void do_scan_ch(void *opened, const struct odji_req *req)
 {
     uint32_t nf = req->a0 & 0xffffu;
     if (!is_valid_5g_nf(nf)) { uint32_t e = ST_BAD_NF; send_rsp(opened, CMD_SCAN_CH, e, &e, 4u); return; }
+    int was_held = g_search_held;
+    if (was_held) search_release();
     uint32_t lock_ms = 0u;
     uint32_t cur = tune_5g_sync(nf, &lock_ms);
     uint32_t cap_len = req->a1 ? req->a1 : 0x0003c000u;
     if (cap_len > 0x000f0000u) cap_len = 0x000f0000u;
     uint32_t dst = rk_iq_dst();
     uint32_t st = 0u;
-    cap_len = run_iq_capture(0x00103100u, cap_len, 0x0cu, 2u, 80u, &st, NULL);
+    uint32_t scan_to = g_cfg.layout == LAYOUT_N3 ? 180u : 80u;
+    cap_len = run_iq_capture(0x00103100u, cap_len, 0x0cu, 2u, scan_to, &st, NULL);
+    if (was_held) (void)search_hold(0u);
     uint32_t valid = (st & 1u) ? cap_len : ((st > dst) ? (st - dst) & ~7u : 0u);
     if (valid > cap_len) valid = cap_len;
     uint32_t nsamp = valid / 8u;
@@ -1365,10 +1497,16 @@ RK_COLD static void rk_sdr_task(void *arg)
             info[0] = RK_HOOK_VERSION;
             info[1] = cfg_ok() ? 1u : 0u;
             info[2] = g_cfg.layout;
-            /* bits 8..: what this hook streams (rk_demod_mode.h): QuadFusion on the CP, G3 only */
-            if (g_cfg.layout == LAYOUT_G3)
+            /* bits 8..: what this hook streams (rk_demod_mode.h). QuadFusion and the CP
+             * fusion are layout-independent; fast gain and the bw20 pair-average stay
+             * G3-only (the N3 gain table is not mapped and its stock bw is already 20 MHz). */
+            if (g_cfg.layout == LAYOUT_G3 || g_cfg.layout == LAYOUT_N3)
                 info[2] |= (RK_FM_CAP_QUAD | RK_FM_CAP_CACHE | RK_FM_CAP_CP_FUSION |
-                            RK_FM_CAP_FAST_GAIN | RK_FM_CAP_SHORT_BLOCK) << 8;
+                            RK_FM_CAP_SHORT_BLOCK) << 8;
+            /* the profile's search-hold site is present and guarded by its stock word */
+            if (RK_SEARCH_BR != 0u) info[2] |= RK_FM_CAP_SEARCH_HOLD << 8;
+            /* fast gain needs the held window and the profile's gain words + table */
+            if (RK_GAIN_CHAINS != 0u && RK_SEARCH_BR != 0u) info[2] |= RK_FM_CAP_FAST_GAIN << 8;
             info[3] = XTASK_GET_TICK();
             memcpy(&info[4], k_profile_id, 32);
             send_rsp(opened, CMD_INFO, ST_OK, info, sizeof(info));
@@ -1408,9 +1546,9 @@ RK_COLD static void rk_sdr_task(void *arg)
             if (!cfg_ok()) { e = ST_NOT_CONFIGURED; send_rsp(opened, CMD_GATEB, e, &e, 4u); break; }
             if (req->a0 == 0u) { g_gate_on = 0; e = ST_OK; send_rsp(opened, CMD_GATEB, e, &e, 4u); break; }
             /* arm: snapshot the channel slots the re-acquisition overwrites, with the analog
-             * values currently in them (a tune has just set them): all five G3 slots. */
-            uint32_t idx[5], n = 5u;
-            for (uint32_t i = 0; i < 5u; i++) idx[i] = i;
+             * values currently in them (a tune has just set them): 3 on N3, 5 on G3. */
+            uint32_t idx[5], n = layout_slots(g_cfg.layout);
+            for (uint32_t i = 0; i < n; i++) idx[i] = i;
             for (uint32_t i = 0; i < n; i++)
                 if (is_write_forbidden(g_cfg.slot[idx[i]] & ~3u)) {
                     e = ST_FORBIDDEN; send_rsp(opened, CMD_GATEB, e, &e, 4u); goto gateb_done;

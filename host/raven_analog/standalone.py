@@ -1,17 +1,20 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Build Raven's standalone package: the receiver with its own small runtime, no tinkerglass.
 
-    python -m raven_analog.standalone build [--out DIR] [--channel stable|latest|test]
+    python -m raven_analog.standalone build [--out DIR] [--channel stable|latest|test] [--profile P]
     python -m raven_analog.standalone gen [--check]
 
 ``build`` compiles, with the Android NDK, the cut-down runtime in ``standalone/runtime`` (tgd, the
 loader, core.display, the launch-only core.menu, the UI toolkit; derived from tinkerglass, see
 ``standalone/README.md``) and the mod ``tinkerglass/twotoz_analog`` with this checkout's receiver
-and Sparrow2 images, and writes:
+and Sparrow2 images for the chosen profile, and writes (``--profile`` is ``g3_1600`` or ``n3_0900``;
+only a profile whose firmware is ``supported`` in ``contract/firmware.json`` is packaged — N3 0900
+is ``bringup`` until its on-goggles loader is ported, so ``check-profile`` builds its receiver for a
+diagnostic instead):
 
-    raven-<version>-<git>-standalone.zip   index + files/<path>: an extracted version, ready for
-                                           ``tgd commit`` (what the web flasher uploads)
-    raven-<version>-<git>.json             the release entry the web flasher lists
+    raven-<version>-<git>-<profile>-standalone.zip  index + files/<path>: an extracted version, ready
+                                           for ``tgd commit`` (what the web flasher uploads)
+    raven-<version>-<git>-<profile>.json            the release entry the web flasher lists
 
 ``gen`` writes ``standalone/runtime/sdk/tg_contract.h`` from ``standalone/contract/*.json``.
 Everything the goggles get is decided here (index, menu, preload order); the flasher only uploads.
@@ -39,7 +42,16 @@ CONTRACT = SA / "contract"
 HEADER = RT / "sdk" / "tg_contract.h"
 MOD = "twotoz_analog"
 MOD_SHELL = REPO / "tinkerglass" / MOD
-FIRMWARE = ["01.00.1600"]
+# Keep the release allowlist independent of the input profiles.
+TARGETS = {
+    "g3_1600": ("e3t_zv902", "01.00.1600", "38460", "g3", 4),
+    "n3_0900": ("e3t_zv300", "01.00.0900", "29024", "n3", 2),
+}
+STANDALONE_PROFILE = "g3_1600"
+# A profile is packaged when its firmware is a confirmed port ("supported") or a bring-up the
+# owner has chosen to ship with caveats ("bringup", e.g. N3 0900: installable, boot-start off,
+# the web flasher shows a bring-up banner). "unported"/"upstream" are never packaged.
+PACKAGED_STATUS = {"supported", "bringup"}
 
 API = 28
 ALLOWED_NEEDED = {"libc.so", "libdl.so", "libm.so", "liblog.so"}
@@ -171,6 +183,34 @@ def mod_root(mod_id: str) -> str:
 
 def preload_path(mod_id: str) -> str:
     return f"core/{dir_name(mod_id)}.so" if mod_id.startswith("core.") else f"mods/{mod_id}/{mod_id}.so"
+
+
+def ram_descriptor(d: dict, root: str) -> dict:
+    """How the web flasher runs the N3 package as a non-persistent RAM-daemon trial.
+
+    The N3's Enforcing policy denies the /vendor install the G3 flasher does (no mkdir in
+    /vendor/raven, dji_services cannot exec the staged tgd, and setenforce/devmem are both denied),
+    so the flasher never writes /vendor and never toggles SELinux on the N3. It stages the receiver
+    bins and the UI fonts from the package onto a /data root it owns and launches analog_view from
+    there under the root ADB shell (u:r:su:s0): analog_view loads the Sparrow2 hook on-device,
+    starts rk_analogd next to it and draws native VIDEO0 itself. The daemon, hook image and logo
+    resolve relative to the launched binary (/proc/self/exe), and the fonts through TG_UI_FONTS, so
+    the whole tree runs from `root` with no reference to /vendor. Teardown needs no SELinux toggle:
+    stop analog_view, kill the processes and remove `data_root`.
+
+    All paths are relative to `root` except run_root/ipc/data_root, which are absolute (the N3 bins
+    are built with -DRK_N3, so their IPC is the writable /data run root, not /dev/raven-analog)."""
+    return {
+        "root": "/data/raven/ram",
+        "data_root": d["paths"]["data_root"],
+        "run_root": d["paths"]["run"],
+        "ipc": f'{d["paths"]["run"]}/raven-analog',
+        "push": [f"{root}/", f'{d["files"]["ui_fonts"]}/'],
+        "entry": f"{root}/bin/analog_view",
+        "daemon": f"{root}/bin/rk_analogd",
+        "fonts": d["files"]["ui_fonts"],
+        "args": [],
+    }
 
 
 def menu_text(manifests: list[dict]) -> str:
@@ -355,10 +395,57 @@ def build_version(fallback: str, env=None) -> str:
     return fallback
 
 
-def prepare_mod(tmp: Path) -> Path:
-    """The mod tree as tinkerglass' tryout `sync` lays it out (shell + receiver + S2 images)."""
-    from .tryout import HOOK_ASSET, HOOK_LIMIT, sync_plan
+def target(profile: str) -> dict:
+    from . import profiles
+    if profile not in TARGETS:
+        raise BuildError(f"unknown profile {profile!r}")
+    data = profiles.load(profile).data
+    identity = (data["product"], data["firmware"], data["fingerprint"]["ro_build_incremental"],
+                data["l1c_runtime"]["layout"], data.get("lanes", 4))
+    if data["id"] != profile or identity != TARGETS[profile]:
+        raise BuildError(f"hardware identity mismatch for {profile}")
+    product, fw, incremental, layout, lanes = identity
+    return dict(profile=profile, product=product, firmware=[fw], incremental=incremental,
+                model=layout.upper(), lanes=lanes)
+
+
+def image_names(profile: str) -> tuple[str, str]:
+    return f"rk_s2_hook_{profile}_fm_quad.bin", f"rk_cp_fusion_{profile}.bin"
+
+
+def receiver_images(tmp: Path, profile: str) -> tuple[Path, Path]:
     from . import s2build
+    from .tryout import HOOK_LIMIT
+    target(profile)
+    ap, cp = (tmp / name for name in image_names(profile))
+    tmp.mkdir(parents=True, exist_ok=True)
+    s2build.build(profile=profile, verbose=False, out=ap)
+    if not 0 < ap.stat().st_size <= HOOK_LIMIT:
+        raise BuildError(f"invalid hook size for {profile}")
+    s2build.build_cp_fusion(profile=profile, out=cp)
+    if not cp.stat().st_size:
+        raise BuildError(f"empty CP image for {profile}")
+    return ap, cp
+
+
+def check_profile(out: Path, profile: str) -> Path:
+    """Compile in isolation. Only the diagnostic report is published."""
+    import tempfile
+    report = target(profile)
+    with tempfile.TemporaryDirectory() as work:
+        images = receiver_images(Path(work), profile)
+        report["images"] = {p.name: {"size": p.stat().st_size,
+                                     "sha256": hashlib.sha256(p.read_bytes()).hexdigest()} for p in images}
+    report["git"] = _git("rev-parse", "HEAD")
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / f"{profile}-check.json"
+    path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def prepare_mod(tmp: Path, profile: str) -> Path:
+    """The mod tree as tinkerglass' tryout `sync` lays it out (shell + receiver + S2 images)."""
+    from .tryout import sync_plan
     mod_dir = tmp / MOD
     for src, dst in sync_plan(REPO, mod_dir):
         if not src.is_file():
@@ -366,12 +453,15 @@ def prepare_mod(tmp: Path) -> Path:
         dst.parent.mkdir(parents=True, exist_ok=True)
         data = src.read_bytes()
         dst.write_bytes(data if b"\0" in data[:8000] else data.replace(b"\r\n", b"\n"))
-    hook = s2build.build(verbose=False)
-    if hook.stat().st_size > HOOK_LIMIT:
-        raise BuildError(f"S2 hook is {hook.stat().st_size} B, over the {HOOK_LIMIT} B ITCM slot")
-    shutil.copyfile(hook, mod_dir / HOOK_ASSET)
-    cp = s2build.build_cp_fusion()
-    shutil.copyfile(cp, mod_dir / "assets" / cp.name)
+    # The viewer and daemon compile against the target profile's generated headers, not the
+    # committed g3_1600 copies sync just laid down: regenerate them in place. For g3_1600 this
+    # is byte-for-byte the committed s2/rk_cp_gen.h and s2/rk_load_gen.h.
+    from . import profiles
+    prof = profiles.load(profile)
+    s2dst = mod_dir / "receiver" / "s2"
+    (s2dst / "rk_cp_gen.h").write_text(prof.cp_header(), newline="\n")
+    (s2dst / "rk_load_gen.h").write_text(prof.load_header(), newline="\n")
+    receiver_images(mod_dir / "assets", profile)
     return mod_dir
 
 
@@ -394,7 +484,20 @@ class Package:
     size: int
 
 
-def build(out: Path, channel: str | None = None, log=print) -> Package:
+def validate_viewer(viewer: bytes, profile: str) -> None:
+    from . import profiles
+    names = set(re.findall(rb"rk_(?:s2_hook|cp_fusion)_[a-z0-9_]+[.]bin", viewer))
+    if names != {name.encode() for name in image_names(profile)} or profiles.load(profile).cfg_blob() not in viewer:
+        raise BuildError(f"viewer assets or configuration mismatch for {profile}")
+
+
+def build(out: Path, channel: str | None = None, log=print, *, profile=STANDALONE_PROFILE) -> Package:
+    metadata = target(profile)
+    fw = metadata["firmware"][0]
+    fw_status = firmware()["firmware"].get(fw, {}).get("status")
+    if fw_status not in PACKAGED_STATUS:
+        raise BuildError(f"{profile} firmware status {fw_status!r} is not packaged "
+                         f"({', '.join(sorted(PACKAGED_STATUS))}). Use check-profile instead.")
     if not gen(check=True):
         raise BuildError(f"{HEADER.relative_to(REPO)} is out of date: run `python -m raven_analog.standalone gen`")
     tc = Toolchain.find()
@@ -404,7 +507,12 @@ def build(out: Path, channel: str | None = None, log=print) -> Package:
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,40}", version):
         raise BuildError(f"mod version {version!r} is not a valid index token")
     git = _git("rev-parse", "--short=7", "HEAD") or "nogit"
-    work = out / "standalone-build"
+    # One shell builds either goggles: drop whatever .bin the mod shell lists (its tryout default
+    # is g3_1600) and package the two receiver images for the target profile instead.
+    manifest["assets"] = [a for a in manifest.get("assets", []) if not a.endswith(".bin")]
+    manifest["assets"] += [f"assets/{name}" for name in image_names(profile)]
+    manifest["firmware"] = metadata["firmware"]
+    work = out / f"standalone-build-{profile}"
     shutil.rmtree(work, ignore_errors=True)
     stage = work / "files"
     stage.mkdir(parents=True)
@@ -435,15 +543,20 @@ def build(out: Path, channel: str | None = None, log=print) -> Package:
                   cflags=unit.get("cflags", []), libs=["dl", *unit.get("libs", [])])
 
     log(MOD)
-    mod_dir = prepare_mod(work / "mod")
+    mod_dir = prepare_mod(work / "mod", profile)
     root = mod_root(MOD)
     pre = manifest["build"]["preload"]
+    # The N3 receiver bins put their IPC on the writable /data/raven/run root (analog_conf.h);
+    # without -DRK_N3 they fall back to /dev/raven-analog, which is a read-only devtmpfs on the N3.
+    # The flasher's N3 RAM-daemon route launches analog_view straight from /data, so this path has
+    # to resolve to the data run root there.
+    model_cflags = ["-DRK_N3"] if metadata["model"] == "N3" else []
     b.compile("lib", preload_path(MOD), _glob(mod_dir, pre["src"]),
-              cflags=[*pre.get("cflags", []), *[x for i in pre.get("include", []) for x in ("-I", mod_dir / i)]],
+              cflags=[*pre.get("cflags", []), *model_cflags, *[x for i in pre.get("include", []) for x in ("-I", mod_dir / i)]],
               libs=["dl", *pre.get("libs", [])])
     for name, unit in manifest["build"]["bins"].items():
         srcs = _glob(mod_dir, unit["src"])
-        cflags = [*unit.get("cflags", []), *[x for i in unit.get("include", []) for x in ("-I", mod_dir / i)]]
+        cflags = [*unit.get("cflags", []), *model_cflags, *[x for i in unit.get("include", []) for x in ("-I", mod_dir / i)]]
         libs = list(unit.get("libs", []))
         if "ui" in unit.get("use", []):
             srcs += [ui / "ui.c", ui / "draw.c", common / "tgc.c"]
@@ -456,13 +569,14 @@ def build(out: Path, channel: str | None = None, log=print) -> Package:
     b.write(d["files"]["menu"], menu_text(manifests).encode("utf-8"))
 
     files = [FileEntry(rel, local.read_bytes(), mode, label) for rel, (local, mode, label) in b.files.items()]
+    validate_viewer((stage / root / "bin/analog_view").read_bytes(), profile)
     total = sum(len(f.data) for f in files)
     if total > d["limits"]["ram_bytes"] // RAM_LIMIT_DIV:
         raise BuildError(f"package is {total} bytes, too big for a RAM try ({d['limits']['ram_bytes'] // RAM_LIMIT_DIV})")
     index, vid = index_text(d["name"], version, d["sdk"], d["index_format"], d["files"]["loader"],
                             d["files"]["boot_rc"], files, manifests)
 
-    pid = f"raven-{version}-{git}"
+    pid = f"raven-{version}-{git}-{profile}"
     zpath = out / f"{pid}-standalone.zip"
     out.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
@@ -487,10 +601,13 @@ def build(out: Path, channel: str | None = None, log=print) -> Package:
         "git": _git("rev-parse", "HEAD"),
         "mod_version": version,
         "core": f"raven-runtime {version}",
-        "firmware": FIRMWARE,
+        **metadata,
+        "status": fw_status,
         "version_dir": f"v{version}-{vid}",
         "standalone": {"size": len(zbytes), "sha256": zsha},
     }
+    if metadata["model"] == "N3":
+        entry["ram"] = ram_descriptor(d, root)
     epath = out / f"{pid}.json"
     epath.write_text(json.dumps(entry, indent=2) + "\n", encoding="utf-8")
     shutil.rmtree(work, ignore_errors=True)
@@ -508,13 +625,20 @@ def main(argv: list[str] | None = None) -> int:
     bp = sub.add_parser("build", help="build the standalone package and its release entry")
     bp.add_argument("--out", type=Path, default=REPO / "build")
     bp.add_argument("--channel", choices=["stable", "latest", "test"])
+    bp.add_argument("--profile", choices=TARGETS, default=STANDALONE_PROFILE)
+    check = sub.add_parser("check-profile", help="compile and report receiver hashes without packaging")
+    check.add_argument("--profile", choices=TARGETS, required=True)
+    check.add_argument("--out", type=Path, default=REPO / "build" / "checks")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "gen":
             ok = gen(check=a.check)
             print(f"{HEADER.relative_to(REPO)}: {'current' if ok else 'OUT OF DATE'}")
             return 0 if ok else 1
-        build(a.out.resolve(), a.channel)
+        if a.cmd == "check-profile":
+            print(check_profile(a.out.resolve(), a.profile))
+            return 0
+        build(a.out.resolve(), a.channel, profile=a.profile)
         return 0
     except BuildError as e:
         print(f"error: {e}", file=sys.stderr)

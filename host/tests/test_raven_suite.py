@@ -11,6 +11,8 @@ Tests:
    - False-V-sync single-pulse disturbance rejection (0.5H broad-pulse train validation)
 3. Profile & S2 build invariants (`host/raven_analog/profiles.py`, `s2build.py`):
    - `g3_1600` 60-byte `cfg_blob()` packing, the release hook fits its ITCM slot
+   - both profiles carry complete CP constants; the G3 CP header matches the constants the CP
+     image used to hardcode (so the G3 image is unchanged); both CP images build in profile
 """
 from __future__ import annotations
 
@@ -185,6 +187,29 @@ def test_quad8_layout_matches_iq8x4_and_rejects_iq16_words(quad_lib):
     dead = chains.copy(); dead[:, 3] = 0
     assert quad_lib.quad8_layout_matches(_u32p(_iq8_records(dead)), 2) == 0
     assert quad_lib.quad8_layout_matches(_u32p(np.zeros(n * 2, dtype=np.uint32)), 2) == 0
+
+
+def test_quad8_layout_accepts_the_n3_dead_low_pair(quad_lib):
+    """N3 0900: ant_mask 0x0f gives IQ8X4 with chains 0/1 exactly zero (stock clocks only
+    RXDFE2/3). The gate accepts that as two live chains, the kernel gives the dead pair zero
+    weight, and a merely-constant (not zero) low half is still refused."""
+    n = 1024
+    chains, _ = _fm_scene(n, [0.0, 0.0, 30.0, 25.0], noise=6.0, seed=7)
+    chains[:, 0] = 0.0
+    chains[:, 1] = 0.0
+    rec = _iq8_records(chains)
+    assert quad_lib.quad8_layout_matches(_u32p(rec), 2) == 1
+
+    # The dead half must be exactly zero, not a constant DC (that could hide a real signal).
+    bad = chains.copy()
+    bad[:, 0] = 5.0
+    assert quad_lib.quad8_layout_matches(_u32p(_iq8_records(bad)), 2) == 0
+
+    # ...and the weight estimator must not let the dead pair win the reference through bias.
+    st = QuadState()
+    quad_lib.quad8_weights(ctypes.byref(st), _u32p(rec), n, 2)
+    assert st.weights[0] == 0 and st.weights[1] == 0
+    assert st.weights[2] != 0 or st.weights[3] != 0
 
 
 def test_quad8_fusion_beats_the_best_single_chain(quad_lib):
@@ -527,12 +552,337 @@ def test_cvbs_noisy_vsync_pair_and_vbi_skip_commit(tmp_path):
         assert fields >= 3, f"Expected >=3 fields under noisy V-sync for {'PAL' if pal else 'NTSC'}, got {fields}"
 
 
+def test_profiles_gain_sites():
+    """The gain profile facts: the RF bus, the L1 core's per-chain gain words, the band table
+    pointer and the five gain-control tables. N3 has two clocked chains and its own addresses;
+    the stock words are the same as G3's."""
+    sys.path.insert(0, str(ROOT / "host"))
+    from raven_analog import profiles
+
+    g3 = profiles.load("g3_1600").data["gain"]
+    n3 = profiles.load("n3_0900").data["gain"]
+    for g in (g3, n3):
+        for k in ("fast_bus", "fast_gain_word", "fast_table_ptr", "chains",
+                  "table_base", "table_count", "table_stride", "stock_a", "stock_b"):
+            assert g.get(k) is not None, k
+        assert int(str(g["fast_bus"]), 0) % 4 == 0
+        assert int(str(g["fast_gain_word"]), 0) % 4 == 0
+        assert int(str(g["fast_table_ptr"]), 0) % 4 == 0
+        assert int(str(g["table_stride"]), 0) == 0x13C
+        assert int(g["table_count"]) == 5
+        assert len(g["stock_b"]) == 5
+
+    assert int(str(g3["fast_gain_word"]), 0) == 0x7126C028
+    assert int(str(g3["fast_table_ptr"]), 0) == 0x7126C0E0
+    assert int(g3["chains"]) == 4
+    assert int(str(g3["table_base"]), 0) == 0x71277468
+
+    assert int(str(n3["fast_gain_word"]), 0) == 0x71273D4C
+    assert int(str(n3["fast_table_ptr"]), 0) == 0x71273D84
+    assert int(n3["chains"]) == 0
+    assert int(str(n3["gain_state"]), 0) == 0x7124C4F4
+    assert int(str(n3["table_base"]), 0) == 0x7127DA2C
+    assert int(str(n3["stock_a"]), 0) == 0x0AEC1900
+    assert [int(str(x), 0) for x in n3["stock_b"]] == \
+           [0x06121E2D, 0x06121E2D, 0x06121E2D, 0x06121E28, 0x06121E2D]
+
+
+def test_profile_header_emits_gain():
+    """profile_gen.h carries the fast-gain addresses and chain count, so the hook has no
+    firmware constant for them."""
+    sys.path.insert(0, str(ROOT / "host"))
+    from raven_analog import profiles
+
+    def macros(h):
+        out = {}
+        for line in h.splitlines():
+            f = line.split()
+            if len(f) == 3 and f[0] == "#define":
+                v = f[2].rstrip("u")
+                if v.startswith("0x"):
+                    out[f[1]] = int(v, 16)
+                elif v.isdigit():
+                    out[f[1]] = int(v)
+        return out
+
+    n3 = macros(profiles.load("n3_0900").header())
+    assert n3["RK_GAIN_BUS"] == 0x52008800
+    assert n3["RK_GAIN_GO"] == 0x52100000
+    assert n3["RK_GAIN_WORD"] == 0x71273D4C
+    assert n3["RK_GAIN_TABLE_PTR"] == 0x71273D84
+    assert n3["RK_GAIN_CHAINS"] == 0
+    assert n3["RK_GAIN_TABLE_BASE"] == 0x7127DA2C
+    assert n3["RK_GAIN_STOCK_A"] == 0x0AEC1900
+    assert n3["RK_GAIN_STOCK_B0"] == 0x06121E2D
+    assert n3["RK_GAIN_STOCK_B3"] == 0x06121E28
+
+    g3 = macros(profiles.load("g3_1600").header())
+    assert g3["RK_GAIN_BUS"] == 0x52008800
+    assert g3["RK_GAIN_GO"] == 0x52100000
+    assert g3["RK_GAIN_WORD"] == 0x7126C028
+    assert g3["RK_GAIN_CHAINS"] == 4
+
+
+def test_profiles_search_hold_sites():
+    """search_hold is a profile fact: the L1C2 branch site, its guarded stock word, the hold
+    word and which RXDFE ticks. The N3 site (0x73029d70) was found live on fw 0900 and is a
+    different instruction from the G3 tbb entry."""
+    sys.path.insert(0, str(ROOT / "host"))
+    from raven_analog import profiles
+
+    g3 = profiles.load("g3_1600")
+    n3 = profiles.load("n3_0900")
+    for p in (g3, n3):
+        sh = p.data.get("search_hold") or {}
+        for k in ("branch_addr", "stock_word", "hold_word", "rxdfe_tick_chain"):
+            assert sh.get(k) is not None, (p.id, k)
+        assert int(str(sh["branch_addr"]), 0) % 4 == 0, p.id
+
+    assert (int(str(g3.data["search_hold"]["branch_addr"]), 0),
+            int(str(g3.data["search_hold"]["stock_word"]), 0),
+            int(str(g3.data["search_hold"]["hold_word"]), 0),
+            int(g3.data["search_hold"]["rxdfe_tick_chain"])) == \
+           (0x7302A690, 0xE027E146, 0xE11AE11B, 0)
+    # N3: case-2 entry patched to `b.n 0x73029e54; nop` (keep the RX window open), RXDFE2 ticks;
+    # case-3 entry (0x73029de4) also patched to `b.n 0x73029e54; movs r0,#0xba` so L1C's
+    # strong-signal sync-detect callback (state 2 -> 3) cannot close the RX window.
+    assert (int(str(n3.data["search_hold"]["branch_addr"]), 0),
+            int(str(n3.data["search_hold"]["stock_word"]), 0),
+            int(str(n3.data["search_hold"]["hold_word"]), 0),
+            int(str(n3.data["search_hold"]["branch2_addr"]), 0),
+            int(str(n3.data["search_hold"]["stock2_word"]), 0),
+            int(str(n3.data["search_hold"]["hold2_word"]), 0),
+            int(n3.data["search_hold"]["rxdfe_tick_chain"])) == \
+           (0x73029D70, 0x0F01F1BB, 0xBF00E070,
+            0x73029DE4, 0x20BAE06D, 0x20BAE036, 2)
+
+
+def test_profile_header_emits_search_hold():
+    """profile_gen.h carries the search-hold site so the hook has no firmware constant; a
+    profile without the section emits 0, which makes CMD_SEARCH_HOLD answer ST_BAD_CFG."""
+    sys.path.insert(0, str(ROOT / "host"))
+    from raven_analog import profiles
+
+    def macros(h):
+        out = {}
+        for line in h.splitlines():
+            f = line.split()
+            if len(f) == 3 and f[0] == "#define":
+                v = f[2].rstrip("u")
+                if v.startswith("0x"):
+                    out[f[1]] = int(v, 16)
+                elif v.isdigit():
+                    out[f[1]] = int(v)
+        return out
+
+    n3 = macros(profiles.load("n3_0900").header())
+    assert n3["RK_SEARCH_BR"] == 0x73029D70
+    assert n3["RK_SEARCH_STOCK"] == 0x0F01F1BB
+    assert n3["RK_SEARCH_HOLD"] == 0xBF00E070
+    assert n3["RK_SEARCH_BR2"] == 0x73029DE4
+    assert n3["RK_SEARCH_STOCK2"] == 0x20BAE06D
+    assert n3["RK_SEARCH_HOLD2"] == 0x20BAE036
+    assert n3["RK_SEARCH_TICK_CHAIN"] == 2
+    # The hold word must be `b.n 0x73029e54; nop` (halfwords 0xe070, 0xbf00).
+    assert n3["RK_SEARCH_HOLD"] & 0xFFFF == 0xE070
+    assert n3["RK_SEARCH_HOLD"] >> 16 == 0xBF00
+    assert n3["RK_SEARCH_BR"] % 4 == 0
+    # The case-3 hold word must be `b.n 0x73029e54; movs r0, #0xba` (halfwords 0xe036, 0x20ba).
+    assert n3["RK_SEARCH_HOLD2"] & 0xFFFF == 0xE036
+    assert n3["RK_SEARCH_HOLD2"] >> 16 == 0x20BA
+    assert n3["RK_SEARCH_BR2"] % 4 == 0
+
+    n3_ring = macros(profiles.load("n3_0900").ring_header())
+    assert n3_ring["RK_RING_BASE"] == 0x73340000
+    assert n3_ring["RK_RING_LEN"] == 0x78000
+    assert n3_ring["RK_OUT_BASE"] == 0x733B8000
+    assert n3_ring["RK_OUT_LEN"] == 0x8000
+
+    g3 = macros(profiles.load("g3_1600").header())
+    assert g3["RK_SEARCH_BR"] == 0x7302A690
+    assert g3["RK_SEARCH_STOCK"] == 0xE027E146
+    assert g3["RK_SEARCH_HOLD"] == 0xE11AE11B
+    assert g3["RK_SEARCH_BR2"] == 0
+    assert g3["RK_SEARCH_STOCK2"] == 0
+    assert g3["RK_SEARCH_HOLD2"] == 0
+    assert g3["RK_SEARCH_TICK_CHAIN"] == 0
+
+
 def test_profiles_cfg_blob_60_bytes():
     sys.path.insert(0, str(ROOT / "host"))
     from raven_analog import profiles
     p = profiles.load("g3_1600")
     assert p.can_build_hook()
     assert len(p.cfg_blob()) == 60
+
+    # N3: LAYOUT_N3 = 1, three scan slots and the rest zero-padded to the 5-word ABI.
+    n3 = profiles.load("n3_0900")
+    blob = n3.cfg_blob()
+    assert len(blob) == 60
+    assert int.from_bytes(blob[0:4], "little") == 0x46434B52   # "RKCF"
+    assert int.from_bytes(blob[4:8], "little") == 1            # LAYOUT_N3
+    slots = [int.from_bytes(blob[20 + 4 * i:24 + 4 * i], "little") for i in range(5)]
+    assert slots[:3] == [0x7125331C, 0x71253324, 0x71253328]
+    assert slots[3:] == [0, 0]
+    stock = [int.from_bytes(blob[40 + 4 * i:44 + 4 * i], "little") for i in range(5)]
+    assert stock[:3] == [0x00050402, 0x0A000200, 0x00010856]
+    assert stock[3:] == [0, 0]
+
+
+def _cp_macros(header: str) -> dict[str, int]:
+    macros: dict[str, int] = {}
+    for line in header.splitlines():
+        f = line.split()
+        if len(f) == 3 and f[0] == "#define" and f[1].startswith("RK_CP_") and f[2].startswith("0x"):
+            macros[f[1]] = int(f[2].rstrip("u"), 0)
+    return macros
+
+
+# The CP constants s2/rk_cp_fusion.h hardcoded for G3 1600 before the profile port. The generated
+# header must reproduce every one of them, or the G3 image would change.
+G3_CP_FROZEN = {
+    "RK_CP_ENTRY": 0x0006e500,
+    "RK_CP_GLOBAL_ENTRY": 0x7006e500,
+    "RK_CP_IDLE_GLOBAL": 0x70004118,
+    "RK_CP_IDLE_BRANCH_AT": 0x70004118,
+    "RK_CP_IDLE_STOCK": 0xe7fdbf30,
+    "RK_CP_IDLE_BRANCH": 0xb9f2f06a,
+    "RK_CP_IDLE_PARK": 0xe7fde7fe,
+    "RK_CP_MAILBOX": 0x611ff000,
+    "RK_CP_DIAG": 0x611ff040,
+    "RK_CP_MPU_DUMP": 0x611ff100,
+    "RK_CP_OUTPUT": 0x611f0000,
+}
+G3_CP_MPU_FROZEN = {
+    "RK_CP_MPU_R13_RBAR": 0x732f001d,   # 0x732f0000 | VALID | region 13
+    "RK_CP_MPU_R13_RASR": 0x1302001f,   # WT, S 0, 64 KiB
+    "RK_CP_MPU_R14_RBAR": 0x7330001e,   # 0x73300000 | VALID | region 14
+    "RK_CP_MPU_R14_RASR": 0x1302c027,   # WT, S 0, SRD 0xc0, 1 MiB
+    "RK_CP_MPU_R15_RBAR": 0x611fe01f,   # 0x611fe000 | VALID | region 15
+    "RK_CP_MPU_R15_RASR": 0x130b0017,   # WB, 4 KiB
+}
+
+
+def _thumb_b_w(here: int, target: int) -> int:
+    """Thumb-2 32-bit `b.w` encoding (PC+4 relative), for the CP idle branch checks."""
+    off = target - (here + 4)
+    s = (off >> 24) & 1
+    i1 = (off >> 23) & 1
+    i2 = (off >> 22) & 1
+    imm10 = (off >> 12) & 0x3FF
+    imm11 = (off >> 1) & 0x7FF
+    j1 = 1 ^ (i1 ^ s)
+    j2 = 1 ^ (i2 ^ s)
+    return (((0x8000 | (j1 << 13) | (1 << 12) | (j2 << 11) | imm11) << 16)
+            | (0xF000 | (s << 10) | imm10))
+
+
+def test_cp_idle_branch_encodes_the_profile_entry():
+    """RK_CP_IDLE_BRANCH must be the `b.w` from RK_CP_IDLE_BRANCH_AT to RK_CP_ENTRY, and the
+    branch site must be 4-aligned (LK `mw` only writes aligned words). On the N3 the site is
+    the `b.n` at 0x...3bc8, not the `wfi` at 0x...3bc6."""
+    sys.path.insert(0, str(ROOT / "host"))
+    from raven_analog import profiles
+
+    for pid in ("g3_1600", "n3_0900"):
+        m = _cp_macros(profiles.load(pid).cp_header())
+        assert m["RK_CP_IDLE_BRANCH_AT"] % 4 == 0, pid
+        assert m["RK_CP_IDLE_BRANCH"] == _thumb_b_w(m["RK_CP_IDLE_BRANCH_AT"],
+                                                   m["RK_CP_ENTRY"]), pid
+    # The two firmware need different sites: the G3 idle word is aligned, the N3 is not.
+    g3 = _cp_macros(profiles.load("g3_1600").cp_header())
+    n3 = _cp_macros(profiles.load("n3_0900").cp_header())
+    assert g3["RK_CP_IDLE_BRANCH_AT"] == g3["RK_CP_IDLE_GLOBAL"]
+    assert n3["RK_CP_IDLE_BRANCH_AT"] == n3["RK_CP_IDLE_GLOBAL"] + 2
+
+
+def test_profiles_cp_constants_complete():
+    """Both profiles fill every CP value the image, hook and loader use (schema check)."""
+    sys.path.insert(0, str(ROOT / "host"))
+    from raven_analog import profiles
+
+    required = ("RK_CP_ENTRY", "RK_CP_GLOBAL_ENTRY", "RK_CP_IDLE_GLOBAL", "RK_CP_IDLE_BRANCH_AT",
+                "RK_CP_IDLE_STOCK",
+                "RK_CP_IDLE_BRANCH", "RK_CP_IDLE_PARK", "RK_CP_MAILBOX", "RK_CP_DIAG",
+                "RK_CP_MPU_DUMP", "RK_CP_OUTPUT", "RK_CP_STACK", "RK_CP_STACK_LENGTH",
+                "RK_CP_ITCM_ORIGIN", "RK_CP_ITCM_LENGTH", "RK_CP_RING_BASE", "RK_CP_RING_END",
+                "RK_CP_MPU_R13_RBAR", "RK_CP_MPU_R13_RASR", "RK_CP_MPU_R14_RBAR",
+                "RK_CP_MPU_R14_RASR", "RK_CP_MPU_R15_RBAR", "RK_CP_MPU_R15_RASR")
+    for pid in ("g3_1600", "n3_0900"):
+        p = profiles.load(pid)
+        assert p.can_build_cp(), (pid, p.missing("cp"))
+        m = _cp_macros(p.cp_header())
+        assert not set(required) - set(m), (pid, sorted(set(required) - set(m)))
+        assert m["RK_CP_ENTRY"] == m["RK_CP_ITCM_ORIGIN"], pid
+        assert m["RK_CP_RING_END"] > m["RK_CP_RING_BASE"], pid
+        assert m["RK_CP_STACK_LENGTH"] == 0x1000, pid
+        ld = p.cp_linker_script()
+        assert (f"ITCM (rx) : ORIGIN = 0x{m['RK_CP_ITCM_ORIGIN']:x}, "
+                f"LENGTH = 0x{m['RK_CP_ITCM_LENGTH']:x}") in ld, pid
+        assert f"RAM (rw) : ORIGIN = 0x{m['RK_CP_STACK']:x}, LENGTH = 0x1000" in ld, pid
+        assert "@" not in ld, pid      # every placeholder was filled
+
+    n3 = _cp_macros(profiles.load("n3_0900").cp_header())
+    assert n3["RK_CP_ENTRY"] == 0x0006e500 and n3["RK_CP_ITCM_LENGTH"] == 0x1b00
+    assert n3["RK_CP_IDLE_GLOBAL"] == 0x70003bc6      # stock `wfi; b` (docs/CP-PORT-N3.md §5)
+    assert n3["RK_CP_IDLE_BRANCH_AT"] == 0x70003bc8   # the 4-aligned `b.n`, not the `wfi`
+    assert n3["RK_CP_IDLE_STOCK"] == 0x0000e7fd       # stock word at the branch site
+    assert n3["RK_CP_IDLE_BRANCH"] == 0xbc9af06a      # b.w 0x6e500 from 0x3bc8 (PC+4)
+    assert n3["RK_CP_IDLE_PARK"] == 0xe7fde7fe
+    assert n3["RK_CP_RING_BASE"] == 0x73340000 and n3["RK_CP_RING_END"] == 0x733c0000
+    assert n3["RK_CP_MPU_R13_RBAR"] == 0x7330001d and n3["RK_CP_MPU_R13_RASR"] == 0x1302c327
+    assert n3["RK_CP_MPU_R14_RBAR"] == 0x7330001e and n3["RK_CP_MPU_R14_RASR"] == 0
+    for k in ("RK_CP_MAILBOX", "RK_CP_OUTPUT", "RK_CP_DIAG", "RK_CP_MPU_DUMP"):
+        assert n3[k] == G3_CP_FROZEN[k], k     # the AP pages do not move
+    assert n3["RK_CP_STACK"] == 0x611fe000 and n3["RK_CP_STACK_LENGTH"] == 0x1000
+
+
+def test_g3_cp_header_matches_frozen_constants():
+    """The generated CP header reproduces the old hardcoded G3 constants exactly, and the
+    checked-in defaults (s2/rk_cp_gen.h, s2/rk_cp_fusion.ld) are not stale."""
+    sys.path.insert(0, str(ROOT / "host"))
+    from raven_analog import profiles
+
+    p = profiles.load("g3_1600")
+    m = _cp_macros(p.cp_header())
+    for k, v in {**G3_CP_FROZEN, **G3_CP_MPU_FROZEN}.items():
+        assert m[k] == v, (k, hex(m[k]), hex(v))
+    assert (ROOT / "s2" / "rk_cp_gen.h").read_text(encoding="utf-8") == p.cp_header()
+    assert (ROOT / "s2" / "rk_cp_fusion.ld").read_text(encoding="utf-8") == p.cp_linker_script()
+    # the on-device loader header, too: s2/rk_load_gen.h is the g3_1600 default
+    assert (ROOT / "s2" / "rk_load_gen.h").read_text(encoding="utf-8") == p.load_header()
+
+
+def test_load_header_is_profile_data_only():
+    """The on-device loader header is built from the profile JSON: the G3 CMD_SET_CFG blob equals
+    cfg_blob(), the image names name the profile, and the N3 header differs from the G3 one."""
+    sys.path.insert(0, str(ROOT / "host"))
+    from raven_analog import profiles
+
+    g3 = profiles.load("g3_1600")
+    h = g3.load_header()
+    assert '"rk_s2_hook_g3_1600_fm_quad.bin"' in h and '"rk_cp_fusion_g3_1600.bin"' in h
+    # the generated CFG bytes are exactly the CMD_SET_CFG blob
+    cfg = ", ".join(f"0x{b:02x}" for b in g3.cfg_blob())
+    assert "{ %s }" % cfg in h
+    n3 = profiles.load("n3_0900").load_header()
+    assert "n3_0900" in n3 and n3 != h
+    assert "0x00000890u" in n3 and "0x00000898u" in h   # the N3 and G3 do_system_init slots differ
+
+
+def test_cp_fusion_builds_for_each_profile(tmp_path):
+    """`cp-fusion --profile <id>` links each profile's image into its own ITCM window."""
+    sys.path.insert(0, str(ROOT / "host"))
+    from raven_analog import profiles, s2build
+
+    images = {}
+    for pid in ("g3_1600", "n3_0900"):
+        p = profiles.load(pid)
+        out = tmp_path / f"cp_{pid}.bin"
+        assert s2build.main(["cp-fusion", "--profile", pid, "-o", str(out)]) == 0
+        assert 0 < out.stat().st_size <= p.cp("itcm_length")
+        images[pid] = out.read_bytes()
+    assert images["g3_1600"] != images["n3_0900"]     # the profile really changes the image
 
 
 def test_stream_ring_resume_and_signal_fence(tmp_path):

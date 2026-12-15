@@ -29,7 +29,13 @@
 #define VM_AFTER_TUNE(vm) ((void)0)
 #endif
 
+#ifdef RK_N3
+#define VM_IDLE_CLOSE_MS   45000
+#define VM_SCAN_TIMEOUT_MS 90000
+#else
 #define VM_IDLE_CLOSE_MS   15000
+#define VM_SCAN_TIMEOUT_MS 40000
+#endif
 #define VM_REFRESH_MS      250
 #define VM_KEYS_CLOSED     "28"                       /* OK */
 #define VM_KEYS_OPEN       "28,158,108,103,105,106"   /* OK BACK and the 5D directions */
@@ -77,7 +83,6 @@ struct view_menu {
 
 enum { VM_SCR_MENU, VM_SCR_SCAN, VM_SCR_GRID, VM_SCR_RX, VM_SCR_DIAG, VM_SCR_ABOUT };
 #define VM_SCAN_POLL_MS    200
-#define VM_SCAN_TIMEOUT_MS 40000
 #define VM_AUTO_SHOW_MS 3000
 #define VM_NOVIDEO_MS   1000
 #define VM_SIGNAL_MS    500     /* signal-only changes redraw at most this often */
@@ -344,6 +349,7 @@ static void vm_scan_poll(struct view_menu *vm, uint64_t now)
     }
     if (now - vm->scan_t0 > VM_SCAN_TIMEOUT_MS) {
         vm_scan_cancel(vm);
+        vm->last_key_ms = now;
         vm_scan_msg(vm, "No scan result (timeout).");
         return;
     }
@@ -443,6 +449,16 @@ static void vm_load_diag(struct view_menu *vm)
     d->gain_auto = gm && !strncmp(gm, "auto", 4);
     d->demod_pct = rk_kv_int(buf, "st_demod_pct", 0);
     d->decode_pct = rk_kv_int(buf, "st_dec_pct", 0);
+    d->workers = 0;
+    const char *wp = strstr(buf, "\nst_dec_worker_pct=");
+    if (wp && rk_kv_int(buf, "st_dec_workers", 0) > 0) {
+        wp += sizeof "\nst_dec_worker_pct=" - 1;
+        while (d->workers < 4 && *wp >= '0' && *wp <= '9') {
+            d->worker_pct[d->workers++] = (int)strtol(wp, (char **)&wp, 10);
+            if (*wp != ',') break;
+            wp++;
+        }
+    }
     d->req_err = rk_kv_int(buf, "st_req_err", 0);
     d->drops = rk_kv_int(buf, "st_drops", 0);
     d->shed = rk_kv_int(buf, "st_shed", 0);

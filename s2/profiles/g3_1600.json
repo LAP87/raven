@@ -20,7 +20,33 @@
     "dev_find_name": "0x0000e311",
     "dev_open_id": "0x0000e36d",
     "dev_read": "0x0000e399",
-    "dev_write": "0x0000e425"
+    "dev_write": "0x0000e425",
+    "bulk_write": "0x0000ae01",
+    "pool_get": "0x00021bd9",
+    "req_release": "0x00021ca9"
+  },
+  "cp": {
+    "entry": "0x0006e500",
+    "global_entry": "0x7006e500",
+    "idle_global": "0x70004118",
+    "idle_branch_at": "0x70004118",
+    "idle_stock": "0xe7fdbf30",
+    "idle_park": "0xe7fde7fe",
+    "idle_branch": "0xb9f2f06a",
+    "mailbox": "0x611ff000",
+    "output": "0x611f0000",
+    "diag": "0x611ff040",
+    "mpu_dump": "0x611ff100",
+    "stack": "0x611fe000",
+    "stack_length": "0x1000",
+    "itcm_origin": "0x6e500",
+    "itcm_length": "0x1b00",
+    "ring_base": "0x732f0000",
+    "ring_length": "0xb4000",
+    "mpu_r13_rbar": "0x732f001d",
+    "mpu_r13_rasr": "0x1302001f",
+    "mpu_r14_rbar": "0x7330001e",
+    "mpu_r14_rasr": "0x1302c027"
   },
   "lk": {
     "tbb_ap_byte": "0x6110bcc9",
@@ -40,24 +66,72 @@
     "check_addr": "0x71047084",
     "check_value": "0x0a8009eb",
     "stock": [
-      ["0x71047078", "0x09ea08ec"],
-      ["0x71047084", "0x0a8009eb"],
-      ["0x71047088", "0x00575d3c"],
-      ["0x71047090", "0x0ab30a81"],
-      ["0x710493f4", "0x08ec0888"],
-      ["0x710493f8", "0x0a8109eb"],
-      ["0x71049408", "0x009600ff"],
-      ["0x7104940c", "0x02270032"]
+      [
+        "0x71047078",
+        "0x09ea08ec"
+      ],
+      [
+        "0x71047084",
+        "0x0a8009eb"
+      ],
+      [
+        "0x71047088",
+        "0x00575d3c"
+      ],
+      [
+        "0x71047090",
+        "0x0ab30a81"
+      ],
+      [
+        "0x710493f4",
+        "0x08ec0888"
+      ],
+      [
+        "0x710493f8",
+        "0x0a8109eb"
+      ],
+      [
+        "0x71049408",
+        "0x009600ff"
+      ],
+      [
+        "0x7104940c",
+        "0x02270032"
+      ]
     ],
     "patches": [
-      ["0x71047078", "0x00000000"],
-      ["0x71047084", "0x0adf08ec"],
-      ["0x71047088", "0x00537924"],
-      ["0x71047090", "0x00000000"],
-      ["0x710493f4", "0x00000888"],
-      ["0x710493f8", "0x000008ec"],
-      ["0x71049408", "0x01f40000"],
-      ["0x7104940c", "0x02270000"]
+      [
+        "0x71047078",
+        "0x00000000"
+      ],
+      [
+        "0x71047084",
+        "0x0adf08ec"
+      ],
+      [
+        "0x71047088",
+        "0x00537924"
+      ],
+      [
+        "0x71047090",
+        "0x00000000"
+      ],
+      [
+        "0x710493f4",
+        "0x00000888"
+      ],
+      [
+        "0x710493f8",
+        "0x000008ec"
+      ],
+      [
+        "0x71049408",
+        "0x01f40000"
+      ],
+      [
+        "0x7104940c",
+        "0x02270000"
+      ]
     ]
   },
   "l1c_runtime": {
@@ -84,5 +158,31 @@
     "dump_cfg": "0x00103100",
     "status": "ported",
     "note": "Phase D (#17). No IQ8X4 word of its own: with ant mask 0x0f the stock stream word 0x00103100 makes the RXDFE dump write 8-bit I/Q of all four antennas, [I0 Q0 I1 Q1 I2 Q2 I3 Q3] a sample (8 B at bw=4, two samples in 16 B at bw=5). The records are clean only with all four antennas in one path mode: the hook's rk_cal_align moves mode-3 antennas to mode 2 (L1C cal table 0x7120eb50 + 0xe0 + a*0x1c, result copy 0x73194b30 + a*0x24, RAM only). Source: upstream tinkerglass mods/analog (main 7e2587e, 2026-12-09 measurements on fw 1600). Seen on our unit 2026-12-12: QuadFusion runs on these records (docs/CP-FUSION.md)."
+  },
+  "ap_ring": {
+    "base": "0x732f0000",
+    "length": "0xb4000",
+    "out_base": "0x733a4000",
+    "out_length": "0x10000"
+  },
+  "search_hold": {
+    "branch_addr": "0x7302a690",
+    "stock_word": "0xe027e146",
+    "hold_word": "0xe11ae11b",
+    "rxdfe_tick_chain": 0
+  },
+  "gain": {
+    "fast_bus": "0x52008800",
+    "fast_bus_go": "0x52100000",
+    "fast_gain_word": "0x7126c028",
+    "fast_table_ptr": "0x7126c0e0",
+    "fast_table_min": "0x73002b54",
+    "fast_table_max": "0x73003000",
+    "chains": 4,
+    "table_base": "0x71277468",
+    "table_count": 5,
+    "table_stride": "0x13c",
+    "stock_a": "0x0aec1900",
+    "stock_b": ["0x06121e2d", "0x06121e2d", "0x06121e2d", "0x06121e28", "0x06121e2d"]
   }
 }

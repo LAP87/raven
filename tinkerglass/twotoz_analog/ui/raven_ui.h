@@ -76,6 +76,7 @@ typedef struct {
     int freq, dbm, link, fields, shown, blocks, gain_db, gain_auto, demod_pct, decode_pct;
     int req_err, drops, shed, uptime_s, std, s2_usb;
     char demod[16];
+    int workers, worker_pct[4];                     /* per decode worker, 100 = one core full */
 } raven_diag;
 
 enum raven_row {

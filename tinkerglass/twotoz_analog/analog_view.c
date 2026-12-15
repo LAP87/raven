@@ -11,6 +11,7 @@
 #include "video0_plane.h"
 #include "video0_aspect.h"
 #include "video0_beam.h"
+#include "ui/raven_ui.h"
 #ifndef RK_NO_RAVEN_MENU
 #include "view_menu.h"
 #else
@@ -20,6 +21,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/system_properties.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -41,10 +43,6 @@
 /* Newer UI runtimes can wait for keys and a frame together. Older mod
  * loader SDKs still provide bounded key polling. */
 extern int tg_ui_key_or_fd(tg_ui *ui, int timeout_ms, int fd) __attribute__((weak));
-
-#ifndef RK_ANALOG_IPC
-#define RK_ANALOG_IPC "/dev/raven-analog"
-#endif
 
 #define ANALOG_CANVAS RK_ANALOG_IPC "/sdr-canvas.bin"
 #define ANALOG_STATUS RK_ANALOG_IPC "/analog.status"
@@ -296,12 +294,51 @@ static int request_receiver(const char *command)
     return rc;
 }
 
+/* The N3 receiver can need a moment after the Sparrow2 hook load / dji_sdrs_agent restart before
+ * CMD_TUNE_5G answers: the first tune then times out (-4). Re-send the same tune a few times, a
+ * couple of seconds apart, instead of failing on the first error. */
+#define TUNE_TRIES   8
+#define TUNE_RETRY_S 2
+
+#ifdef RK_N3
+/* The N3 RAM trial runs analog_view on its own. DJI's UI owns the GUI plane that would cover
+ * VIDEO0, and another process cannot change that plane's blending, so stop the stock UI for the
+ * session and start it again on exit. When the mod launches us from inside dji_glasses (TG_MOD_ID
+ * is set) the UI is our parent and stays. */
+static int g_ui_stopped;
+static void stock_ui_stop(void)
+{
+    if (getenv("TG_MOD_ID")) return;
+    char st[32] = "";
+    __system_property_get("init.svc.dji_glasses", st);
+    if (strcmp(st, "running") && strcmp(st, "stopping")) return;
+    __system_property_set("ctl.stop", "dji_glasses");
+    for (int i = 0; i < 30; i++) {
+        __system_property_get("init.svc.dji_glasses", st);
+        if (strcmp(st, "running") && strcmp(st, "stopping")) break;
+        usleep(100000);
+    }
+    g_ui_stopped = 1;
+}
+static void stock_ui_restore(void)
+{
+    if (!g_ui_stopped) return;
+    __system_property_set("dji.glasses_service", "1");
+    __system_property_set("ctl.start", "dji_glasses");
+    g_ui_stopped = 0;
+}
+#else
+static void stock_ui_stop(void) {}
+static void stock_ui_restore(void) {}
+#endif
+
 struct menu_start {
     int start_frequency;
     pid_t pid;
     time_t started;
     int tune_sent;
     time_t tune_sent_at;
+    int tune_tries;
     time_t frame_wait_since;
     int demod_ready;
     int exited;
@@ -348,7 +385,7 @@ static pid_t start_installed_receiver(struct menu_start *start)
     }
     if (lstat(RK_ANALOG_IPC, &ipc) < 0 || !S_ISDIR(ipc.st_mode) ||
         lstat(ANALOG_CONFIG, &config) < 0 || !S_ISREG(config.st_mode) ||
-        config.st_size != sizeof SP_G3_1600_CFG) {
+        config.st_size != sizeof SP_CFG) {
         write_view_status("starting", "Loading Sparrow2 analog firmware...");
         if (sparrow_prepare_on_device(RK_ANALOG_IPC, ANALOG_CONFIG, ANALOG_LOG) < 0) {
             snprintf(receiver_error, sizeof receiver_error, "Sparrow2 load failed. %s",
@@ -363,7 +400,7 @@ static pid_t start_installed_receiver(struct menu_start *start)
         return -1;
     }
     if (lstat(ANALOG_CONFIG, &config) < 0 || !S_ISREG(config.st_mode) ||
-        config.st_uid != owner || config.st_size != sizeof SP_G3_1600_CFG) {
+        config.st_uid != owner || config.st_size != sizeof SP_CFG) {
         snprintf(receiver_error, sizeof receiver_error, "Missing or invalid Sparrow2 configuration.");
         return -1;
     }
@@ -514,8 +551,16 @@ static const char *waiting_message(int canvas, struct menu_start *start, time_t 
     start->demod_ready = 1;
     if (mode == 0) {
         if ((start->tune_sent || start->scan_only) && tune_error) {
-            snprintf(receiver_error, sizeof receiver_error, "Sparrow tune failed (%d).", tune_error);
-            return receiver_failed(start, 110, receiver_error);
+            if (!start->scan_only && start->tune_tries < TUNE_TRIES &&
+                now - start->tune_sent_at >= TUNE_RETRY_S) {
+                start->tune_tries++;
+                start->tune_sent = 0;      /* build and send the same tune again below */
+            } else if (!start->scan_only && start->tune_tries < TUNE_TRIES) {
+                return "Waiting for the tuner...";
+            } else {
+                snprintf(receiver_error, sizeof receiver_error, "Sparrow tune failed (%d).", tune_error);
+                return receiver_failed(start, 110, receiver_error);
+            }
         }
         if (start->scan_only)
             return "Ready to scan. Choose a channel to start video.";
@@ -826,7 +871,8 @@ static int stop_requested(void)
 /* Per-second viewer counters in <run>/view.stats: where VIDEO0 frames go (diagnostics). */
 struct view_stats {
     uint64_t since_us;
-    unsigned feed, presented, busy, ret_waits, loops, busy_skipped;
+    unsigned feed, presented, busy, ret_waits, loops, busy_skipped, file_frames;
+    int menu_ready, menu_open, buttons_ready, menu_allowed;
     uint64_t present_us, present_max_us, ret_wait_us;
     struct rk_video0_timing last[RK_VIDEO0_BENCH_STAGES];
 };
@@ -848,6 +894,15 @@ static void view_stats_tick(struct view_stats *vs)
                 (unsigned long long)(vs->presented ? vs->present_us / vs->presented : 0u),
                 (unsigned long long)vs->present_max_us, vs->ret_waits, (unsigned long long)vs->ret_wait_us);
         dprintf(fd, "busy_skipped=%u\n", vs->busy_skipped);
+#ifdef RK_N3
+        /* Returned buffers describe progress through the display API. The
+         * wearer still has to confirm that the picture is visible. */
+        dprintf(fd, "nv12_frames=%u\nargb_frames=%u\nplane_active=%d\ngui_lease=%d\nstandalone=%d\nreturns_total=%u\n"
+                    "menu_ready=%d\nbuttons_ready=%d\nmenu_allowed=%d\nmenu_open=%d\n",
+                vs->presented - vs->file_frames, vs->file_frames,
+                V0.active, V0.lease >= 0, V0.standalone, __atomic_load_n(&V0.returned, __ATOMIC_RELAXED),
+                vs->menu_ready, vs->buttons_ready, vs->menu_allowed, vs->menu_open);
+#endif
         unsigned n = vs->presented ? vs->presented : 1u;
         dprintf(fd, "scale_avg_us=%llu\noverlay_avg_us=%llu\nsync_avg_us=%llu\nsubmit_avg_us=%llu\n",
                 (unsigned long long)(v0_t_scale / n), (unsigned long long)(v0_t_overlay / n),
@@ -885,6 +940,8 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     uint32_t last_field = 0;
     uint32_t retried_seq = 0;
 
+    stock_ui_stop();      /* N3: own VIDEO0 (no-op when the mod runs us inside dji_glasses) */
+
     struct v0_beam_state beam = {.clock_fd = -1, .cmd_fd = -1};
     unsigned beam_height = 0u;
     uint32_t beam_shown = 0u;
@@ -914,6 +971,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     if (psync_fd >= 0) close(psync_fd);
 
     if (v0_load_hal() < 0) {
+        stock_ui_restore();
         write_view_status("error", v0_error);
         close(lock_fd);
         show_view_failure(v0_error);
@@ -943,9 +1001,15 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     while (!stop_requested()) {
         receiver_running(start);
         vstats.loops++;
+#ifndef RK_NO_RAVEN_MENU
+        vstats.menu_allowed = v0_menu_allowed();
+        vstats.menu_ready = vm.ready;
+        vstats.buttons_ready = vm.key_fd[0] >= 0 && vm.key_fd[1] >= 0;
+        vm_poll_keys(&vm, vstats.menu_allowed);
+        vstats.menu_open = vm.open;
+#endif
         view_stats_tick(&vstats);
 #ifndef RK_NO_RAVEN_MENU
-        vm_poll_keys(&vm, V0.active && V0.lease >= 0);
         if (vm.want_exit) {
             fprintf(stderr, "menu: exit to digital\n");
             break;
@@ -1062,6 +1126,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             if (present == 0) {
                 uint64_t took = v0_now_us() - present_t0;
                 vstats.presented++;
+                if (!native_frame) vstats.file_frames++;
                 vstats.present_us += took;
                 if (took > vstats.present_max_us) vstats.present_max_us = took;
             }
@@ -1121,12 +1186,15 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     __atomic_add_fetch(&shared_canvas->submitted, 1u, __ATOMIC_RELAXED);
                 }
             }
-            if (V0.lease < 0 && v0_lease_take() < 0) {
+            if (v0_after_submit() < 0) {
                 snprintf(failure, sizeof failure, "%s", v0_error);
                 break;
             }
             if (!viewing_reported) {
-                write_view_status("viewing", "");
+                if (V0.standalone)
+                    write_view_status("presenting", "VIDEO0 accepted a frame. Check the picture in the goggles.");
+                else
+                    write_view_status("viewing", "");
                 viewing_reported = 1;
             }
             start->tune_sent = 0;
@@ -1182,6 +1250,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         fprintf(stderr, "Stock radio recovery failed. See rk_analogd.log.\n");
         if (!*failure) snprintf(failure, sizeof failure, "RX111  Stock radio recovery failed.");
     }
+    stock_ui_restore();
     (void)stop_requested(); /* consume any trailing stop.req before freeing view.lock */
     close_shared_canvas();
     write_view_status(*failure ? "error" : "stopped", failure);
@@ -1368,6 +1437,7 @@ int main(int argc, char **argv)
             rc = -1;
         }
     }
+    stock_ui_restore();
     tg_ui_close(ui);
     close_shared_canvas();
     close(lock_fd);

@@ -18,6 +18,7 @@
 #ifndef RK_CP_PIPE_H
 #define RK_CP_PIPE_H
 #include <stdint.h>
+#include <rk_cp_gen.h>
 #include "rk_cp_fusion.h"
 #include "quad.h"
 

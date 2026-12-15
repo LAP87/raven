@@ -1,7 +1,13 @@
-"""Build the Sparrow2 images for QuadFusion on Goggles 3 fw 01.00.1600 (profile g3_1600).
+"""Build the Sparrow2 images for QuadFusion (default profile g3_1600, Goggles 3 fw 01.00.1600).
 
-    python -m raven_analog.s2build hook        build/rk_s2_hook_g3_1600_fm_quad.bin (AP hook)
-    python -m raven_analog.s2build cp-fusion   build/rk_cp_fusion_g3_1600.bin (CP image)
+    python -m raven_analog.s2build hook                 build/rk_s2_hook_g3_1600_fm_quad.bin (AP hook)
+    python -m raven_analog.s2build cp-fusion            build/rk_cp_fusion_g3_1600.bin (CP image)
+    python -m raven_analog.s2build cp-fusion --profile n3_0900   build/rk_cp_fusion_n3_0900.bin
+
+Both images take their addresses from s2/profiles/<id>.json (see raven_analog.profiles): the hook
+gets profile_gen.h (AP symbols) and rk_cp_gen.h (CP constants), the CP image gets rk_cp_gen.h and
+the linker script rk_cp_fusion.ld (ITCM window, stack page), all generated into the build
+directory.
 
 Toolchain: $CC (clang + lld), else clang on PATH, else Zig from pip (`pip install ziglang`), so
 a plain Windows/Linux/macOS Python is enough. The ELF -> .bin step and the checks are done here
@@ -27,7 +33,6 @@ BUILD = ROOT / "build"
 PROFILE = "g3_1600"
 HOOK_ITCM = (0x00051000, 24 * 1024)    # rk_s2_hook.ld HOOK_ITCM
 ENTRY = 0x00051000                     # rk_omc_hook, the address bringup writes (| 1) into the slot
-CP_ITCM = (0x6e500, 0x1b00)            # rk_cp_fusion.ld ITCM, entry rk_cp_idle
 # the release hook: QuadFusion on the CP, shared USB scratch, TX pool, fast gain
 HOOK_DEFINES = ["RK_QUAD_IQ8X4", "RK_G3_SHARED_SCRATCH", "RK_USB_TX_POOL", "RK_NO_LEGACY_STREAMS",
                 "RK_FAST_GAIN", "RK_CP_FUSION"]
@@ -80,15 +85,19 @@ class Elf:
 
 # ---- build --------------------------------------------------------------------------------------
 
-def build(verbose: bool = True, out: Path | None = None, defines: list[str] | None = None) -> Path:
-    """The AP hook. defines: extra -D flags on top of HOOK_DEFINES (tests)."""
-    prof = profiles.load(PROFILE)
+def build(profile: str | None = None, verbose: bool = True, out: Path | None = None,
+          defines: list[str] | None = None) -> Path:
+    """The AP hook. profile: s2/profiles/<id>.json (default g3_1600).
+    defines: extra -D flags on top of HOOK_DEFINES (tests)."""
+    prof = profiles.load(profile or PROFILE)
     BUILD.mkdir(parents=True, exist_ok=True)
     cc, target = toolchain()
     flags = HOOK_DEFINES + [d for d in defines or [] if d.split("=")[0] not in HOOK_DEFINES]
     with tempfile.TemporaryDirectory(prefix="rk_s2_") as tmp:
         t = Path(tmp)
         (t / "profile_gen.h").write_text(prof.header(), newline="\n")
+        (t / "rk_ring_gen.h").write_text(prof.ring_header(), newline="\n")
+        (t / "rk_cp_gen.h").write_text(prof.cp_header(), newline="\n")
         (t / "demod_gen.h").write_text(f'#include "{(QUAD / "demod.c").as_posix()}"\n', newline="\n")
         angle = t / "quad_angle.c"
         with angle.open("w") as generated:
@@ -119,30 +128,42 @@ def build(verbose: bool = True, out: Path | None = None, defines: list[str] | No
     if errors:
         raise SystemExit("build rejected:\n  " + "\n  ".join(errors))
 
-    out = out or BUILD / f"rk_s2_hook_{PROFILE}_fm_quad.bin"
+    out = out or BUILD / f"rk_s2_hook_{prof.id}_fm_quad.bin"
     out.write_bytes(binary)
     out.with_suffix(".elf").write_bytes(elf_bytes)
-    print(f"built {out} ({len(binary)} B of {HOOK_ITCM[1]}, entry 0x{ENTRY:x}, profile {PROFILE})")
+    print(f"built {out} ({len(binary)} B of {HOOK_ITCM[1]}, entry 0x{ENTRY:x}, profile {prof.id})")
     return out
 
 
-def build_cp_fusion() -> Path:
-    """The CP image (QuadFusion's combining). The loader owns mailbox initialization before CP boot."""
+def build_cp_fusion(profile: str | None = None, out: Path | None = None) -> Path:
+    """The CP image (QuadFusion's combining). The loader owns mailbox initialization before CP boot.
+    The ITCM window, entry and stack page come from the profile (rk_cp_fusion.ld, rk_cp_gen.h)."""
+    prof = profiles.load(profile or PROFILE)
+    entry = prof.cp("entry")
+    itcm_length = prof.cp("itcm_length")
     BUILD.mkdir(parents=True, exist_ok=True)
     cc, target = toolchain()
-    out = BUILD / f"rk_cp_fusion_{PROFILE}.bin"
+    out = out or BUILD / f"rk_cp_fusion_{prof.id}.bin"
     elf_path = out.with_suffix(".elf")
-    subprocess.run([*cc, *target, "-mthumb", "-Os", "-ffreestanding", "-fno-builtin",
-                    "-nostdlib", "-Wall", "-Wextra", "-DRK_QUAD_FUSION_ONLY", f"-I{S2}", f"-I{QUAD}",
-                    "-T", str(S2 / "rk_cp_fusion.ld"), "-Wl,-e,rk_cp_idle", "-o", str(elf_path),
-                    str(S2 / "rk_cp_fusion.c"), str(QUAD / "quad.c"), str(QUAD / "quad_fm.S")],
-                   check=True)
+    with tempfile.TemporaryDirectory(prefix="rk_cp_") as tmp:
+        t = Path(tmp)
+        (t / "rk_cp_gen.h").write_text(prof.cp_header(), newline="\n")
+        (t / "rk_cp_fusion.ld").write_text(prof.cp_linker_script(), newline="\n")
+        subprocess.run([*cc, *target, "-mthumb", "-Os", "-ffreestanding", "-fno-builtin",
+                        "-nostdlib", "-Wall", "-Wextra", "-DRK_QUAD_FUSION_ONLY",
+                        f"-I{t}", f"-I{S2}", f"-I{QUAD}",
+                        "-T", str(t / "rk_cp_fusion.ld"), "-Wl,-e,rk_cp_idle",
+                        "-o", str(elf_path),
+                        str(S2 / "rk_cp_fusion.c"), str(QUAD / "quad.c"), str(QUAD / "quad_fm.S")],
+                       check=True)
     elf = Elf(elf_path.read_bytes())
     binary = elf.binary()
-    if elf.entry & ~1 != CP_ITCM[0] or elf.section_size(".data") or len(binary) > CP_ITCM[1]:
-        raise SystemExit("CP image rejected: entry, writable data or ITCM size")
+    if (elf.entry & ~1 != entry or elf.section_size(".data") or len(binary) > itcm_length):
+        raise SystemExit(f"CP image rejected: entry 0x{elf.entry & ~1:x} (want 0x{entry:x}), "
+                         f".data {elf.section_size('.data')} B, image {len(binary)} B "
+                         f"(window 0x{itcm_length:x})")
     out.write_bytes(binary)
-    print(f"built {out} ({len(binary)} B of {CP_ITCM[1]})")
+    print(f"built {out} ({len(binary)} B of {itcm_length}, entry 0x{entry:x}, profile {prof.id})")
     return out
 
 
@@ -151,11 +172,14 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="raven_analog.s2build", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("what", choices=["hook", "cp-fusion"])
+    ap.add_argument("--profile", default=PROFILE,
+                    help=f"s2/profiles/<id>.json (default {PROFILE})")
+    ap.add_argument("-o", "--out", type=Path, help="output .bin (default build/<name>.bin)")
     a = ap.parse_args(argv)
     if a.what == "hook":
-        build()
+        build(profile=a.profile, out=a.out)
     else:
-        build_cp_fusion()
+        build_cp_fusion(profile=a.profile, out=a.out)
     return 0
 
 

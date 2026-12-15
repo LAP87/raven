@@ -3,19 +3,17 @@
 #define RK_CP_FUSION_H
 #include <stdint.h>
 
-/* G3 1600 CP RAM map. See NOTICE for the hardware reference.
- * The mailbox and output stay outside Raven's AP BSS and USB pool. */
-#define RK_CP_ENTRY 0x0006e500u
-#define RK_CP_GLOBAL_ENTRY 0x7006e500u
-#define RK_CP_IDLE_GLOBAL 0x70004118u
-#define RK_CP_IDLE_STOCK 0xe7fdbf30u
-#define RK_CP_IDLE_BRANCH 0xb9f2f06au
-#define RK_CP_IDLE_PARK 0xe7fde7feu   /* 0x4118 `b .`, 0x411a stock `b 0x4118`: the CP parks on 0x4118 */
+/* The CP's per-firmware constants (image window/entry, the stock idle park it branches from,
+ * mailbox/output/diag/stack pages, DMA ring window, MPU 13/14/15) come from the profile:
+ * s2/rk_cp_gen.h is generated from s2/profiles/<id>.json (g3_1600 by default). s2build.py
+ * writes the profile's own rk_cp_gen.h into the build directory and puts it first on the
+ * include path, so `cp-fusion --profile n3_0900` compiles against N3 0900. See NOTICE for the
+ * hardware reference. The mailbox and output stay outside Raven's AP BSS and USB pool. */
+#include <rk_cp_gen.h>
+
 #define RK_CP_READY 0x52434631u
-#define RK_CP_MAILBOX 0x611ff000u
 /* bench counters in the mailbox page, past the job (rk_analogd cp-status reads 32 words):
  * AP side [0..7], written by the hook; CP side [8..11], written by the CP */
-#define RK_CP_DIAG 0x611ff040u
 enum {
     RK_CP_D_NOT_READY, RK_CP_D_PUSH_TIMEOUT, RK_CP_D_JOB_ERROR, RK_CP_D_DRAIN_TIMEOUT,
     RK_CP_D_OVERRUN, RK_CP_D_DMA_TIMEOUT, RK_CP_D_WAIT_MAX, RK_CP_D_JOBS,
@@ -26,9 +24,7 @@ enum {
     RK_CP_D_N
 };
 /* bench: the CP's stock MPU map, 36 words (rk_cp_fusion.c cp_dump_mpu) */
-#define RK_CP_MPU_DUMP 0x611ff100u
 enum { RK_CP_MPU_DUMP_WORDS = 36 };
-#define RK_CP_OUTPUT 0x611f0000u
 
 struct rk_cp_job {
     uint32_t ready;

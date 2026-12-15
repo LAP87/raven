@@ -30,13 +30,16 @@
 #define DSB_ISB() __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory")
 #endif
 
-#define RK_QUIET_RING_BASE  0x732f0000u
+#include "rk_ring_gen.h"   /* RK_RING_BASE/LEN, RK_OUT_BASE/LEN from the profile */
+
+#define RK_QUIET_RING_BASE  RK_RING_BASE
 #define RK_SUBFRAME_BYTES   122880u
-#define RK_QUIET_RING_LEN   (6u * RK_SUBFRAME_BYTES) /* 737280 B = 0xb4000 */
-#define RK_OUT_CACHED_BASE  0x733a4000u
-#define RK_OUT_BYTES        65536u
+#define RK_QUIET_RING_LEN   RK_RING_LEN
+#define RK_OUT_CACHED_BASE  RK_OUT_BASE
+#define RK_OUT_BYTES        RK_OUT_LEN
 _Static_assert(RK_QUIET_RING_BASE + RK_QUIET_RING_LEN == RK_OUT_CACHED_BASE,
                "IQ DMA stops before the USB output window");
+_Static_assert((RK_QUIET_RING_LEN % RK_SUBFRAME_BYTES) == 0u, "ring is whole subframes");
 _Static_assert(RK_OUT_CACHED_BASE + RK_OUT_BYTES <= 0x733c0000u, "inside the quiet window and MPU R13");
 
 #define RK_MPU_RNR          0xe000ed98u

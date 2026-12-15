@@ -52,16 +52,37 @@ python -m raven_analog.standalone gen       # contract/*.json -> runtime/sdk/tg_
 python -m raven_analog.standalone build     # needs the Android NDK and `pip install ziglang`
 ```
 
-Output in `build/`:
+Two profiles: `g3_1600` (G3 01.00.1600, the default) and `n3_0900` (N3 01.00.0900, its
+only firmware). Pass `--profile`. A profile whose firmware is `supported` or `bringup` in
+`contract/firmware.json` is packaged into an installable standalone zip. **G3 is
+`supported`; N3 0900 is `bringup`**: both build, with the receiver and the on-goggles loader
+(`tinkerglass/twotoz_analog/sparrow_load.h`) both driven from the profile. The two packages
+install by different routes, because the N3's SELinux policy is far stricter (see
+`docs/N3-PORT.md`):
 
-- `raven-<version>-<git>-standalone.zip`: `index` plus `files/<path>`, an extracted version for
+- **G3** installs a version tree under `/vendor/raven` (`tgd commit`), with boot start.
+- **N3** cannot: `/vendor` is not writable for any reachable domain, the staged `tgd` is not
+  executable, and there is no runtime SELinux-permissive toggle. So the N3 package installs
+  **nothing in `/vendor`** — the flasher runs it as a non-persistent RAM-daemon trial from
+  `/data` instead (the `ram` block in the release entry, `ram_descriptor` in
+  `host/raven_analog/standalone.py`): it launches `analog_view` straight from `/data` under the
+  root ADB shell, which loads the hook, starts `rk_analogd` and draws `VIDEO0`. No `/vendor`
+  write, no SELinux toggle, nothing to brick; a power cycle returns the goggles to stock. Boot
+  start is unavailable. The N3 bins are built with `-DRK_N3` so their IPC is the writable
+  `/data/raven/run` root (`/dev/raven-analog` is read-only there).
+
+Standalone output in `build/`, per profile `<p>` (`g3_1600` or `n3_0900`):
+
+- `raven-<version>-<git>-<p>-standalone.zip`: `index` plus `files/<path>`, an extracted version for
   `tgd commit` (the flasher uploads it as is; the device parses no JSON or zip);
-- `raven-<version>-<git>.json`: the release entry the flasher lists.
+- `raven-<version>-<git>-<p>.json`: the release entry the flasher lists.
 
 CI builds both on every push (artifact `raven-standalone`); `.github/workflows/release.yml`
 attaches them to a published GitHub release, which is where the flasher finds them.
 
 ## Install, as the flasher does it
+
+### G3 (version tree in `/vendor/raven`)
 
 1. ADB on (DUML enable), SELinux permissive (fw 01.00.1600's known addresses).
 2. Checks: firmware 01.00.1600, no tinkerglass (`/vendor/tinkerglass`) or natartos
@@ -77,3 +98,19 @@ Uninstall: `/vendor/raven/current/bin/tgd uninstall` (`--purge` also removes cha
 
 Recovery is tinkerglass': hold BACK while powering on (one stock boot), two starts that never get
 healthy pause boot start, and a firmware update stops it.
+
+### N3 (RAM-daemon trial from `/data`, no `/vendor`)
+
+Everything runs under the root ADB shell (`u:r:su:s0`); SELinux is never toggled.
+
+1. ADB on, check the firmware (01.00.0900) and that no RAM trial of ours is already running.
+2. Stage the `ram` block's `push` paths from the package (`mods/twotoz_analog/`, `lib/ui/`) onto
+   `/data/raven/ram`; `mkdir -p /data/raven/run`.
+3. `chmod 755` the staged `analog_view` and `rk_analogd`; launch
+   `TG_UI_FONTS=/data/raven/ram/lib/ui setsid /data/raven/ram/mods/twotoz_analog/bin/analog_view …`
+   detached. It loads the hook, starts `rk_analogd` and draws `VIDEO0`; its own 5D UI drives
+   scan/channel.
+4. Watch the receiver come up through its IPC (`/data/raven/run/raven-analog/analog.status`).
+
+Uninstall / leave RAM: `analog_view stop` (stock digital restored), kill the processes, then
+`rm -rf /data/raven`. A power cycle alone also returns the goggles to fully stock.

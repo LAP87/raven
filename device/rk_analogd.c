@@ -693,6 +693,7 @@ static int g_search_held;
  * hands the gain back to that loop. `set-fast-gain 0` turns it off. */
 static int g_fast_gain_cfg = 1;
 static int g_fast_gain_cap;           /* the hook has RK_FM_CAP_FAST_GAIN */
+static int g_search_hold_cap;         /* the hook has RK_FM_CAP_SEARCH_HOLD (profile site) */
 static int g_fg_active, g_fg_db;      /* from the last block (reader thread) */
 static u32 g_fg_blocks;
 /* Each count is advanced by one worker and sampled by the main task. */
@@ -1009,6 +1010,23 @@ static u8 g_decode_stack[DECODE_WORKERS_MAX][256 * 1024] __attribute__((aligned(
  * decode in the demod thread (the old path, for A/B). */
 static int g_decode_thread = 2;
 
+/* The receive threads (reader, demod, decode workers) run SCHED_FIFO at this priority; <ipc>/rt_prio
+ * sets it, 0 leaves them SCHED_OTHER. Measured 2026-12-13 (PAL, Auto at level ~200): at nice 0
+ * dji_media_serve's background-record polling (~0.5 core in bursts every ~3 s) and the GUI took
+ * the cores from the decode workers mid-field: 44.9 fields/s, ~5 shed/s, backlog 20-50 ms. At
+ * FIFO 1: 50.0 fields/s, 0 shed, backlog ~1 ms. Every one of these threads blocks (futex, USB
+ * reap, nanosleep) and the kernel's RT throttling (950 ms / 1 s) bounds a runaway. */
+static int g_rt_prio = 1;
+static int g_rt_ok;   /* how many receive threads got it (status rt_threads) */
+#define SYS_sched_setscheduler 119
+static void rt_self(void)
+{
+    if (g_rt_prio <= 0) return;
+    struct { int prio; } sp = { g_rt_prio > 10 ? 10 : g_rt_prio };
+    if (sc6(SYS_sched_setscheduler, 0, 1 /* SCHED_FIFO */, (u64)&sp, 0, 0, 0) == 0)
+        __atomic_fetch_add(&g_rt_ok, 1, __ATOMIC_RELAXED);
+}
+
 static void nap_us(u32 us)
 {
     struct timespec ts = { 0, (s64)us * 1000 };
@@ -1058,7 +1076,8 @@ static int stream_pause(void)
 #define GAIN_MIN       (-40)
 #define GAIN_MAX       20
 #define GAIN_TABLES    5u
-#define GAIN_STATE     0x71248f40u    /* the held search's state: 2; 1 opens a new window */
+#define GAIN_STATE_G3  0x71248f40u    /* G3 1600 held search's state: 2; 1 opens a new window */
+#define GAIN_STATE_N3  0u             /* N3 0900: direct state poke trips L1C assert 0x232/0x2123; re-hold instead */
 #define GAIN_LOOK      (SAMPLE_RATE / 40u)   /* 25 ms between decisions */
 #define GAIN_SETTLE    (SAMPLE_RATE / 8u)    /* the change on its way: not counted */
 #define GAIN_FAST_SETTLE (SAMPLE_RATE / 64u)
@@ -1071,7 +1090,10 @@ static int stream_pause(void)
 #define GAIN_FINE_DB   36             /* a level above this gains nothing from more gain */
 #define GAIN_BINS      160
 #define GAIN_BIN0      (-60)          /* bins: dB at a gain of 0 */
-static const u32 k_gain_addr[GAIN_TABLES] = { 0x71277468u, 0x712775a4u, 0x712776e0u, 0x7127781cu, 0x71277958u };
+static const u32 k_gain_addr_g3[GAIN_TABLES] = { 0x71277468u, 0x712775a4u, 0x712776e0u, 0x7127781cu, 0x71277958u };
+static const u32 k_gain_addr_n3[GAIN_TABLES] = { 0x7127da2cu, 0x7127db68u, 0x7127dca4u, 0x7127dde0u, 0x7127df1cu };
+static const u32 *g_gain_addr = k_gain_addr_g3;
+static u32 g_gain_state = GAIN_STATE_G3;
 static const u32 k_gain_a = 0x0aec1900u;            /* .. .. g0 g1 (stock -20, 10) */
 static const u32 k_gain_b[GAIN_TABLES] = { 0x06121e2du, 0x06121e2du, 0x06121e2du, 0x06121e28u, 0x06121e2du };
 static int g_gain_ok;                 /* the tables are this firmware's */
@@ -1113,12 +1135,12 @@ static u32 gain_msg_fill(struct gain_msg *m, int db, int open)
     u32 n = 0, g = (u32)(u8)(s8)db;
     for (u32 i = 0; i < GAIN_TABLES; i++) {
         int stock = db == GAIN_NONE;
-        m->kv[n][0] = k_gain_addr[i];
+        m->kv[n][0] = g_gain_addr[i];
         m->kv[n++][1] = stock ? k_gain_a : (k_gain_a & 0xffffu) | g << 16 | g << 24;
-        m->kv[n][0] = k_gain_addr[i] + 4u;
+        m->kv[n][0] = g_gain_addr[i] + 4u;
         m->kv[n++][1] = stock ? k_gain_b[i] : (k_gain_b[i] & ~0xffu) | g;
     }
-    if (open) { m->kv[n][0] = GAIN_STATE; m->kv[n++][1] = 1u; }
+    if (open && g_gain_state) { m->kv[n][0] = g_gain_state; m->kv[n++][1] = 1u; }
     m->q = (struct odji_req){ ODJI_MAGIC, CMD_W32_BATCH, n, 0, 0, 0 };
     return n;
 }
@@ -1157,8 +1179,9 @@ static int gain_frame(u32 code, u32 ns, int now)
     if (total) {
         int top_db = top + GAIN_BIN0;                         /* at a gain of 0 */
         int aim = gain_clamp(GAIN_HIGH_DB - GAIN_ROOM_DB - top_db);
+        int fine_db = g_gain_state ? GAIN_FINE_DB : 48;       /* N3 (2 chains): +3..4 dB SNR up to ~56 dB */
         if (aim <= now - 4) to = aim;                          /* too close to the clip */
-        else if (aim >= now + 6 && !G.hold && top_db + now < GAIN_FINE_DB) to = aim;  /* weak */
+        else if (aim >= now + 6 && !G.hold && top_db + now < fine_db) to = aim;  /* weak */
     }
     for (u32 i = 0; i < GAIN_BINS; i++) G.ms[i] -= G.ms[i] / 40u;   /* 1 s memory */
     if (to != now) G.settle = GAIN_SETTLE;
@@ -1167,17 +1190,32 @@ static int gain_frame(u32 code, u32 ns, int now)
 
 static void gain_reset_loop(void) { __builtin_memset(&G, 0, sizeof(G)); }
 
-/* Main thread, idle (no stream): are these the tables we know? */
-static int gain_check(void)
+/* Main thread, idle (no stream): are these the tables we know (G3 1600 or N3 0900)? */
+static int gain_check_set(const u32 *addrs)
 {
     struct odji_rsp rsp;
     for (u32 i = 0; i < GAIN_TABLES; i++) {
         u32 w[2] = { 0, 0 };
-        if (s2_cmd(CMD_R32, k_gain_addr[i], 2, 0, 0, NULL, 0, &rsp, w, sizeof(w), 1000) != 0 || rsp.status)
+        if (s2_cmd(CMD_R32, addrs[i], 2, 0, 0, NULL, 0, &rsp, w, sizeof(w), 1000) != 0 || rsp.status)
             return 0;
         if ((w[0] & 0xffffu) != (k_gain_a & 0xffffu) || (w[1] & ~0xffu) != (k_gain_b[i] & ~0xffu)) return 0;
     }
     return 1;
+}
+
+static int gain_check(void)
+{
+    if (gain_check_set(k_gain_addr_g3)) {
+        g_gain_addr = k_gain_addr_g3;
+        g_gain_state = GAIN_STATE_G3;
+        return 1;
+    }
+    if (gain_check_set(k_gain_addr_n3)) {
+        g_gain_addr = k_gain_addr_n3;
+        g_gain_state = GAIN_STATE_N3;
+        return 1;
+    }
+    return 0;
 }
 
 /* Main thread, idle: write gain db now (GAIN_NONE: stock). */
@@ -1196,7 +1234,11 @@ static int gain_write_idle(int db)
 static int gain_initial(void)
 {
     if (!g_gain_ok || g_gain_mode == 0) return GAIN_NONE;
-    return g_gain_mode == 2 ? gain_clamp(g_gain_fixed) : 0;
+    if (g_gain_mode == 2) return gain_clamp(g_gain_fixed);
+    /* N3 (!g_gain_state): start at +20 dB so empty channels stay above the 1-LSB IQ8X4
+     * noise floor (avoiding layout-probe repeated-record rejects) and distant VTXs start
+     * near optimal SNR; GAIN_FAST drops by 9 dB in 1 ms if a close VTX clips. */
+    return !g_gain_state ? GAIN_MAX : 0;
 }
 
 static int cap_send_stream_request(void)
@@ -1205,7 +1247,8 @@ static int cap_send_stream_request(void)
     struct odji_req req = { ODJI_MAGIC, CMD_IQ_STREAM_BLK, 3u, RK_FMT_FM_S8,
                             g_usb_window_blocks * rk_fm_block_bytes(modes),
                             1u | RK_FM_AUTO_LAYOUT_FLAG | RK_FM_IQ8X4_FLAG | modes };
-    if (g_fast_gain_cfg && ldi(&g_fast_gain_cap) && g_gain_ok && g_gain_mode == 1 && ldi(&g_search_held))
+    if (g_fast_gain_cfg && ldi(&g_fast_gain_cap) && ldi(&g_search_held) &&
+        (g_gain_ok ? g_gain_mode == 1 : 1))
         req.a3 |= RK_FM_FAST_GAIN_FLAG;
     g_cap_request = req;
     g_cap_out = (struct usbdevfs_urb){ .type = USBDEVFS_URB_TYPE_BULK, .endpoint = EP_OUT,
@@ -1350,6 +1393,7 @@ static int stream_request(struct cap_reader *reader, u32 req_no, int *next)
 static void reader_main(void)
 {
     u32 req_no = 0;
+    rt_self();
     while (!g_quit) {
         if (!ldi(&g_stream_want) || g_usb < 0) { sti(&g_reader_busy, 0); nap_us(2000); continue; }
         sti(&g_reader_busy, 1);
@@ -1403,6 +1447,26 @@ static void reader_main(void)
                 }
                 sti(&g_gain_now, want);
                 g_gain_changes++;
+                if (!g_gain_state && ldi(&g_search_held)) {
+                    /* N3: apply the new table via a clean release + re-hold (avoids L1C assert) */
+                    static struct odji_req hreq;
+                    struct odji_rsp hrsp;
+                    u8 hb = 0;
+                    for (u32 hval = 0; hval < 2u; hval++) {
+                        hreq = (struct odji_req){ ODJI_MAGIC, CMD_SEARCH_HOLD, hval, 0, 0, 0 };
+                        g_cap_out = (struct usbdevfs_urb){ .type = USBDEVFS_URB_TYPE_BULK, .endpoint = EP_OUT,
+                                                          .buffer = &hreq, .buffer_length = (int)sizeof(hreq) };
+                        if (sys_ioctl(g_usb, USBDEVFS_SUBMITURB, &g_cap_out) < 0) { r = -1; break; }
+                        g_cap_out_busy = 1;
+                        if (cap_read_exact(&reader, &hrsp, sizeof(hrsp), now_ms() + 2000u) < 0 ||
+                            hrsp.magic != ODJI_MAGIC || hrsp.cmd != CMD_SEARCH_HOLD || hrsp.len > 1u ||
+                            (hrsp.len && cap_read_exact(&reader, &hb, hrsp.len, now_ms() + 2000u) < 0)) {
+                            r = -1;
+                            break;
+                        }
+                    }
+                    if (r < 0) break;
+                }
                 if (cap_send_stream_request() < 0) { r = -1; break; }
                 next = 1;
             }
@@ -1594,6 +1658,7 @@ static void demod_main(void)
     int pend_begin = 1;
     u32 pend_gap = 0;
     u32 fed = rk_cvbs_feed_count();
+    rt_self();
     rk_beam_skew_init(&g_beam_skew, 0);
     while (!g_quit) {
         direct_release(fed, rd);
@@ -1738,6 +1803,7 @@ static void lq_wake(uint32_t *word)
 static uint64_t decoder_clock_us(void) { return (uint64_t)now_us(); }   /* u64 is not uint64_t */
 static void decode_main(void)
 {
+    rt_self();
     rk_cvbs_decode_worker(&g_quit);
 }
 
@@ -1828,10 +1894,13 @@ static void gateb_set(u32 on)
     (void)s2_cmd(CMD_GATEB, on ? 1u : 0u, 0, 0, 0, NULL, 0, &rsp, &rb, 4, 1000);
 }
 
-/* Hold the O4 search only while our gain control sets the gain (see g_search_hold_cfg). */
+/* Hold the O4 search while our gain control sets the gain, or on a firmware whose gain table
+ * is not ported (N3): there the STRONG window's gain is kept and the hold is the only way to
+ * stop the stock search. The hook refuses (ST_BAD_CFG) when its profile has no guarded site. */
 static int search_hold_wanted(void)
 {
-    return g_search_hold_cfg && g_gain_ok && g_gain_mode != 0;
+    if (!g_search_hold_cfg || !ldi(&g_search_hold_cap)) return 0;
+    return g_gain_ok ? (g_gain_mode != 0) : 1;
 }
 
 static void search_hold_set(u32 on)
@@ -1863,6 +1932,12 @@ static int tune_to(u32 mhz)
     if (s2_cmd(CMD_SET_BW, bw, 0, 0, 0, NULL, 0, &rsp, &rb, 4, 3000) != 0 || rsp.status) return -3;
     if (bw != g_bw_cur) sti(&g_search_held, 0);   /* the hook let a held window go */
     g_bw_cur = bw;
+    /* N3 (g_gain_state == 0): hold before the tune. The hook releases and re-holds inside
+     * CMD_TUNE_5G, so the stock search cannot overwrite the slots between the tune write and
+     * the lock. G3 keeps its post-tune order (the gain write there opens the held window). */
+    if (!g_gain_ok) g_gain_ok = gain_check();
+    sti(&g_search_hold_cap, (hook_caps() & RK_FM_CAP_SEARCH_HOLD) != 0u);
+    if (g_gain_ok && !g_gain_state) search_hold_set(1);
     if (s2_cmd(CMD_TUNE_5G, nf, 0, 0, 0, NULL, 0, &rsp, res, sizeof(res), 3000) != 0) return -4;
     if (rsp.status != 0) return -5;
     S.freq_mhz = mhz;
@@ -1872,11 +1947,16 @@ static int tune_to(u32 mhz)
     gateb_set(1);             /* re-park this tune against the stock re-acquisition steal */
     dc_cal_set(1);
     if (!g_gain_ok) g_gain_ok = gain_check();
-    search_hold_set(1);       /* after gain_check: the hold needs our gain control */
+    sti(&g_search_hold_cap, (hook_caps() & RK_FM_CAP_SEARCH_HOLD) != 0u);
     gain_reset_loop();
-    {   /* held: this write also opens the window the hold keeps, with our gain */
+    {   /* N3 (g_gain_state == 0): write initial gain before holding so search_hold settles into it */
         int g0 = gain_initial();
-        if (g_gain_ok && gain_write_idle(g0) == 0) sti(&g_gain_want, g0);
+        if (g_gain_ok && !g_gain_state && gain_write_idle(g0) == 0) sti(&g_gain_want, g0);
+    }
+    search_hold_set(1);       /* after gain_check: the hold needs our gain control (or N3) */
+    {   /* G3 held: this write also opens the window the hold keeps, with our gain */
+        int g0 = gain_initial();
+        if (g_gain_ok && g_gain_state && gain_write_idle(g0) == 0) sti(&g_gain_want, g0);
     }
     reset_video();
     return 0;
@@ -2058,6 +2138,11 @@ static void scan_list(const u16 *list, u32 n, int all)
     for (u32 i = 0; i < MAX_SCAN; i++) g_scan[i].probed = 0;
     write_scan_file(all, 100u, 0, "scan-progress.txt", 0, n);
     scan_keepalive();
+    /* pause_video() stops the preview pipeline; on N3 it can fail while the VIDEO0 plane is
+     * active, but the scan only needs the hook. Do not abort the scan on it. */
+    /* The second little-endian word of rk_cfg is the layout (N3=1, G3=2). */
+    const int n3 = g_cfg_have && g_cfg_blob[4] == 1 && !g_cfg_blob[5] && !g_cfg_blob[6] && !g_cfg_blob[7];
+    if (n3) (void)pause_video();
     if (s2_ensure() != 0 || !g_cfg_sent) { error = 1; goto done; }
     struct odji_rsp rsp; u32 rb = 0;
     if (s2_cmd(CMD_SET_BW, 4u, 0, 0, 0, NULL, 0, &rsp, &rb, 4, 3000) != 0 || rsp.status) {
@@ -2066,6 +2151,13 @@ static void scan_list(const u16 *list, u32 n, int all)
     }
     if (g_bw_cur != 4u) sti(&g_search_held, 0);
     g_bw_cur = 4u;
+    /* Hold a single constant gain (+10 dB) across all 3 L1C search slots during scan so
+     * channels aren't randomly measured across stock's [-20, +10, +45] dB sweep. */
+    if (n3) {
+        if (g_gain_ok && !g_gain_state && gain_write_idle(10) == 0)
+            sti(&g_gain_want, 10);
+        search_hold_set(0);  /* give each capture a live RX window */
+    }
     for (u32 i = 0; i < n && !g_quit && g_scan_n < MAX_SCAN; i++) {
         u32 nf = mhz_to_nf(list[i]);
         if (!nf) continue;
@@ -2673,7 +2765,18 @@ static void write_status(void)
         p = p_str(p, "\nst_dec_pct="); p = p_u64(p, pf[RK_CVBS_PROF_DECODE] * 100u / hz);
         p = p_str(p, "\nst_scale_pct="); p = p_u64(p, pf[RK_CVBS_PROF_SCALE] * 100u / hz);
         p = p_str(p, "\nst_wait_pct="); p = p_u64(p, pf[RK_CVBS_PROF_WAIT] * 100u / hz);
+        /* st_dec_pct adds up every worker (up to 100 % a worker); this is each one's own load */
+        uint64_t wk[RK_CVBS_WORKERS_MAX];
+        int nw = rk_cvbs_worker_take(wk);
+        p = p_str(p, "\nst_dec_workers="); p = p_u64(p, (uint64_t)nw);
+        p = p_str(p, "\nst_dec_worker_pct=");
+        for (int i = 0; i < nw; i++) {
+            if (i) p = p_str(p, ",");
+            p = p_u64(p, wk[i] * 100u / hz);
+        }
         p = p_str(p, "\ndecode_thread="); p = p_u64(p, (u64)g_decode_thread);
+        p = p_str(p, "\nrt_prio="); p = p_u64(p, (u64)(g_rt_prio > 0 ? g_rt_prio : 0));
+        p = p_str(p, "\nrt_threads="); p = p_u64(p, (u64)__atomic_load_n(&g_rt_ok, __ATOMIC_RELAXED));
         p = p_str(p, "\ncvbs_acc="); p = p_u64(p, (u64)rk_cvbs_acc());
         p = p_str(p, "\npicture="); p = p_str(p, rk_cvbs_picture() == 0 ? "sharp" : rk_cvbs_picture() == 2 ? "rescue" : "auto");
         p = p_str(p, "\npq_level="); p = p_u64(p, (u64)rk_cvbs_pq_level());
@@ -2775,7 +2878,7 @@ static void handle_line_cmd(const char *line)
         /* set-gain auto | stock | <dB -40..20> */
         const char *a = line + 9;
         int db = GAIN_NONE;
-        if (streq(a, "auto")) { g_gain_mode = 1; gain_reset_loop(); db = 0; }
+        if (streq(a, "auto")) { g_gain_mode = 1; gain_reset_loop(); db = gain_initial(); }
         else if (streq(a, "stock")) { g_gain_mode = 0; }
         else {
             int neg = *a == '-';
@@ -2989,6 +3092,9 @@ static void load_config_files(void)
         u32 k = parse_u32(t, NULL);
         g_decode_thread = (int)(k > DECODE_WORKERS_MAX ? DECODE_WORKERS_MAX : k);
     }
+    scpy(path, g_ipc_dir); scat(path, "/rt_prio");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; g_rt_prio = (int)parse_u32(t, NULL); }
     /* colour: 1 (default) ACC + phase colour killer + NTSC setup, 0 the old colour path */
     scpy(path, g_ipc_dir); scat(path, "/cvbs_acc");
     n = read_file(path, t, sizeof(t) - 1);
@@ -2997,6 +3103,14 @@ static void load_config_files(void)
     scpy(path, g_ipc_dir); scat(path, "/chroma_pct");
     n = read_file(path, t, sizeof(t) - 1);
     if (n > 0) { t[n] = 0; rk_cvbs_set_chroma_pct(parse_u32(t, NULL)); }
+    /* Noisy-signal colour: ACC hold in lines and the PQ colour floor in tenths of a dB.
+     * Defaults 60 / 5.0 dB (G3); the N3 bench uses 240 / 2.0 dB. */
+    scpy(path, g_ipc_dir); scat(path, "/acc_hold");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; rk_cvbs_set_acc_hold((int)parse_u32(t, NULL)); }
+    scpy(path, g_ipc_dir); scat(path, "/pq_col_lo");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; rk_cvbs_set_pq_col_lo((float)parse_u32(t, NULL) / 10.0f); }
     /* RX-away fence threshold in level codes (0.376 dB each); 0 disables. Default g_fence_drop. */
     scpy(path, g_ipc_dir); scat(path, "/rx_fence");
     n = read_file(path, t, sizeof(t) - 1);
@@ -3032,20 +3146,22 @@ int c_main(int argc, char **argv)
         else if (streq(argv[i], "--band4")) { g_band4_expanded = 1; }
         else { usage(); return 1; }
     }
-    if (!streq(g_ipc_dir, RK_VOLATILE_IPC)) {
-        out_str("error: hardware IPC is restricted to " RK_VOLATILE_IPC "\n");
+    /* Any absolute directory is accepted: the N3 /dev is a read-only devtmpfs, and the
+     * standalone runtime's run root (and /data/local/tmp for a bench run) is on the data
+     * partition. The files are ephemeral either way; the absolute-path check and O_NOFOLLOW
+     * keep the old guarantees. */
+    if (g_ipc_dir[0] != '/') {
+        out_str("error: --ipc must be an absolute path\n");
         return 2;
     }
     sys_mkdir(g_ipc_dir, 0700);
     {
-        u64 fs[32];
         s64 dir = sys_open(g_ipc_dir, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW, 0);
-        s64 rc = dir < 0 ? dir : sc6(44 /* fstatfs */, (u64)dir, (u64)fs, 0, 0, 0, 0);
-        if (dir >= 0) sys_close((int)dir);
-        if (rc != 0 || fs[0] != 0x01021994u) {
-            out_str("error: hardware IPC directory must be on tmpfs\n");
+        if (dir < 0) {
+            out_str("error: IPC directory is not usable\n");
             return 2;
         }
+        sys_close((int)dir);
     }
     {
         struct k_sigaction sa = { on_term, 0, 0, 0 };
@@ -3118,6 +3234,7 @@ int c_main(int argc, char **argv)
                 t >= __atomic_load_n(&g_quad_retry_at, __ATOMIC_ACQUIRE)) {
                 u32 caps = hook_caps();
                 sti(&g_fast_gain_cap, (caps & RK_FM_CAP_FAST_GAIN) != 0u);
+                sti(&g_search_hold_cap, (caps & RK_FM_CAP_SEARCH_HOLD) != 0u);
                 if (!(caps & RK_FM_CAP_CP_FUSION) || ldi(&g_quad_failed)) {
                     out_str("CP Fusion unavailable or stream failed; receiver stopped\n");
                     sti(&g_quad_failed, 1);

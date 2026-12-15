@@ -796,8 +796,9 @@ static void *worker(void *arg) {
 
         int alpha = lease_read();               /* -1: no lease */
         int held = alpha >= 0;
-        /* ui_busy, for the lease's app: does a key it claims belong to the UI's menu now? */
-        int busy = held && __atomic_load_n(&g_ui_busy, __ATOMIC_RELAXED);
+        /* ui_busy, for the lease's app: does a key it claims belong to the UI's menu now?
+         * Only while the GUI is visible (alpha > 0); hidden dialogs/screensavers must not steal keys. */
+        int busy = held && alpha > 0 && __atomic_load_n(&g_ui_busy, __ATOMIC_RELAXED);
         if (busy != busy_published) {
             if (busy) { int fd = open(g_busy_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (fd >= 0) close(fd); }
             else unlink(g_busy_path);

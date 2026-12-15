@@ -35,6 +35,8 @@ void rk_cvbs_set_load(int behind);
 void rk_cvbs_set_acc(int on);
 int rk_cvbs_acc(void);
 void rk_cvbs_set_chroma_pct(unsigned pct);
+void rk_cvbs_set_acc_hold(int v);
+void rk_cvbs_set_pq_col_lo(float v);
 unsigned rk_cvbs_chroma_pct(void);
 /* Picture: noise-adaptive filtering (docs/PICTURE-PLAN.md). Mode 0 sharp (the old pixels, bit for
  * bit), 1 auto (the level follows the measured noise), 2 rescue (the strongest level, no colour).
@@ -140,6 +142,12 @@ enum rk_cvbs_prof_stage {
 
 /* One status reader samples work completed since its last call. Tick rate is 0 when unknown. */
 void rk_cvbs_prof_take(uint64_t out[RK_CVBS_PROF_COUNT], uint64_t *hz);
+
+/* Work per decode worker since the last call (fronts, backs, sink, field ends; not the waits for
+ * a turn or for lines), in the same ticks. Returns the number of workers (0: the lines are decoded on
+ * the sync thread). One status reader. */
+#define RK_CVBS_WORKERS_MAX 4
+int rk_cvbs_worker_take(uint64_t out[RK_CVBS_WORKERS_MAX]);
 
 #ifdef __cplusplus
 }

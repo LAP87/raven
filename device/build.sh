@@ -10,5 +10,5 @@ FLAGS=(--target=aarch64-linux-gnu -mcpu=cortex-a53 -O2 -Wall -Wextra -fno-math-e
        -ffreestanding -fno-builtin -mno-outline-atomics -nostdlib -static -fuse-ld=lld
        -Wl,--build-id=none -Wl,-z,max-page-size=4096)
 
-"$CC" "${FLAGS[@]}" -I"$OD" -o "$OUT/rk_analogd" rk_analogd.c rk_cvbs_demod.c
+"$CC" "${FLAGS[@]}" -I"$OD" -I../s2 -o "$OUT/rk_analogd" rk_analogd.c rk_cvbs_demod.c
 echo "built $OUT/rk_analogd ($(stat -c%s "$OUT/rk_analogd") bytes)"
