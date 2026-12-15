@@ -75,3 +75,36 @@ def test_a_long_low_signal_raises_it_step_by_step_within_the_limits(fastgain):
 def test_it_never_leaves_the_table(fastgain):
     out = fastgain([171] * 20, lo=0, hi=8)
     assert out[-1][1] == 8 and all(0 <= d <= 8 for _, d in out)
+
+
+def test_real_adc_clip_probe_catches_short_burst_under_mean_lv(tmp_path):
+    """P1: real ADC peak/clip probes catch short clip bursts even when block-mean lv < RK_FG_TOP."""
+    src = tmp_path / "fg_ex.c"
+    exe = tmp_path / ("fg_ex.exe" if sys.platform == "win32" else "fg_ex")
+    src.write_text(r'''
+#include <assert.h>
+#include "rk_fast_gain.h"
+int main(void) {
+    struct rk_fastgain g;
+    rk_fastgain_init(&g, -10, 30);
+    /* Clean mid-level signal (lv=158, no clip) holds steady */
+    assert(rk_fastgain_block_ex(&g, 32736u, 158u, 0u, 900u) == 0);
+    /* Short clip burst: block mean lv=158 is below RK_FG_TOP(167), but 1 clipped probe triggers 6 dB down */
+    assert(rk_fastgain_block_ex(&g, 32736u, 158u, 1u, 1560u) == 3);
+    /* Severe clip burst (>= 3 clipped probes or peak >= 1580) triggers 12 dB down even at lv=150 */
+    assert(rk_fastgain_block_ex(&g, 32736u, 150u, 3u, 1590u) == 6);
+    assert(g.d == 9);
+    /* Low signal without clipping still steps up */
+    int moved_up = 0;
+    for (int i = 0; i < 30; i++) {
+        if (rk_fastgain_block_ex(&g, 32736u, 120u, 0u, 200u) < 0) moved_up = 1;
+    }
+    assert(moved_up == 1);
+    return 0;
+}
+''')
+    r = subprocess.run([sys.executable, "-m", "ziglang", "cc", "-O2", "-UNDEBUG", "-Wall", "-Wextra", "-Werror",
+                        f"-I{ROOT / 's2'}", "-o", str(exe), str(src)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    run = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr

@@ -1086,7 +1086,7 @@ static int stream_pause(void)
  * under the clip: a change tears a field, and a quad moving close by swings 40 dB. */
 #define GAIN_NONE      0x7fff
 #define GAIN_MIN       (-40)
-#define GAIN_MAX       20
+#define GAIN_MAX       30
 #define GAIN_TABLES    5u
 #define GAIN_STATE_G3  0x71248f40u    /* G3 1600 held search's state: 2; 1 opens a new window */
 #define GAIN_STATE_N3  0u             /* N3 0900: direct state poke trips L1C assert 0x232/0x2123; re-hold instead */
@@ -1099,7 +1099,7 @@ static int stream_pause(void)
 #define GAIN_CLIP_CODE 169u           /* ~63.5 dB: the level of a clipped carrier (171 seen) */
 #define GAIN_HIGH_DB   64             /* clipping starts above */
 #define GAIN_ROOM_DB   8              /* aim: the strongest levels this far under it */
-#define GAIN_FINE_DB   36             /* a level above this gains nothing from more gain */
+#define GAIN_FINE_DB   48             /* keep weak signals well above 8-bit quantization noise */
 #define GAIN_BINS      160
 #define GAIN_BIN0      (-60)          /* bins: dB at a gain of 0 */
 static const u32 k_gain_addr_g3[GAIN_TABLES] = { 0x71277468u, 0x712775a4u, 0x712776e0u, 0x7127781cu, 0x71277958u };
@@ -1159,18 +1159,20 @@ static u32 gain_msg_fill(struct gain_msg *m, int db, int open)
 
 static int gain_clamp(int db) { return db < GAIN_MIN ? GAIN_MIN : db > GAIN_MAX ? GAIN_MAX : db; }
 
-/* One block's level (code) for ns samples received at gain `now`: the gain to want next. */
-static int gain_frame(u32 code, u32 ns, int now)
+/* One block's level (code) and real ADC clip probe count (clip_cnt) for ns samples received
+ * at gain `now`: the gain to want next. */
+static int gain_frame(u32 code, u32 ns, int now, u32 clip_cnt)
 {
     if (now == GAIN_NONE || !ns) return now;
     if (G.hold) G.hold = G.hold > ns ? G.hold - ns : 0u;
     if (G.settle) { G.settle = G.settle > ns ? G.settle - ns : 0u; return now; }
+    int is_clip = (code >= GAIN_CLIP_CODE) || (clip_cnt >= 2u);
     int db = (int)((code * 376u + 500u) / 1000u);            /* the carrier's level, dB */
-    int b = db - now - GAIN_BIN0 + (code >= GAIN_CLIP_CODE ? 12 : 0);  /* clipped: over by an unknown amount */
+    int b = db - now - GAIN_BIN0 + (is_clip ? 12 : 0);       /* clipped: over by an unknown amount */
     b = b < 0 ? 0 : b >= GAIN_BINS ? GAIN_BINS - 1 : b;
     G.ms[b] += ns >> 4;
-    if (code >= GAIN_CLIP_CODE || code < 8u) G.out += ns;
-    if (code >= GAIN_CLIP_CODE && (G.clipped += ns) >= GAIN_FAST && now > GAIN_MIN) {
+    if (is_clip) G.out += ns;
+    if (is_clip && (G.clipped += ns) >= GAIN_FAST && now > GAIN_MIN) {
         for (u32 i = 0; i < GAIN_BINS; i++) G.ms[i] >>= 1;
         G.seen = G.out = G.clipped = 0;
         G.settle = GAIN_FAST_SETTLE;
@@ -1180,7 +1182,7 @@ static int gain_frame(u32 code, u32 ns, int now)
     }
     if ((G.seen += ns) < GAIN_LOOK) return now;
     G.clipped = 0;
-    /* nothing usable for 0.2 s: a quad switched on, or gone; what was before says nothing */
+    /* sustained clipping for 0.2 s: drop stale low-level history (weak code < 8 must keep climbing) */
     G.lost = G.out * 10u > G.seen * 9u ? G.lost + 1u : 0u;
     if (G.lost == 8u) for (u32 i = 0; i < GAIN_BINS; i++) G.ms[i] = 0;
     G.seen = G.out = 0;
@@ -1191,7 +1193,7 @@ static int gain_frame(u32 code, u32 ns, int now)
     if (total) {
         int top_db = top + GAIN_BIN0;                         /* at a gain of 0 */
         int aim = gain_clamp(GAIN_HIGH_DB - GAIN_ROOM_DB - top_db);
-        int fine_db = g_gain_state ? GAIN_FINE_DB : 48;       /* N3 (2 chains): +3..4 dB SNR up to ~56 dB */
+        int fine_db = GAIN_FINE_DB;
         if (aim <= now - 4) to = aim;                          /* too close to the clip */
         else if (aim >= now + 6 && !G.hold && top_db + now < fine_db) to = aim;  /* weak */
     }
@@ -1533,21 +1535,31 @@ static u32 g_fusion_weights;
 static void agc_block(const u32 *h)
 {
     static u32 seq;
+    static int was_fg;
     u32 info = h[7];
     st_rel(&g_fusion_weights, h[4]);
     u32 lv = (info >> 16) & 0xffu, gn = info >> 25;
     st_rel(&g_lvl, lv | (gn << 8) | ((++seq & 0xffffu) << 16));
     g_gain_level_cdb = (lv * 3760u + 500u) / 1000u;
+    u32 clip_cnt = (h[5] >> 16) & 0xffu;
     u32 fg = h[5] >> 24;
-    sti(&g_fg_active, (fg & 0x80u) != 0u);
-    if (fg & 0x80u) {             /* the hook has the gain: leave the tables alone */
+    int fg_on = (fg & 0x80u) != 0u;
+    sti(&g_fg_active, fg_on);
+    if (fg_on != was_fg) {
+        /* Clean handoff between hook Fast Gain and software-AGC: discard stale histogram bins. */
+        gain_reset_loop();
+        was_fg = fg_on;
+    }
+    if (fg_on) {                  /* the hook has the gain: leave the tables alone & cancel stale SW writes */
+        int now = ldi(&g_gain_now);
+        if (now != GAIN_NONE && ldi(&g_gain_want) != now) sti(&g_gain_want, now);
         sti(&g_fg_db, (int)(fg & 0x7fu) - 64);
         g_fg_blocks++;
         return;
     }
     int now = ldi(&g_gain_now);
     if (g_gain_mode == 1 && now != GAIN_NONE && ldi(&g_gain_want) == now) {
-        int to = gain_frame(lv, h[6], now);
+        int to = gain_frame(lv, h[6], now, clip_cnt);
         if (to != now) sti(&g_gain_want, to);
     }
 }
@@ -1766,6 +1778,9 @@ static void demod_main(void)
         u64 ab = (u64)h[2] | ((u64)h[3] << 32);
         u32 req = g_sreq[rd % SB_N], ns = h[6];
         u32 slot = rd++;
+        /* Run gain & RF telemetry on every valid radio block header, independent of video lock,
+         * IQ layout acceptance, or RX-away fencing. */
+        if (h[0] == SB_MAGIC && ns && ns <= SB_BYTES - SB_HDR) agc_block(h);
         if (h[0] != SB_MAGIC || (h[7] & 0xffu) != RK_FMT_FM_S8 || !ns || ns > SB_BYTES - SB_HDR ||
             ((h[7] >> 8) & 0xffu) != 1u) {
             /* not ours (an empty block: the hook lost its window, a gap anyway): the line in
@@ -1809,7 +1824,6 @@ static void demod_main(void)
             continue;
         }
         if (g_sig_seen < 64u) g_sig_seen++;
-        agc_block(h);
         next_abs = ab + ns;
         u64 rx_us = g_sring_rx_us[slot % SB_N];
         if (g_beam_enabled && rx_us &&

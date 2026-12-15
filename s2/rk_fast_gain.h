@@ -30,6 +30,11 @@
 #define RK_FG_HIGH_N    30000u      /* samples: 2 ms (one block at 15.36 MS/s) */
 #define RK_FG_WAIT_N    250000u     /* 16 ms under RK_FG_LOW before the first step up: a fade is shorter */
 #define RK_FG_UP_N      30000u      /* then one step every 2 ms */
+/* Real ADC IQ clipping thresholds (strided peak/clip probe from CP, chip limit ~1600) */
+#define RK_FG_PEAK_HARD 1580u       /* real ADC saturation hit: 12 dB down at once */
+#define RK_FG_PEAK_TOP  1500u       /* near real ADC saturation: 6 dB down at once */
+#define RK_FG_CLIP_HARD 3u          /* >= 3 clipped probes in chunk -> hard step down */
+#define RK_FG_CLIP_TOP  1u          /* >= 1 clipped probe in chunk -> top step down */
 
 struct rk_fastgain {
     int32_t  d;                     /* steps down from the gain the window was opened with */
@@ -42,14 +47,19 @@ static inline void rk_fastgain_init(struct rk_fastgain *g, int32_t min, int32_t 
     g->d = 0; g->min = min; g->max = max; g->high = 0u; g->low = 0u;
 }
 
-/* A block of n samples wholly at the present gain, at level code lv. Returns the steps to change
- * by (positive: less gain), already added to g->d. */
-static inline int32_t rk_fastgain_block(struct rk_fastgain *g, uint32_t n, uint32_t lv)
+/* A block of n samples wholly at the present gain, at level code lv, plus real ADC clip probe
+ * counts (clip_cnt, peak_mag; pass 0, 0 when unavailable). Returns the steps to change by
+ * (positive: less gain), already added to g->d. */
+static inline int32_t rk_fastgain_block_ex(struct rk_fastgain *g, uint32_t n, uint32_t lv,
+                                           uint32_t clip_cnt, uint32_t peak_mag)
 {
     int32_t by = 0;
-    g->high = lv >= RK_FG_HIGH ? g->high + n : 0u;
-    g->low = lv < RK_FG_LOW ? g->low + n : 0u;
-    if (lv >= RK_FG_TOP) by = lv >= RK_FG_HARD ? 6 : 3;
+    int real_hard = (lv >= RK_FG_HARD) || (clip_cnt >= RK_FG_CLIP_HARD) || (peak_mag >= RK_FG_PEAK_HARD);
+    int real_top  = (lv >= RK_FG_TOP)  || (clip_cnt >= RK_FG_CLIP_TOP)  || (peak_mag >= RK_FG_PEAK_TOP);
+    g->high = (lv >= RK_FG_HIGH || real_top) ? g->high + n : 0u;
+    g->low = (lv < RK_FG_LOW && !real_top) ? g->low + n : 0u;
+    if (real_hard) by = 6;
+    else if (real_top) by = 3;
     else if (g->high >= RK_FG_HIGH_N) by = 1;
     else if (g->low >= RK_FG_WAIT_N + RK_FG_UP_N) {
         by = lv < RK_FG_VERY_LOW ? -2 : -1;
@@ -60,5 +70,11 @@ static inline int32_t rk_fastgain_block(struct rk_fastgain *g, uint32_t n, uint3
     if (g->d + by < g->min) by = g->min - g->d;
     g->d += by;
     return by;
+}
+
+/* Backwards-compatible wrapper for callers without real ADC clip probe telemetry. */
+static inline int32_t rk_fastgain_block(struct rk_fastgain *g, uint32_t n, uint32_t lv)
+{
+    return rk_fastgain_block_ex(g, n, lv, 0u, 0u);
 }
 #endif

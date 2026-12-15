@@ -494,6 +494,8 @@ static void vm_load_diag(struct view_menu *vm)
     d->shown = rk_kv_int(buf, "st_video0", 0);
     d->blocks = rk_kv_int(buf, "st_blocks", 0);
     d->gain_db = rk_kv_int(buf, "gain_db", 0);
+    const char *fgm = rk_kv_find(buf, "fast_gain");
+    if (fgm && !strncmp(fgm, "active", 6)) d->gain_db = rk_kv_int(buf, "fast_gain_db", d->gain_db);
     const char *gm = rk_kv_find(buf, "gain_mode");
     d->gain_auto = gm && !strncmp(gm, "auto", 4);
     d->demod_pct = rk_kv_int(buf, "st_demod_pct", 0);

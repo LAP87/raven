@@ -151,6 +151,7 @@ static void rk_cp_main(uint32_t stock_rbar12, uint32_t stock_rasr12)
             continue;
         }
         uint32_t c0 = CP_REG(0xe0001004u);
+        uint32_t pos0 = job->position;
         rk_cp_serve(job, &fusion, RK_CP_RING_BASE, RK_CP_RING_END);
         uint32_t cycles = CP_REG(0xe0001004u) - c0;
         diag[RK_CP_D_CP_CYCLES] = cycles;
@@ -174,6 +175,33 @@ static void rk_cp_main(uint32_t stock_rbar12, uint32_t stock_rasr12)
                 packed |= q << (a * 8u);
             }
             diag[RK_CP_D_WEIGHTS] = packed;
+            /* Strided real ADC IQ peak & clip probe (hot in CP D-cache after rk_cp_serve;
+             * stride 64 samples = ~16 probes/chunk, catches short clip bursts missed by block mean). */
+            uint32_t peak = 0u, clips = 0u;
+            if (!job->error && job->ring_n) {
+                const uint32_t *ring = (const uint32_t *)(uintptr_t)job->ring;
+                uint32_t rn = job->ring_n, st = job->stride, cnt = job->count, p = pos0;
+                for (uint32_t s = 0u; s < cnt; s += 64u) {
+                    const uint32_t *row = ring + p * st;
+                    uint32_t row_clip = 0u;
+                    for (uint32_t a = 0u; a < st; ++a) {
+                        uint32_t iq = row[a];
+                        int32_t ii = (int16_t)(iq & 0xffffu);
+                        int32_t qq = (int16_t)(iq >> 16);
+                        uint32_t ai = (uint32_t)(ii < 0 ? -ii : ii);
+                        uint32_t aq = (uint32_t)(qq < 0 ? -qq : qq);
+                        uint32_t m = ai > aq ? ai : aq;
+                        if (m > peak) peak = m;
+                        if (m >= 1550u) row_clip = 1u;
+                    }
+                    clips += row_clip;
+                    p += 64u;
+                    if (p >= rn) p -= rn;
+                }
+            }
+            if (peak > 0xffffu) peak = 0xffffu;
+            if (clips > 0xffffu) clips = 0xffffu;
+            diag[RK_CP_D_CLIP] = (clips << 16) | peak;
         }
         done = request;
         __atomic_store_n(&job->done, done, __ATOMIC_RELEASE);
