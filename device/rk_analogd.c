@@ -727,7 +727,7 @@ static int g_fast_gain_cfg = 1;
 static int g_fast_gain_cap;           /* the hook has RK_FM_CAP_FAST_GAIN */
 static int g_search_hold_cap;         /* the hook has RK_FM_CAP_SEARCH_HOLD (profile site) */
 static int g_fg_active, g_fg_db;      /* from the last block (reader thread) */
-static u32 g_fg_blocks;
+static u32 g_fg_blocks, g_fg_handoffs, g_fg_watchdog;
 /* Each count is advanced by one worker and sampled by the main task. */
 static u32 st_blocks, st_drops, st_fields, st_resync, st_req_err, st_skipped;
 static u32 st_gap_overrun, st_gap_away, st_gap_other;
@@ -1629,8 +1629,8 @@ static u32 g_fusion_weights;
 
 static void agc_block(const u32 *h)
 {
-    static u32 seq;
-    static int was_fg;
+    static u32 seq, fg_absent;
+    static int was_fg, fg_seen_ever;
     u32 info = h[7];
     st_rel(&g_fusion_weights, h[4]);
     u32 lv = (info >> 16) & 0xffu, gn = info >> 25;
@@ -1641,16 +1641,27 @@ static void agc_block(const u32 *h)
     int fg_on = (fg & 0x80u) != 0u;
     sti(&g_fg_active, fg_on);
     if (fg_on != was_fg) {
-        /* Clean handoff between hook Fast Gain and software-AGC: discard stale histogram bins. */
+        /* Clean handoff between hook SmartGain and host software-AGC: discard stale histogram bins. */
         gain_reset_loop();
         was_fg = fg_on;
+        g_fg_handoffs++;
+        fg_absent = 0u;
     }
-    if (fg_on) {                  /* the hook has the gain: leave the tables alone & cancel stale SW writes */
+    if (fg_on) {                  /* the hook owns the gain: cancel stale auto SW writes, keep manual/stock */
+        fg_seen_ever = 1;
+        fg_absent = 0u;
         int now = ldi(&g_gain_now);
-        if (now != GAIN_NONE && ldi(&g_gain_want) != now) sti(&g_gain_want, now);
+        if (g_gain_mode == 1 && now != GAIN_NONE && ldi(&g_gain_want) != now) sti(&g_gain_want, now);
         sti(&g_fg_db, (int)(fg & 0x7fu) - 64);
         g_fg_blocks++;
         return;
+    }
+    if (fg_seen_ever && g_gain_mode == 1 && fg_absent < 32u) {
+        if (++fg_absent == 32u) {
+            /* Bounded watchdog: fast-gain telemetry stayed absent on valid capture -> clean host AGC takeover. */
+            gain_reset_loop();
+            g_fg_watchdog++;
+        }
     }
     int now = ldi(&g_gain_now);
     if (g_gain_mode == 1 && now != GAIN_NONE && ldi(&g_gain_want) == now) {
@@ -2914,6 +2925,8 @@ static void write_status(void)
                                             ldi(&g_fg_active) ? "active" : "standby");
     p = p_str(p, "\nfast_gain_db="); p = p_s64(p, ldi(&g_fg_db));
     p = p_str(p, "\nfast_gain_blocks="); p = p_u64(p, g_fg_blocks);
+    p = p_str(p, "\nfast_gain_handoffs="); p = p_u64(p, g_fg_handoffs);
+    p = p_str(p, "\nfast_gain_watchdog="); p = p_u64(p, g_fg_watchdog);
     p = p_str(p, "\ndc_slow="); p = p_u64(p, (u64)g_dc_slow_cfg);
     p = p_str(p, "\nst_shed="); p = p_u64(p, work_delta(&st_shed, &last_shed));
     p = p_str(p, "\nst_backlog_max_us="); p = p_u64(p, __atomic_exchange_n(&g_backlog_max_us, 0u, __ATOMIC_RELAXED));

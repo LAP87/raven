@@ -465,6 +465,10 @@ RK_COLD static uint32_t search_hold(uint32_t settle)
 }
 
 #include "rk_fast_gain.h"
+#include "rk_smart_gain.h"
+#ifndef RK_SMARTGAIN_ENABLE
+#define RK_SMARTGAIN_ENABLE 1
+#endif
 /* ---- Fast gain: the hook follows the signal level itself (rk_fast_gain.h) ----
  * Port of upstream tinkerglass-org/tinkerglass mods/analog/hook/hook.c (PR #125, 8ec048e; SPDX
  * MIT, Copyright (c) 2026 LAP87 and contributors; NOTICE), same firmware (G3 01.00.1600). The two radio chips hang on
@@ -500,12 +504,16 @@ RK_COLD static uint32_t search_hold(uint32_t settle)
 #define FG_GAIN_ZERO     64             /* reported: gain dB + this, 7 bits */
 
 static struct {
+#if RK_SMARTGAIN_ENABLE
+    struct rk_smartgain g;
+#else
     struct rk_fastgain g;
+#endif
     uint32_t on, failed;        /* failed: a bus did not answer; off until the next fresh stream */
     uint32_t word[4];           /* L1C_GAIN_WORD at the start: another value means another window */
     uint8_t  table[RK_FG_STEPS], at[4];
     int32_t  db;                /* the window's gain */
-    int32_t  in;                /* the gain of the samples being read */
+    int32_t  in;                /* the confirmed applied gain of the samples being read */
     int32_t  left;              /* input samples still in the ring from before the last change */
 } g_fg;
 
@@ -520,15 +528,17 @@ static int rf_write(uint32_t i, uint32_t word)
     return 0;
 }
 
-/* All four to g_fg.g.d steps down. The chip's page 0 first, as in the L1 core's own lists. */
-RK_COLD static void rf_gain_set(void)
+/* All four to g_fg.g.d steps down. The chip's page 0 first, as in the L1 core's own lists.
+ * Returns 1 when every RFIC bus write acknowledged, 0 on timeout (disables fast gain cleanly). */
+RK_COLD static int rf_gain_set(void)
 {
     uint32_t ok = 1u;
     for (uint32_t i = 0; i < RK_GAIN_CHAINS; i++) {
         if (!(i & 1u)) ok &= (uint32_t)rf_write(i, 0x7c00u);
         ok &= (uint32_t)rf_write(i, RF_GAIN_REG(i) | g_fg.table[(int32_t)g_fg.at[i] + g_fg.g.d]);
     }
-    if (!ok) { g_fg.failed = 1u; g_fg.on = 0u; }
+    if (!ok) { g_fg.failed = 1u; g_fg.on = 0u; return 0; }
+    return 1;
 }
 
 /* At each request: is the window one this can work in, and still the one it began with? */
@@ -559,11 +569,15 @@ RK_COLD static void fg_look(uint32_t ring_n)
     }
     g_fg.db = FG_DB0 - RK_FG_STEP_DB * (int32_t)((w[0] >> 7) & 63u);
     const int32_t up = (FG_DB_MAX - g_fg.db) / RK_FG_STEP_DB;
+#if RK_SMARTGAIN_ENABLE
+    rk_smartgain_init(&g_fg.g, -(up < hi ? up : hi), (int32_t)RK_FG_STEPS - 1 - lo);
+#else
     rk_fastgain_init(&g_fg.g, -(up < hi ? up : hi), (int32_t)RK_FG_STEPS - 1 - lo);
+#endif
     g_fg.in = g_fg.db;
     g_fg.left = (int32_t)ring_n;    /* whatever is in the ring already */
     g_fg.on = 1u;
-    rf_gain_set();              /* an earlier stream may have left the window at another gain */
+    (void)rf_gain_set();            /* an earlier stream may have left the window at another gain */
 }
 
 /* A block of n input samples at level code lv was read up to byte rd_byte of the ring. Returns
@@ -577,8 +591,16 @@ static uint32_t fg_block(uint32_t base, uint32_t ring_base, uint32_t ring_len, u
     const uint32_t report = 0x80u | (uint32_t)((g_fg.in + FG_GAIN_ZERO) & 0x7f);
     if (g_fg.left > 0) { g_fg.left -= (int32_t)n; return report; }
     g_fg.in = g_fg.db - RK_FG_STEP_DB * g_fg.g.d;
-    if (rk_fastgain_block_ex(&g_fg.g, n, lv, clip_cnt, peak_mag) != 0) {
-        rf_gain_set();
+#if RK_SMARTGAIN_ENABLE
+    const int32_t step = rk_smartgain_block_ex(&g_fg.g, n, lv, clip_cnt, peak_mag);
+#else
+    const int32_t step = rk_fastgain_block_ex(&g_fg.g, n, lv, clip_cnt, peak_mag);
+#endif
+    if (step != 0) {
+        if (!rf_gain_set()) {
+            g_fg.g.d -= step;       /* bus write failed: do not infer applied gain */
+            return 0u;
+        }
         /* the samples between the read and the write pointer were taken at the old gain */
         uint32_t wr = REG32(base + 0x5cu) - ring_base;
         uint32_t behind = wr >= ring_len ? ring_len : (wr >= rd_byte ? wr - rd_byte : wr + ring_len - rd_byte);
