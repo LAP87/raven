@@ -423,3 +423,84 @@ int main(void)
         pytest.skip("qemu-aarch64 not installed on host (aarch64 NEON binary compiled cleanly)")
     res = subprocess.run([qemu, str(exe)], check=True, capture_output=True, text=True)
     assert "OK" in res.stdout
+
+
+def test_beam_bicubic_lookahead_matches_whole_field_bit_exact(tmp_path: Path) -> None:
+    """Beam rendering with rk_scale_ready_bottom + v0_vertical_multi must match whole-field bit-exact."""
+    code = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "rk_canvas.h"
+#include "video0_scale.h"
+
+static void verify_mode(unsigned width, unsigned height, int vshift)
+{
+    struct v0_filter flt = {0};
+    v0_filter_init(&flt, width);
+    static uint8_t src_y[288 * 640];
+    static uint8_t src_uv[144 * 640];
+    for (unsigned y = 0; y < height; y++)
+        for (unsigned x = 0; x < 640; x++)
+            src_y[y * 640 + x] = (uint8_t)((y * 7u + x * 3u + 19u) & 0xffu);
+    for (unsigned y = 0; y < height / 2u; y++)
+        for (unsigned x = 0; x < 640; x++)
+            src_uv[y * 640 + x] = (uint8_t)((y * 5u + x * 11u + 64u) & 0xffu);
+
+    static uint8_t whole_y[1080 * 1920], beam_y[1080 * 1920];
+    static uint8_t whole_uv[540 * 1920], beam_uv[540 * 1920];
+    memset(whole_y, 0xaa, sizeof(whole_y));
+    memset(beam_y, 0x55, sizeof(beam_y));
+    memset(whole_uv, 0xaa, sizeof(whole_uv));
+    memset(beam_uv, 0x55, sizeof(beam_uv));
+
+    v0_pq_level = 0u;
+    v0_vshift = vshift;
+
+    /* Whole-field reference */
+    v0_resample(&flt, src_y, height, 0u, height, 0u, 1080u, 0u, whole_y, 1920u, NULL, NULL, NULL);
+    v0_resample(&flt, src_uv, height / 2u, 0u, height / 2u, 0u, 540u, 1u, whole_uv, 1920u, NULL, NULL, NULL);
+
+    /* Streaming 8-row beam stripes using rk_scale_ready_bottom (no internal clamping!) */
+    struct v0_row_cache rc[2];
+    v0_row_cache_reset(&rc[0]);
+    v0_row_cache_reset(&rc[1]);
+    unsigned rendered_y = 0u, rendered_uv = 0u;
+    for (unsigned end = 8u; end <= height; end += 8u) {
+        unsigned ready_y = rk_scale_ready_bottom(end, height, 1080u, vshift);
+        unsigned ready_uv = rk_scale_ready_bottom(end / 2u, height / 2u, 540u, 0);
+        assert(ready_y >= rendered_y && ready_y <= 1080u);
+        assert(ready_uv >= rendered_uv && ready_uv <= 540u);
+        if (ready_y > rendered_y) {
+            v0_resample_cached(&flt, src_y, height, 0u, end, end, rendered_y, ready_y, 0u,
+                               beam_y, 1920u, NULL, NULL, NULL, &rc[0], 1u, src_y);
+            rendered_y = ready_y;
+        }
+        if (ready_uv > rendered_uv) {
+            v0_resample_cached(&flt, src_uv, height / 2u, 0u, end / 2u, end / 2u, rendered_uv, ready_uv, 1u,
+                               beam_uv, 1920u, NULL, NULL, NULL, &rc[1], 1u, src_uv);
+            rendered_uv = ready_uv;
+        }
+    }
+    assert(rendered_y == 1080u);
+    assert(rendered_uv == 540u);
+    assert(memcmp(whole_y, beam_y, sizeof(whole_y)) == 0);
+    assert(memcmp(whole_uv, beam_uv, sizeof(whole_uv)) == 0);
+}
+
+int main(void)
+{
+    verify_mode(1440u, 240u, 0);
+    verify_mode(1440u, 240u, 1);
+    verify_mode(1440u, 240u, -1);
+    verify_mode(1920u, 288u, 0);
+    verify_mode(1920u, 288u, 1);
+    verify_mode(1920u, 288u, -1);
+    printf("beam_bicubic_lookahead_exact: OK\n");
+    return 0;
+}
+'''
+    out = _compile_and_run(tmp_path, "beam_lookahead_test", code)
+    assert "OK" in out

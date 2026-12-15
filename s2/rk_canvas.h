@@ -74,7 +74,8 @@ static inline unsigned rk_scale_ready_bottom(unsigned avail_rows, unsigned sourc
         if (q < 0) q = 0;
         if (q > (int)(source_height - 1u) * 4) q = (int)(source_height - 1u) * 4;
         unsigned a = (unsigned)q / 4u;
-        unsigned need = (q & 3) ? (a + 2u) : a;
+        /* Monotonic 4-tap support bound: guarantees every row <= y needs no source row >= avail_rows. */
+        unsigned need = a + 2u;
         if (need >= source_height) need = source_height - 1u;
         if (need < avail_rows) break;
         bot--;
