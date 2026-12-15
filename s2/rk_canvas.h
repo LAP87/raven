@@ -175,9 +175,11 @@ static inline uint32_t rk_canvas_writable(const struct rk_canvas_shared *shared)
 }
 
 /* With independent decode and overlay producers, a slot is also reserved before
- * writing. Recheck the front and pin after winning the reservation. While held,
- * no other producer can publish that slot and create a new reader pin. */
-static inline unsigned rk_canvas_reserve(const struct rk_canvas_shared *shared, uint32_t *reserved)
+ * writing. Recheck front, whole-field pin, and zero-copy beam pin after winning the
+ * reservation. Uses Dekker SEQ_CST ordering against video0_beam.h (which stores
+ * beam.reader_slot then loads beam.slot_gen[i]): we bump beam.slot_gen[i] BEFORE
+ * re-checking beam.reader_slot so neither side can miss the other's update. */
+static inline unsigned rk_canvas_reserve(struct rk_canvas_shared *shared, uint32_t *reserved)
 {
     for (unsigned i = 0; i < RK_CANVAS_SLOTS; i++) {
         unsigned slot = i + 1u;
@@ -188,7 +190,12 @@ static inline unsigned rk_canvas_reserve(const struct rk_canvas_shared *shared, 
         unsigned front = __atomic_load_n(&shared->front, __ATOMIC_SEQ_CST);
         unsigned reader = __atomic_load_n(&shared->reader, __ATOMIC_SEQ_CST);
         unsigned beam_reader = __atomic_load_n(&shared->beam.reader_slot, __ATOMIC_SEQ_CST);
-        if (slot != front && slot != reader && slot != beam_reader) return slot;
+        if (slot != front && slot != reader && slot != beam_reader) {
+            /* Publish a fresh generation BEFORE re-checking beam.reader_slot (Dekker fence). */
+            __atomic_fetch_add(&shared->beam.slot_gen[i], 1u, __ATOMIC_SEQ_CST);
+            beam_reader = __atomic_load_n(&shared->beam.reader_slot, __ATOMIC_SEQ_CST);
+            if (slot != beam_reader) return slot;
+        }
         __atomic_store_n(&reserved[i], 0u, __ATOMIC_SEQ_CST);
     }
     return 0u;

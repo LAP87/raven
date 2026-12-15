@@ -816,7 +816,6 @@ static int begin_direct_field(void)
         unsigned shared = rk_canvas_reserve(g_shared_canvas, g_canvas_reserved);
         if (!shared) return -1;
         g_field_work = (int)shared - 1;
-        __atomic_add_fetch(&g_shared_canvas->beam.slot_gen[g_field_work], 1u, __ATOMIC_SEQ_CST);
         memset(g_field_written, 0, sizeof(g_field_written));
     }
     return g_field_work;
