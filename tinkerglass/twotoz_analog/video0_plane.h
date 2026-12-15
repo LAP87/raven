@@ -751,6 +751,25 @@ static int v0_helper_ready(void)
 /* <ipc>/scale_threads = 1 keeps the whole scale on one thread (A/B). */
 static int v0_scale_one_thread;
 
+/* Render explicit luma [top_y, bot_y) and chroma [top_uv, bot_uv) destination spans directly
+ * from a growing full-field NV12 buffer with true bicubic lookahead up to avail_end. */
+static void v0_scale_nv12_span_cached(const uint8_t *base_y, const uint8_t *base_uv,
+                                      unsigned height, unsigned avail_end,
+                                      unsigned top_y, unsigned bot_y,
+                                      unsigned top_uv, unsigned bot_uv,
+                                      uint8_t *y_plane, uint8_t *uv_plane, uint32_t stride,
+                                      struct v0_row_cache cache[2], uint32_t gen)
+{
+    v0_filter_init(&v0_filter_g, v0_width);
+    struct v0_layers layers = {v0_osd, v0_menu_take(), v0_marker_active()};
+    struct v0_scale_job j = { base_y, base_uv, base_y, base_uv, height, 0u, avail_end, avail_end,
+                              {top_y, top_uv}, {bot_y, bot_uv}, 0u,
+                              y_plane, uv_plane, stride, &layers, cache, gen };
+    v0_scale_plane(&j, 0u, top_y, bot_y);
+    v0_scale_plane(&j, 1u, top_uv, bot_uv);
+    v0_menu_drop();
+}
+
 static void v0_scale_nv12_rows_cached(const uint8_t *src_y, const uint8_t *src_uv,
                                       unsigned height, unsigned first, unsigned end, unsigned top_mask,
                                       uint8_t *y_plane, uint8_t *uv_plane, uint32_t stride,

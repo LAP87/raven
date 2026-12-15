@@ -252,6 +252,7 @@ struct v0_beam_state {
     uint32_t field, aborted_field, reset, period;
     uint32_t cmd_gen, set_h, set_v, pending_op;
     unsigned next_row, height;
+    unsigned rendered_y, rendered_uv;   /* already-rendered output rows for current beam field */
     int seed, failed, tracing, panel_sync_allowed;
     const struct rk_nv12_frame *frames; /* shared NV12 slots for zero-copy beam reads */
     struct v0_row_cache scale_cache[2]; /* persistent horizontal cache across stripes of one field */
@@ -581,6 +582,8 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             beam->target = target;
             beam->field = field;
             beam->next_row = 0u;
+            beam->rendered_y = 0u;
+            beam->rendered_uv = 0u;
         }
 
         if (!beam->target) {
@@ -627,16 +630,29 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             const struct rk_nv12_pixels *px = &beam->frames[slot - 1u].pixels;
             v0_buf_t *b = beam->front;
             v0_vshift = s->vshift;
-            v0_scale_nv12_rows_cached(px->y + row * RK_CANVAS_WIDTH,
-                                      px->uv + (row / 2u) * RK_CANVAS_WIDTH,
-                                      height, row, end, 0u, b->y, b->uv, b->stride,
-                                      beam->scale_cache, field, px->y, px->uv, end);
+            /* Only render output rows whose 4-tap vertical support is available (no internal
+             * stripe-boundary clamping); final stripe (end == height) completes the frame. */
+            unsigned ready_y = rk_scale_ready_bottom(end, height, V0_PANEL_H, s->vshift);
+            unsigned ready_uv = rk_scale_ready_bottom(end / 2u, height / 2u, V0_PANEL_H / 2u, 0);
+            unsigned from_y = beam->rendered_y;
+            unsigned from_uv = beam->rendered_uv;
+            if (ready_y > from_y || ready_uv > from_uv) {
+                v0_scale_nv12_span_cached(px->y, px->uv, height, end,
+                                          from_y, ready_y, from_uv, ready_uv,
+                                          b->y, b->uv, b->stride, beam->scale_cache, field);
+            }
             __atomic_store_n(&ring->reader_slot, 0u, __ATOMIC_SEQ_CST);
-            unsigned luma_end = rk_scale_row_start(end, height, V0_PANEL_H);
-            v0_beam_flush(b->y, b->stride, top, luma_end);
-            v0_beam_flush(b->uv, b->stride, uv_top / 2u, bottom / 2u);
+            if (ready_y > from_y) {
+                v0_beam_flush(b->y, b->stride, from_y, ready_y);
+                beam->rendered_y = ready_y;
+            }
+            if (ready_uv > from_uv) {
+                v0_beam_flush(b->uv, b->stride, from_uv, ready_uv);
+                beam->rendered_uv = ready_uv;
+            }
+            unsigned check_row = from_y < ready_y ? from_y : top;
             if (v0_now_us() + RK_BEAM_POST_FLUSH_LEAD_US >=
-                rk_beam_row_time(&beam->clock, beam->target, top)) {
+                rk_beam_row_time(&beam->clock, beam->target, check_row)) {
                 /* Flush completed tight against scanout: stop mutating further stripes of this field */
                 rk_beam_consume(ring);
                 __atomic_add_fetch(&ring->late_stripes, 1u, __ATOMIC_RELAXED);

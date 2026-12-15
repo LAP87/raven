@@ -934,10 +934,16 @@ static void beam_offer_row(const struct rk_cvbs_line *l, unsigned slot_idx,
     stripe->height = (u16)height;
     stripe->vshift = l->vshift;
     stripe->ready_us = now_us();
+    uint32_t prev_write = g_shared_canvas->beam.write;
     rk_beam_submit(&g_shared_canvas->beam);
-    if (g_beam_row == height) g_beam_growing = 0;
-    u64 wake = 1u;
-    (void)sys_write(g_canvas_event, &wake, sizeof(wake));
+    int field_end = (g_beam_row == height);
+    if (field_end) g_beam_growing = 0;
+    /* Coalesce eventfd wakeups when the consumer already has unread stripes queued;
+     * always signal when transitioning from empty or at field completion. */
+    if (prev_write == __atomic_load_n(&g_shared_canvas->beam.read, __ATOMIC_SEQ_CST) || field_end) {
+        u64 wake = 1u;
+        (void)sys_write(g_canvas_event, &wake, sizeof(wake));
+    }
 }
 
 /* The line sink, after the decoder wrote the row (same thread as nv12_line_target). */

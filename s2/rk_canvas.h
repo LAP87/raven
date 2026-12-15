@@ -58,6 +58,30 @@ static inline unsigned rk_scale_row_start(unsigned row, unsigned source_height, 
     return (row * dest_height + source_height - 1u) / source_height;
 }
 
+/* Highest destination row whose 4-tap bicubic vertical support lies strictly within
+ * [0, avail_rows), clamping only at the true image boundary when avail_rows >= source_height. */
+static inline unsigned rk_scale_ready_bottom(unsigned avail_rows, unsigned source_height,
+                                             unsigned dest_height, int vshift)
+{
+    if (!avail_rows || !source_height || !dest_height) return 0u;
+    if (avail_rows >= source_height) return dest_height;
+    const int shift = vshift < -3 ? -3 : vshift > 3 ? 3 : vshift;
+    unsigned bot = rk_scale_row_start(avail_rows, source_height, dest_height);
+    if (bot > dest_height) bot = dest_height;
+    while (bot > 0u) {
+        unsigned y = bot - 1u;
+        int q = (int)(((2u * y + 1u) * source_height * 2u + dest_height / 2u) / dest_height) - 2 - shift;
+        if (q < 0) q = 0;
+        if (q > (int)(source_height - 1u) * 4) q = (int)(source_height - 1u) * 4;
+        unsigned a = (unsigned)q / 4u;
+        unsigned need = (q & 3) ? (a + 2u) : a;
+        if (need >= source_height) need = source_height - 1u;
+        if (need < avail_rows) break;
+        bot--;
+    }
+    return bot;
+}
+
 struct rk_canvas_header {
     uint32_t magic, w, h, seq, mode, freq_mhz;
     int32_t signal_db;
