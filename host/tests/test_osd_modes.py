@@ -49,10 +49,10 @@ def test_osd_mode_config_persistence_and_legacy_fallback(tmp_path):
 int main(void) {
     rk_conf_t c;
 
-    /* Default is Classic (2) */
+    /* Default is Rapid (3) */
     rk_conf_parse(&c, "");
-    assert(c.topbar == 2);
-    assert(strcmp(rk_osd_mode_name(c.topbar), "classic") == 0);
+    assert(c.topbar == 3);
+    assert(strcmp(rk_osd_mode_name(c.topbar), "rapid") == 0);
 
     /* Explicit osd_mode values */
     rk_conf_parse(&c, "osd_mode=classic\n"); assert(c.topbar == 2);
