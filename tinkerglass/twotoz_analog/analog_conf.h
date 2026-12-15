@@ -83,7 +83,7 @@ typedef struct {
     int std;        /* 0 auto, 1 ntsc, 2 pal */
     int scan_all;   /* 0 common (A/B/E/F/R), 1 all (A..H) */
     int aspect;     /* 0 Auto, 1 4:3, 2 16:9 */
-    int topbar;     /* OSD Mode: 0 off, 1 auto, 2 classic, 3 rapid (default) */
+    int topbar;     /* OSD Mode: 0 off, 1 auto, 2 classic (default), 3 rapid */
     int picture;    /* docs/PICTURE-PLAN.md: 0 auto (default), 1 sharp, 2 rescue */
     int low_latency; /* Receiver > Low latency (beam racing): 0 off (default), 1 on */
 } rk_conf_t;
@@ -268,7 +268,7 @@ static inline void rk_conf_parse(rk_conf_t *c, const char *text)
     c->std = 0;
     c->scan_all = 0;
     c->aspect = 0;
-    c->topbar = 3;
+    c->topbar = 2;
     c->picture = 0;
     c->low_latency = 0;
     if (!text) return;
