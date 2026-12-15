@@ -65,6 +65,13 @@ static inline void rk_cp_serve(struct rk_cp_job *job, struct quad_state *fusion,
 }
 
 #ifndef RK_CP_SERVE_ONLY
+#ifndef RK_SMARTDEMOD_MODE
+#define RK_SMARTDEMOD_MODE 0
+#endif
+#if RK_SMARTDEMOD_MODE
+#include "rk_smart_demod.h"
+extern const uint8_t quad_angle[];
+#endif
 /* bench counters (the hook defines them over RK_CP_DIAG; the host test leaves them out) */
 #ifndef RK_CP_COUNT
 #define RK_CP_COUNT(i) ((void)0)
@@ -81,6 +88,9 @@ static struct {
     uint8_t *fm;          /* the pending chunk's FM destination; count 0: nothing pending */
     uint32_t count, slot, request;
     uint32_t next_slot, previous, reset;
+#if RK_SMARTDEMOD_MODE
+    struct rk_smartdemod_state sd;
+#endif
 } g_cp;
 
 /* A new stream: nothing pending, fusion and phase start over. */
@@ -90,6 +100,9 @@ static inline void rk_cp_begin(void)
     g_cp.next_slot = 0;
     g_cp.previous = 0;
     g_cp.reset = 1;
+#if RK_SMARTDEMOD_MODE
+    rk_smartdemod_reset(&g_cp.sd);
+#endif
 }
 
 /* Wait until the CP has answered `request` (a job is ~70 us at 10 MHz; give up after 100 ms).
@@ -116,7 +129,12 @@ static inline void rk_cp_phase(void)
     uint32_t c0 = RK_CP_CYCLES();
     uintptr_t out = RK_CP_OUT + g_cp.slot * RK_CP_SLOT_BYTES;
     RK_CP_INV(out, g_cp.count * 4u);
+#if RK_SMARTDEMOD_MODE
+    rk_smartdemod_run((const uint32_t *)out, g_cp.fm, g_cp.count, &g_cp.sd, quad_angle, RK_SMARTDEMOD_MODE);
+    g_cp.previous = g_cp.sd.previous;
+#else
     quad_iq16_phase((const uint32_t *)out, g_cp.fm, g_cp.count, &g_cp.previous);
+#endif
     g_cp.count = 0;
     RK_CP_NOTE(RK_CP_D_AP_PHASE_LAST, RK_CP_D_AP_PHASE_MAX, RK_CP_CYCLES() - c0);
 }
