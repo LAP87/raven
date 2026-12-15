@@ -904,10 +904,13 @@ static void rk_fx_gather_tables(void)
 
 /* y = (2 raw + prev + next + 2) >> 2 (blank comes off in rk_fx_unblank), c = raw - y, where raw,
  * prev and next are the line at the pixel's three positions, each (lo + ((hi - lo) f + 2^14)
- * >> 15). table: the positions are TX's (the NEON gathers apply). */
-static void rk_fx_comb(const int16_t *lb, const int16_t *i0, const int16_t *f0, const int16_t *ip,
-                       const int16_t *fp, const int16_t *in, const int16_t *fn,
-                       int table, int16_t *ycol, int16_t *ccol)
+ * >> 15). table: the positions are TX's (the NEON gathers apply).
+ * When cp/cq are non-NULL, fuses chroma mixing (p = c*cos >> 14, q = c*sin >> 14) while ccol is
+ * already in NEON registers, avoiding a second 1,280 B pass over ccol. */
+static void rk_fx_comb_chroma(const int16_t *lb, const int16_t *i0, const int16_t *f0, const int16_t *ip,
+                              const int16_t *fp, const int16_t *in, const int16_t *fn,
+                              int table, const int16_t *cc, const int16_t *cs,
+                              int16_t *ycol, int16_t *ccol, int16_t *cp, int16_t *cq)
 {
     int x = 0;
 #if RK_NEON
@@ -923,8 +926,16 @@ static void rk_fx_comb(const int16_t *lb, const int16_t *i0, const int16_t *f0, 
             int32x4_t sl = vaddq_s32(vaddl_s16(vget_low_s16(rp), vget_low_s16(rn)), vshll_n_s16(vget_low_s16(raw), 1));
             int32x4_t sh = vaddq_s32(vaddl_high_s16(rp, rn), vshll_high_n_s16(raw, 1));
             int16x8_t ya = vcombine_s16(vmovn_s32(vrshrq_n_s32(sl, 2)), vmovn_s32(vrshrq_n_s32(sh, 2)));
+            int16x8_t k = vsubq_s16(raw, ya);
             vst1q_s16(ycol + x, ya);
-            vst1q_s16(ccol + x, vsubq_s16(raw, ya));
+            vst1q_s16(ccol + x, k);
+            if (cp) {
+                int16x8_t c = vld1q_s16(cc + x), s = vld1q_s16(cs + x);
+                vst1q_s16(cp + x, vcombine_s16(vqrshrn_n_s32(vmull_s16(vget_low_s16(k), vget_low_s16(c)), 14),
+                                               vqrshrn_n_s32(vmull_high_s16(k, c), 14)));
+                vst1q_s16(cq + x, vcombine_s16(vqrshrn_n_s32(vmull_s16(vget_low_s16(k), vget_low_s16(s)), 14),
+                                               vqrshrn_n_s32(vmull_high_s16(k, s), 14)));
+            }
         }
     }
 #else
@@ -935,8 +946,15 @@ static void rk_fx_comb(const int16_t *lb, const int16_t *i0, const int16_t *f0, 
         int32_t rp = rk_fx_lerp(lb, ip[x], fp[x]);
         int32_t rn = rk_fx_lerp(lb, in[x], fn[x]);
         int32_t ya = (2 * raw + rp + rn + 2) >> 2;
+        int16_t k = (int16_t)(raw - ya);
         ycol[x] = (int16_t)ya;
-        ccol[x] = (int16_t)(raw - ya);
+        ccol[x] = k;
+        if (cp) {
+            int32_t pv = ((int32_t)k * cc[x] + 8192) >> 14;
+            int32_t qv = ((int32_t)k * cs[x] + 8192) >> 14;
+            cp[x] = (int16_t)(pv > 32767 ? 32767 : pv < -32768 ? -32768 : pv);
+            cq[x] = (int16_t)(qv > 32767 ? 32767 : qv < -32768 ? -32768 : qv);
+        }
     }
 }
 
@@ -1259,21 +1277,21 @@ static unsigned rk_pq_declick(const uint8_t *src, int16_t *dst, int cnt)
 /* Picture: chroma low-pass forward and then backward (zero phase: the colour stays on its pixels
  * instead of trailing ~2 pixels right). The pole is a shift, so the serial loop has no multiply:
  * 1/4 per pass, 1/8 from half the level up. */
-static void rk_pq_chroma(int32_t *ucol, int32_t *vcol, int level)
+static void rk_pq_chroma(int16_t *ucol, int16_t *vcol, int level)
 {
     const int sh = level >= RK_PQ_ONE / 2 ? 3 : 2, rnd = 1 << (sh - 1);
     int32_t uf = 0, vf = 0;
     for (int x = 0; x < CVBS_OUT_W; x++) {
-        uf += (ucol[x] - uf + rnd) >> sh;
-        vf += (vcol[x] - vf + rnd) >> sh;
-        ucol[x] = uf;
-        vcol[x] = vf;
+        uf += ((int32_t)ucol[x] - uf + rnd) >> sh;
+        vf += ((int32_t)vcol[x] - vf + rnd) >> sh;
+        ucol[x] = (int16_t)uf;
+        vcol[x] = (int16_t)vf;
     }
     for (int x = CVBS_OUT_W - 1; x >= 0; x--) {
-        uf += (ucol[x] - uf + rnd) >> sh;
-        vf += (vcol[x] - vf + rnd) >> sh;
-        ucol[x] = uf;
-        vcol[x] = vf;
+        uf += ((int32_t)ucol[x] - uf + rnd) >> sh;
+        vf += ((int32_t)vcol[x] - vf + rnd) >> sh;
+        ucol[x] = (int16_t)uf;
+        vcol[x] = (int16_t)vf;
     }
 }
 
@@ -1436,20 +1454,23 @@ static void rk_pq_luma_detail(int16_t *ycol, const int16_t *ccol, const int16_t 
  * the colour killer and PAL switch, the black level, the burst rotation of the filtered p, q
  * into u, v (the filters are linear, so rotating after them is the same up to rounding), the
  * vertical filters, the matrix and the row. */
-/* The front's working memory (one per worker; the back never reads it). */
+/* The front's working memory (one per worker, cache-line aligned; the back never reads it). */
 struct rk_front_scratch {
     int16_t lbuf[RK_FX_WARM + 2048 + 2], xbuf[RK_FX_WARM + 2048 + 2];
     uint8_t bbuf[RK_FX_WARM + 2048];
     int16_t ti0[CVBS_OUT_W], tip[CVBS_OUT_W], tin[CVBS_OUT_W];
     int16_t tf0[CVBS_OUT_W], tfp[CVBS_OUT_W], tfn[CVBS_OUT_W];
-};
+    int16_t tc[CVBS_OUT_W], ts[CVBS_OUT_W];         /* worker-local short-line subcarrier scratch */
+} __attribute__((aligned(64)));
 
-/* What the front leaves for the back (one per line of a worker's batch). */
+/* What the front leaves for the back (one per line of a worker's batch).
+ * Compact ~5.1 KiB working set (down from ~10.3 KiB): cp/cq are int16_t (|p|,|q| < 2^15) and
+ * short-line subcarrier clamping is represented by (short_x, short_c, short_s) instead of 2.5 KiB. */
 struct rk_front {
     int16_t ya[CVBS_OUT_W], ccol[CVBS_OUT_W];       /* comb luma (blank not yet taken off), chroma */
-    int32_t cp[CVBS_OUT_W], cq[CVBS_OUT_W];         /* chroma x cos / x sin, low-passed */
-    int16_t tc[CVBS_OUT_W], ts[CVBS_OUT_W];         /* the subcarrier of a short line (cc / cs) */
-    const int16_t *cc, *cs;                         /* the subcarrier at each pixel (TX or tc/ts) */
+    int16_t cp[CVBS_OUT_W], cq[CVBS_OUT_W];         /* chroma x cos / x sin, low-passed */
+    uint16_t short_x;                               /* CVBS_OUT_W on nominal lines; clamp index if short */
+    int16_t short_c, short_s;                       /* clamped subcarrier value for x >= short_x */
     float blank_f, inv;                             /* the line's own levels (C2) */
     float noise;                                    /* the sync tip's noise / span^2, or < 0 */
     unsigned clicks;
@@ -1457,16 +1478,14 @@ struct rk_front {
     int cn;
     int level;                                      /* the picture level the line is decoded at */
     int chroma;                                     /* cp / cq hold the chroma */
-};
+} __attribute__((aligned(64)));
 
 #define RK_DECODE_WORKERS_MAX 4
 /* Latency (2026-12-13): a worker takes up to RK_DECODE_BATCH queued lines at once, runs their
- * fronts, waits for its turn once and runs their backs. One line at a time cost a sleep and a
- * wake per line (~7,500 switches/s a worker on the goggles' A53s): two workers decoded slower
- * than one. ~10 KB a line: 8 lines x 4 workers ~330 KB. */
+ * fronts, waits for its turn once and runs their backs. ~5.1 KB a line: 8 lines x 2 workers ~81 KB. */
 #define RK_DECODE_BATCH 8
-static struct rk_front g_front[RK_DECODE_WORKERS_MAX][RK_DECODE_BATCH];
-static struct rk_front_scratch g_scratch[RK_DECODE_WORKERS_MAX];
+static struct rk_front g_front[RK_DECODE_WORKERS_MAX][RK_DECODE_BATCH] __attribute__((aligned(64)));
+static struct rk_front_scratch g_scratch[RK_DECODE_WORKERS_MAX] __attribute__((aligned(64)));
 _Static_assert(RK_DECODE_WORKERS_MAX == RK_CVBS_WORKERS_MAX, "worker counts");
 static uint64_t g_worker_ticks[RK_DECODE_WORKERS_MAX];   /* each worker adds to its own */
 
@@ -1488,46 +1507,33 @@ int rk_cvbs_worker_take(uint64_t out[RK_CVBS_WORKERS_MAX])
     return n;
 }
 
-/* p, q = c x cos, c x sin of the subcarrier at each pixel (Q12 x Q14 >> 14) */
-static void rk_fx_chroma_pq(const int16_t *cc, const int16_t *cs, const int16_t *ccol, int32_t *cp, int32_t *cq)
-{
-    int x = 0;
-#if RK_NEON
-    for (; x + 8 <= CVBS_OUT_W; x += 8) {
-        int16x8_t c = vld1q_s16(cc + x), s = vld1q_s16(cs + x), k = vld1q_s16(ccol + x);
-        vst1q_s32(cp + x, vrshrq_n_s32(vmull_s16(vget_low_s16(k), vget_low_s16(c)), 14));
-        vst1q_s32(cp + x + 4, vrshrq_n_s32(vmull_high_s16(k, c), 14));
-        vst1q_s32(cq + x, vrshrq_n_s32(vmull_s16(vget_low_s16(k), vget_low_s16(s)), 14));
-        vst1q_s32(cq + x + 4, vrshrq_n_s32(vmull_high_s16(k, s), 14));
-    }
-#endif
-    for (; x < CVBS_OUT_W; x++) {
-        cp[x] = (ccol[x] * cc[x] + 8192) >> 14;
-        cq[x] = (ccol[x] * cs[x] + 8192) >> 14;
-    }
-}
-
-/* u, v from the low-passed p, q: the burst rotation (bc2, bs2: Q12 x the gain), within +-65535
+/* u, v from the low-passed int16_t p, q: the burst rotation (bc2, bs2: Q12 x the gain), within +-65535
  * (|p|, |q| < 2^15 and |bc2|, |bs2| < 2^14, so each sum stays in 32 bits); vneg: V negated */
-static void rk_fx_rotate(const int32_t *cp, const int32_t *cq, int32_t bc2, int32_t bs2, int vneg,
+static void rk_fx_rotate(const int16_t *cp, const int16_t *cq, int32_t bc2, int32_t bs2, int vneg,
                          int32_t *ucol, int32_t *vcol)
 {
     int x = 0;
     const int32_t vs = vneg ? -1 : 1;
 #if RK_NEON
     const int32x4_t hi = vdupq_n_s32(65535), lo = vdupq_n_s32(-65535);
-    for (; x + 4 <= CVBS_OUT_W; x += 4) {
-        int32x4_t p = vld1q_s32(cp + x), q = vld1q_s32(cq + x);
-        int32x4_t u = vrshrq_n_s32(vmlaq_n_s32(vmulq_n_s32(p, bc2), q, bs2), 12);
-        int32x4_t v = vrshrq_n_s32(vmlsq_n_s32(vmulq_n_s32(p, bs2), q, bc2), 12);
-        if (vneg) v = vnegq_s32(v);
-        vst1q_s32(ucol + x, vminq_s32(hi, vmaxq_s32(lo, u)));
-        vst1q_s32(vcol + x, vminq_s32(hi, vmaxq_s32(lo, v)));
+    for (; x + 8 <= CVBS_OUT_W; x += 8) {
+        int16x8_t p8 = vld1q_s16(cp + x), q8 = vld1q_s16(cq + x);
+        int32x4_t pl = vmovl_s16(vget_low_s16(p8)), ph = vmovl_high_s16(p8);
+        int32x4_t ql = vmovl_s16(vget_low_s16(q8)), qh = vmovl_high_s16(q8);
+        int32x4_t ul = vrshrq_n_s32(vmlaq_n_s32(vmulq_n_s32(pl, bc2), ql, bs2), 12);
+        int32x4_t uh = vrshrq_n_s32(vmlaq_n_s32(vmulq_n_s32(ph, bc2), qh, bs2), 12);
+        int32x4_t vl = vrshrq_n_s32(vmlsq_n_s32(vmulq_n_s32(pl, bs2), ql, bc2), 12);
+        int32x4_t vh = vrshrq_n_s32(vmlsq_n_s32(vmulq_n_s32(ph, bs2), qh, bc2), 12);
+        if (vneg) { vl = vnegq_s32(vl); vh = vnegq_s32(vh); }
+        vst1q_s32(ucol + x,     vminq_s32(hi, vmaxq_s32(lo, ul)));
+        vst1q_s32(ucol + x + 4, vminq_s32(hi, vmaxq_s32(lo, uh)));
+        vst1q_s32(vcol + x,     vminq_s32(hi, vmaxq_s32(lo, vl)));
+        vst1q_s32(vcol + x + 4, vminq_s32(hi, vmaxq_s32(lo, vh)));
     }
 #endif
     for (; x < CVBS_OUT_W; x++) {
-        int32_t u = (cp[x] * bc2 + cq[x] * bs2 + 2048) >> 12;
-        int32_t v = vs * ((cp[x] * bs2 - cq[x] * bc2 + 2048) >> 12);
+        int32_t u = ((int32_t)cp[x] * bc2 + (int32_t)cq[x] * bs2 + 2048) >> 12;
+        int32_t v = vs * (((int32_t)cp[x] * bs2 - (int32_t)cq[x] * bc2 + 2048) >> 12);
         ucol[x] = u > 65535 ? 65535 : u < -65535 ? -65535 : u;
         vcol[x] = v > 65535 ? 65535 : v < -65535 ? -65535 : v;
     }
@@ -1729,6 +1735,9 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
     const int16_t *i0 = TX.i0, *ip = TX.ip, *in = TX.in, *f0 = TX.f0, *fp = TX.fp, *fn = TX.fn;
     const int16_t *cc = TX.c, *cs = TX.s;
     const int sc_margin = (int)sc_half_f + 2;
+    f->short_x = CVBS_OUT_W;
+    f->short_c = 0;
+    f->short_s = 0;
     if (TX.last > (float)(n - sc_margin - 2)) {
         const float w_sc = TWO_PI_F * fsc / fs;
         const float act_start = (is_pal ? 10.6f : 9.75f) * us_to_s;
@@ -1753,8 +1762,8 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
             __builtin_memcpy(tfp, TX.fp, bytes);
             __builtin_memcpy(tin, TX.in, bytes);
             __builtin_memcpy(tfn, TX.fn, bytes);
-            __builtin_memcpy(f->tc, TX.c, bytes);
-            __builtin_memcpy(f->ts, TX.s, bytes);
+            __builtin_memcpy(s->tc, TX.c, bytes);
+            __builtin_memcpy(s->ts, TX.s, bytes);
         }
         if (x_clamp < CVBS_OUT_W) {
             int16_t ci0, cf0, cip, cfp, cin, cfn, cc0, cs0;
@@ -1765,29 +1774,31 @@ static void rk_line_front(const struct rk_line_rec *r, struct rk_front *f, struc
                 ti0[x] = ci0; tf0[x] = cf0;
                 tip[x] = cip; tfp[x] = cfp;
                 tin[x] = cin; tfn[x] = cfn;
-                f->tc[x] = cc0; f->ts[x] = cs0;
+                s->tc[x] = cc0; s->ts[x] = cs0;
             }
+            f->short_x = (uint16_t)x_clamp;
+            f->short_c = cc0;
+            f->short_s = cs0;
         }
-        i0 = ti0; ip = tip; in = tin; f0 = tf0; fp = tfp; fn = tfn; cc = f->tc; cs = f->ts;
+        i0 = ti0; ip = tip; in = tin; f0 = tf0; fp = tfp; fn = tfn; cc = s->tc; cs = s->ts;
     }
-    f->cc = cc;
-    f->cs = cs;
 
-    /* 4. luma comb and chroma at each pixel; the chroma on the subcarrier, low-passed */
-    rk_fx_comb(lb, i0, f0, ip, fp, in, fn, cc == TX.c, f->ya, f->ccol);
-    if (colour && f->cn > 8 && g_pq_mode != 2) {
-        int32_t *cp = f->cp, *cq = f->cq;
-        rk_fx_chroma_pq(cc, cs, f->ccol, cp, cq);
+    /* 4. fused luma comb + chroma subcarrier mixing, then chroma LPF */
+    const int do_chroma = colour && f->cn > 8 && g_pq_mode != 2;
+    rk_fx_comb_chroma(lb, i0, f0, ip, fp, in, fn, cc == TX.c, cc, cs, f->ya, f->ccol,
+                      do_chroma ? f->cp : 0, do_chroma ? f->cq : 0);
+    if (do_chroma) {
+        int16_t *cp = f->cp, *cq = f->cq;
         if (pq_on) {
             rk_pq_chroma(cp, cq, level);
         } else {
             /* the float path's 1-pole chroma LPF (0.70 / 0.30) */
             int32_t pf = 0, qf = 0;
             for (int x = 0; x < CVBS_OUT_W; x++) {
-                pf += ((cp[x] - pf) * 9830 + 16384) >> 15;
-                qf += ((cq[x] - qf) * 9830 + 16384) >> 15;
-                cp[x] = pf;
-                cq[x] = qf;
+                pf += (((int32_t)cp[x] - pf) * 9830 + 16384) >> 15;
+                qf += (((int32_t)cq[x] - qf) * 9830 + 16384) >> 15;
+                cp[x] = (int16_t)pf;
+                cq[x] = (int16_t)qf;
             }
         }
         f->chroma = 1;
@@ -1889,7 +1900,22 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
         rk_fx_rotate(f->cp, f->cq, bc2, bs2, pal_vneg, ucol, vcol);
         if (pq_on) {
             rk_pq_chroma_vertical(ucol, vcol, r, pq_level, inv);
-            rk_pq_luma_detail(ycol, f->ccol, f->cc, f->cs, (int16_t)bc2, (int16_t)bs2, ucol, vcol, pal_vneg, pq_level);
+            const int16_t *bcc = TX.c, *bcs = TX.s;
+            if (f->short_x < CVBS_OUT_W) {
+                static int16_t stc[CVBS_OUT_W], sts[CVBS_OUT_W];
+                if (f->short_x > 0) {
+                    const unsigned bytes = (unsigned)f->short_x * (unsigned)sizeof(int16_t);
+                    __builtin_memcpy(stc, TX.c, bytes);
+                    __builtin_memcpy(sts, TX.s, bytes);
+                }
+                for (int x = (int)f->short_x; x < CVBS_OUT_W; x++) {
+                    stc[x] = f->short_c;
+                    sts[x] = f->short_s;
+                }
+                bcc = stc;
+                bcs = sts;
+            }
+            rk_pq_luma_detail(ycol, f->ccol, bcc, bcs, (int16_t)bc2, (int16_t)bs2, ucol, vcol, pal_vneg, pq_level);
         }
     }
     if (pq_level) rk_pq_luma(ycol, pq_level);
