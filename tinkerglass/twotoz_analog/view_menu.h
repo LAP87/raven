@@ -262,7 +262,7 @@ static struct vm_scene vm_scene_now(const struct view_menu *vm)
     sc.band = vm->m.band;
     sc.ch = vm->m.ch;
     sc.freq = vm->m.freq;
-    if (sc.bar && sc.osd_mode == RAVEN_TOPBAR_RAPID) {
+    if (sc.bar && sc.osd_mode == RAVEN_TOPBAR_RAPID && !sc.menu) {
         int raw_bar[4];
         raven_rapid_bar_lengths(vm->m.fusion_w, vm->m.fusion_lanes, vm->m.signal_pct,
                                 RAVEN_RAPID_BAR_MAX_W, raw_bar, NULL);
@@ -344,7 +344,7 @@ static void *vm_thread(void *arg)
 
         pthread_mutex_lock(&vm->mu);
         vm->done = gen;
-        if (vm->visible && vm->req == gen) {
+        if (vm->visible) {
             __atomic_store_n(&v0_menu, vm->ovl[back], __ATOMIC_SEQ_CST);
             front = back;
         }

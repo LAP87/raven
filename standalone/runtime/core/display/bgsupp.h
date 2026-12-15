@@ -18,7 +18,7 @@
 
 #include <stdint.h>
 
-#define BGSUPP_FADE_MS 700
+#define BGSUPP_FADE_MS 450
 
 typedef struct {
     int suppressed;

@@ -611,7 +611,7 @@ static int64_t bg_now_ms(void) {
 /* every round of the UI's loop: the busy state, and the background's suppression */
 static void ui_tick(void) {
     static unsigned round;
-    if (!g_bgs.fading && (++round % 3)) return;
+    if (++round % 3) return;
     void *root = __atomic_load_n(&g_root, __ATOMIC_RELAXED);
     if (!root || ui_load() <= 0) return;
     if (root != g_ul_root) ui_find_layers(root);
