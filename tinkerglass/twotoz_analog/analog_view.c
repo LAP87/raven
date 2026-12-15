@@ -11,6 +11,7 @@
 #include "video0_plane.h"
 #include "video0_aspect.h"
 #include "video0_beam.h"
+#include "ui/raven_ui.h"
 #ifndef RK_NO_RAVEN_MENU
 #include "view_menu.h"
 #else
@@ -870,7 +871,8 @@ static int stop_requested(void)
 /* Per-second viewer counters in <run>/view.stats: where VIDEO0 frames go (diagnostics). */
 struct view_stats {
     uint64_t since_us;
-    unsigned feed, presented, busy, ret_waits, loops, busy_skipped;
+    unsigned feed, presented, busy, ret_waits, loops, busy_skipped, file_frames;
+    int menu_ready, menu_open, buttons_ready, menu_allowed;
     uint64_t present_us, present_max_us, ret_wait_us;
     struct rk_video0_timing last[RK_VIDEO0_BENCH_STAGES];
 };
@@ -892,6 +894,15 @@ static void view_stats_tick(struct view_stats *vs)
                 (unsigned long long)(vs->presented ? vs->present_us / vs->presented : 0u),
                 (unsigned long long)vs->present_max_us, vs->ret_waits, (unsigned long long)vs->ret_wait_us);
         dprintf(fd, "busy_skipped=%u\n", vs->busy_skipped);
+#ifdef RK_N3
+        /* Returned buffers describe progress through the display API. The
+         * wearer still has to confirm that the picture is visible. */
+        dprintf(fd, "nv12_frames=%u\nargb_frames=%u\nplane_active=%d\ngui_lease=%d\nstandalone=%d\nreturns_total=%u\n"
+                    "menu_ready=%d\nbuttons_ready=%d\nmenu_allowed=%d\nmenu_open=%d\n",
+                vs->presented - vs->file_frames, vs->file_frames,
+                V0.active, V0.lease >= 0, V0.standalone, __atomic_load_n(&V0.returned, __ATOMIC_RELAXED),
+                vs->menu_ready, vs->buttons_ready, vs->menu_allowed, vs->menu_open);
+#endif
         unsigned n = vs->presented ? vs->presented : 1u;
         dprintf(fd, "scale_avg_us=%llu\noverlay_avg_us=%llu\nsync_avg_us=%llu\nsubmit_avg_us=%llu\n",
                 (unsigned long long)(v0_t_scale / n), (unsigned long long)(v0_t_overlay / n),
@@ -960,6 +971,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     if (psync_fd >= 0) close(psync_fd);
 
     if (v0_load_hal() < 0) {
+        stock_ui_restore();
         write_view_status("error", v0_error);
         close(lock_fd);
         show_view_failure(v0_error);
@@ -989,9 +1001,15 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     while (!stop_requested()) {
         receiver_running(start);
         vstats.loops++;
+#ifndef RK_NO_RAVEN_MENU
+        vstats.menu_allowed = v0_menu_allowed();
+        vstats.menu_ready = vm.ready;
+        vstats.buttons_ready = vm.key_fd[0] >= 0 && vm.key_fd[1] >= 0;
+        vm_poll_keys(&vm, vstats.menu_allowed);
+        vstats.menu_open = vm.open;
+#endif
         view_stats_tick(&vstats);
 #ifndef RK_NO_RAVEN_MENU
-        vm_poll_keys(&vm, V0.active && V0.lease >= 0);
         if (vm.want_exit) {
             fprintf(stderr, "menu: exit to digital\n");
             break;
@@ -1108,6 +1126,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             if (present == 0) {
                 uint64_t took = v0_now_us() - present_t0;
                 vstats.presented++;
+                if (!native_frame) vstats.file_frames++;
                 vstats.present_us += took;
                 if (took > vstats.present_max_us) vstats.present_max_us = took;
             }
@@ -1167,12 +1186,15 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                     __atomic_add_fetch(&shared_canvas->submitted, 1u, __ATOMIC_RELAXED);
                 }
             }
-            if (V0.lease < 0 && v0_lease_take() < 0) {
+            if (v0_after_submit() < 0) {
                 snprintf(failure, sizeof failure, "%s", v0_error);
                 break;
             }
             if (!viewing_reported) {
-                write_view_status("viewing", "");
+                if (V0.standalone)
+                    write_view_status("presenting", "VIDEO0 accepted a frame. Check the picture in the goggles.");
+                else
+                    write_view_status("viewing", "");
                 viewing_reported = 1;
             }
             start->tune_sent = 0;

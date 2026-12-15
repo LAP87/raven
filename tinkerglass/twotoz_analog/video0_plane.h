@@ -95,8 +95,10 @@ static struct {
     int8_t plane;
     v0_buf_t buf[V0_BUFS];
     pthread_mutex_t mu;
-    uint32_t pushed;
+    uint32_t pushed, returned;
     int lease;
+    int standalone;               /* RAM viewer has completed its one GUI negotiation */
+    uint64_t marker_until_us;
     int gui_hidden;               /* the GUI plane was hidden directly (no core.display here) */
     int active;
     int return_fd, waiting_for_buffer;
@@ -140,6 +142,7 @@ static int v0_on_pop(void *inst, int8_t plane, void *fb, void *user)
     for (int i = 0; i < V0_BUFS; i++) {
         if (V0.buf[i].fb != fb || V0.buf[i].state != V0_QUEUED) continue;
         const uint32_t seq = V0.buf[i].seq;
+        __atomic_add_fetch(&V0.returned, 1u, __ATOMIC_RELAXED);
         if (V0.bench && V0.buf[i].submit_us)
             rk_video0_timing_add(&V0.bench->video0_timing[RK_VIDEO0_RETURN],
                                  V0.buf[i].submit_us, v0_now_us());
@@ -179,7 +182,7 @@ static ssize_t v0_lease_line(int fd, const char *keys)
 }
 
 /* Change the claimed buttons of a held lease (core.display rereads it every loop). */
-static int v0_lease_keys(const char *keys)
+static inline int v0_lease_keys(const char *keys)
 {
     snprintf(V0.lease_keys, sizeof V0.lease_keys, "%s", keys ? keys : "");
     if (V0.lease < 0) return 0;
@@ -257,11 +260,40 @@ static int v0_lease_take(void)
 
 static void v0_lease_give(void)
 {
+    V0.standalone = 0;
+    V0.marker_until_us = 0;
     v0_gui_restore_direct();
     if (V0.lease < 0) return;
     unlink(V0.lease_path);
     close(V0.lease);
     V0.lease = -1;
+}
+
+/* Called only after VIDEO0 accepted a frame. A standalone viewer without
+ * core.display will never own a lease fd. Do not retry its one-second wait
+ * for each picture, and do not invent a lease for the menu. */
+static int v0_after_submit(void)
+{
+    if (V0.lease >= 0 || V0.standalone) return 0;
+    int rc = v0_lease_take();
+#ifdef RK_N3
+    if (!rc && !getenv("TG_MOD_ID")) {
+        V0.standalone = 1;
+        fprintf(stderr, "VIDEO0: standalone, GUI lease=%d, direct blend=%d\n",
+                V0.lease >= 0, V0.gui_hidden);
+    }
+#endif
+    return rc;
+}
+
+static inline int v0_menu_allowed(void)
+{
+    if (!V0.active) return 0;
+    if (!V0.standalone) return V0.lease >= 0;
+    /* A submitted buffer is no evidence that the stock UI has let go of the
+     * buttons. Unknown service state must also keep the menu closed. */
+    char state[PROP_VALUE_MAX] = "";
+    return __system_property_get("init.svc.dji_glasses", state) > 0 && !strcmp(state, "stopped");
 }
 
 static int v0_load_hal(void)
@@ -430,9 +462,13 @@ static int v0_open_plane(int (*should_stop)(void))
     }
     pthread_mutex_lock(&V0.mu);
     for (int i = 0; i < V0_BUFS; i++) V0.buf[i].state = V0_FREE;
+    __atomic_store_n(&V0.returned, 0u, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&V0.mu);
     v0_init_panel_timing_state();
     V0.active = 1;
+#ifdef RK_N3
+    if (!getenv("TG_MOD_ID")) V0.marker_until_us = v0_now_us() + 5000000u;
+#endif
     return 0;
 }
 
@@ -574,11 +610,45 @@ static inline void v0_triple_uv(const uint8_t *in, uint8_t *out)
 struct v0_layers {
     const struct rk_osd_raster *osd;
     const struct raven_ovl *menu;
+    int marker;
 };
+
+/* Short bench marker on the actual NV12 output, even without fonts or buttons.
+ * Blend only the rows being written, including partial updates in beam mode. */
+static int v0_marker_active(void)
+{
+#ifdef RK_N3
+    if (V0.marker_until_us && v0_now_us() >= V0.marker_until_us) V0.marker_until_us = 0;
+    return V0.marker_until_us != 0;
+#else
+    return 0;
+#endif
+}
+
+#ifdef RK_N3
+enum { MARK_LEFT = 48, MARK_TOP = 100, MARK_SCALE = 4, MARK_W = 208, MARK_H = 44 };
+static void v0_marker_row(uint8_t *row, unsigned line, unsigned uv)
+{
+    unsigned r = line - MARK_TOP;
+    if (r >= MARK_H) return;
+    memset(row + MARK_LEFT, uv ? 128 : 16, MARK_W);
+    if (uv || r < 8 || r >= 8 + 7 * MARK_SCALE) return;
+    static const char label[] = "RAVEN N3";
+    for (unsigned i = 0; i < sizeof(label) - 1; i++) {
+        uint8_t bits = rk_osd_glyph(label[i])[(r - 8) / MARK_SCALE];
+        for (unsigned c = 0; c < 5; c++)
+            if (bits & (0x10u >> c))
+                memset(row + MARK_LEFT + 8 + (6*i + c) * MARK_SCALE, 235, MARK_SCALE);
+    }
+}
+#endif
 
 static int v0_active(void *ctx, unsigned y, unsigned uv)
 {
     const struct v0_layers *l = ctx;
+#ifdef RK_N3
+    if (l->marker && (y << uv) - MARK_TOP < MARK_H) return 1;
+#endif
     return (l->osd && rk_osd_row_active(l->osd, (y << uv) / 3)) ||
            (uv ? raven_ovl_uv_active(l->menu, y) : raven_ovl_y_active(l->menu, y));
 }
@@ -603,6 +673,9 @@ static void v0_blend(void *ctx, unsigned y, unsigned uv, uint8_t *row)
     if (uv) {
         if (raven_ovl_uv_active(l->menu, y)) raven_ovl_uv_row(l->menu, y, row);
     } else if (raven_ovl_y_active(l->menu, y)) raven_ovl_y_row(l->menu, y, row);
+#ifdef RK_N3
+    if (l->marker) v0_marker_row(row, y << uv, uv);
+#endif
 }
 
 static unsigned v0_width = V0_PANEL_W;
@@ -677,7 +750,7 @@ static void v0_scale_nv12_rows(const uint8_t *src_y, const uint8_t *src_uv,
                                uint8_t *y_plane, uint8_t *uv_plane, uint32_t stride)
 {
     v0_filter_init(&v0_filter_g, v0_width);
-    struct v0_layers layers = {v0_osd, v0_menu_take()};
+    struct v0_layers layers = {v0_osd, v0_menu_take(), v0_marker_active()};
     struct v0_scale_job j = { src_y, src_uv, height, first, end, {0, 0}, {0, 0}, 0,
                               y_plane, uv_plane, stride, &layers };
     for (unsigned uv = 0; uv <= 1; ++uv) {
@@ -737,7 +810,20 @@ static int v0_present_frame(const uint32_t *argb, const struct rk_nv12_pixels *n
         v0_scale_nv12_rows(nv12->y + crop * RK_CANVAS_WIDTH,
                            nv12->uv + (crop / 2) * RK_CANVAS_WIDTH,
                            height, 0, height, 0, b->y, b->uv, b->stride);
-    } else v0_scale3_nv12(argb, b->y, b->uv, b->stride);
+    } else {
+        v0_scale3_nv12(argb, b->y, b->uv, b->stride);
+#ifdef RK_N3
+        /* The file canvas skips the normal NV12 scaler and its menu blend. */
+        struct v0_layers layers = {NULL, v0_menu_take(), v0_marker_active()};
+        if (layers.menu || layers.marker) {
+            for (unsigned r = 0; r < V0_PANEL_H; r++) {
+                v0_blend(&layers, r, 0, (uint8_t *)b->y + r * b->stride);
+                if (!(r & 1u)) v0_blend(&layers, r / 2, 1, b->uv + (r / 2) * b->stride);
+            }
+        }
+        v0_menu_drop();
+#endif
+    }
     uint64_t t1 = v0_now_us();
     if (overlay) overlay(context, b->y, b->uv, b->stride, 3u, V0_PANEL_H);
     uint64_t t2 = v0_now_us();
