@@ -544,55 +544,23 @@ static int g_beam_enabled;
 static int g_canvas_viewer;   /* the shared canvas came from analog_view (--canvas-fd) */
 static u32 g_gateb_cfg;        /* <ipc>/gateb: 1 = arm gate B after a tune (stop the RX steal) */
 
-/* Reserve space for legacy firmware. Each URB requests one negotiated FM block directly
- * into a slot from the unified USB + FM ring pool (zero-copy when a full block lands in one URB). */
+/* Reserve space for legacy firmware. Each URB requests one negotiated FM block. */
 #define CAP_CHUNK  RK_FM_BLOCK_MAX
-#define CAP_URBS   24u
+#define CAP_URBS   32u
 #define SB_BYTES   RK_FM_BLOCK_MAX
-#define SB_N       48u                    /* ~51 ms at 16 KiB, ~102 ms at 32 KiB */
-#define SB_POOL    (CAP_URBS + SB_N)      /* 72 shared slots: CAP_URBS in USB + up to SB_N in FM ring */
 static u32 g_stream_modes;
 static inline u32 ld_acq(const u32 *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static int g_short_blocks = 1;
 #define SB_HDR     32u
 #define SB_MAGIC   0x31424b52u   /* RKB1 */
 static struct usbdevfs_urb g_urb[CAP_URBS];
-static u8  g_urb_slot[CAP_URBS];          /* pool slot currently owned by each USB URB */
-static u8  g_free_stack[SB_POOL];         /* reader-thread-only free slot stack */
-static u32 g_free_n;
-static u32 g_reclaimed;                   /* mirrors g_sr as reader reclaims released FM-ring slots */
-static int g_pool_inited;
-static u8  g_sring[SB_POOL][SB_BYTES] __attribute__((aligned(8)));
-static u8  g_sring_idx[SB_N];             /* pool slot index for each FM-ring entry */
-static u32 g_sreq[SB_N];
-static u64 g_sring_rx_us[SB_N];
-static u8  g_sscratch[SB_BYTES] __attribute__((aligned(8)));
-static u32 g_sw, g_sr;
+static u8  g_bounce[CAP_URBS][CAP_CHUNK];
 static u64 g_usb_copy_bytes;
 static u32 g_cap_inflight;   /* URBs on the wire (shared by cap_submit / cap_reap_one) */
 static struct usbdevfs_urb g_cap_out;
 static struct odji_req g_cap_request;
 static int g_cap_out_busy;
 static u32 g_usb_windows, g_usb_prefetches; /* written only by the reader thread */
-
-static void cap_pool_init(void)
-{
-    if (g_pool_inited) return;
-    for (u32 i = 0; i < CAP_URBS; i++) g_urb_slot[i] = (u8)i;
-    g_free_n = 0u;
-    for (u32 i = CAP_URBS; i < SB_POOL; i++) g_free_stack[g_free_n++] = (u8)i;
-    g_reclaimed = ld_acq(&g_sr);
-    g_pool_inited = 1;
-}
-
-static void cap_reclaim(void)
-{
-    u32 sr = ld_acq(&g_sr);
-    while (g_reclaimed != sr) {
-        g_free_stack[g_free_n++] = g_sring_idx[g_reclaimed % SB_N];
-        g_reclaimed++;
-    }
-}
 
 static void cap_log(const char *what, s64 v)
 {
@@ -611,7 +579,7 @@ static int cap_submit(u32 i)
     memset(u, 0, sizeof(*u));
     u->type = USBDEVFS_URB_TYPE_BULK;
     u->endpoint = (u8)EP_IN;
-    u->buffer = g_sring[g_urb_slot[i]];
+    u->buffer = g_bounce[i];
     u->buffer_length = (s32)rk_fm_block_bytes(ld_acq(&g_stream_modes));
     s64 r = sys_ioctl(g_usb, USBDEVFS_SUBMITURB, u);
     if (r < 0) { cap_log("submit errno", r); return -1; }
@@ -653,6 +621,7 @@ static void cap_cancel_all(void)
     g_cap_out_busy = 0;
 }
 
+#define SB_N          48u                    /* ~51 ms at 16 KiB, ~102 ms at 32 KiB */
 #define SB_DEFAULT_BLOCKS 64u                 /* ~68 ms at 16 KiB, one request queued ahead */
 static u32 g_usb_window_blocks = SB_DEFAULT_BLOCKS;
 static u64 g_usb_last_block_us;
@@ -688,6 +657,11 @@ static void max_u32(u32 *v, u64 x) { if (x > 0xffffffffu) x = 0xffffffffu;
     if ((u32)x > __atomic_load_n(v, __ATOMIC_RELAXED)) __atomic_store_n(v, (u32)x, __ATOMIC_RELAXED); }
 #define SB_SHED       16u                    /* ~17 ms backlog before shedding a field */
 
+static u8  g_sring[SB_N][SB_BYTES] __attribute__((aligned(8)));
+static u32 g_sreq[SB_N];
+static u64 g_sring_rx_us[SB_N];
+static u8  g_sscratch[SB_BYTES] __attribute__((aligned(8)));
+static u32 g_sw, g_sr;
 static int g_stream_want;
 static int g_reader_busy;
 static int g_stream_ok = 1;
@@ -1303,30 +1277,21 @@ static int cap_send_stream_request(void)
  * cursor until all bytes have been consumed, then immediately return its buffer to USB. */
 struct cap_reader { struct usbdevfs_urb *in; u32 offset; };
 
-static struct usbdevfs_urb *cap_reap_in(u64 deadline)
-{
-    for (;;) {
-        struct usbdevfs_urb *u;
-        if (cap_reap_one(deadline, &u) != 1) return NULL;
-        if (u == &g_cap_out) {
-            if (u->status || u->actual_length != u->buffer_length) return NULL;
-            continue;
-        }
-        if (u->status || u->actual_length < 0 || u->actual_length > u->buffer_length) {
-            cap_log("stream: IN completion", u->status);
-            return NULL;
-        }
-        return u;
-    }
-}
-
 static int cap_read_exact(struct cap_reader *reader, void *buffer, u32 left, u64 deadline)
 {
     u8 *dst = buffer;
     while (left) {
         if (!reader->in) {
-            struct usbdevfs_urb *u = cap_reap_in(deadline);
-            if (!u) return -1;
+            struct usbdevfs_urb *u;
+            if (cap_reap_one(deadline, &u) != 1) return -1;
+            if (u == &g_cap_out) {
+                if (u->status || u->actual_length != u->buffer_length) return -1;
+                continue;
+            }
+            if (u->status || u->actual_length < 0 || u->actual_length > u->buffer_length) {
+                cap_log("stream: IN completion", u->status);
+                return -1;
+            }
             reader->in = u;
             reader->offset = 0;
         }
@@ -1385,63 +1350,22 @@ static int stream_request(struct cap_reader *reader, u32 req_no, int *next)
             *next = 1;
             st_rel(&g_usb_prefetches, ld_acq(&g_usb_prefetches) + 1u);
         }
-        cap_reclaim();
         u32 w = g_sw;
-        int save = !wrong_format && w - ld_acq(&g_sr) < SB_N && g_free_n > 0u;
-        u8 *slot = NULL;
-        u8 slot_idx = 0;
-        int zero_copy = 0;
-        /* Zero-copy fast path: when no partial URB is buffered and the next IN URB delivers
-         * one complete FM block, swap its buffer slot straight into the FM ring with no memcpy. */
-        if (save && !reader->in) {
-            struct usbdevfs_urb *u = cap_reap_in(deadline);
-            if (!u) {
-                cap_log("stream: incomplete payload at", at);
-                return -1;
-            }
-            if (u->actual_length == (s32)bytes) {
-                u32 ui = (u32)(u - g_urb);
-                slot_idx = g_urb_slot[ui];
-                slot = g_sring[slot_idx];
-                g_urb_slot[ui] = g_free_stack[--g_free_n];
-                if (cap_submit(ui) != 0) {
-                    g_free_stack[g_free_n++] = slot_idx;
-                    return -1;
-                }
-                zero_copy = 1;
-            } else {
-                reader->in = u;
-                reader->offset = 0;
-            }
+        int save = !wrong_format && w - ld_acq(&g_sr) < SB_N;
+        u8 *slot = save ? g_sring[w % SB_N] : g_sscratch;
+        if (cap_read_exact(reader, slot, bytes, deadline) < 0) {
+            cap_log("stream: incomplete payload at", at);
+            return -1;
         }
-        if (!zero_copy) {
-            if (save) {
-                slot_idx = g_free_stack[--g_free_n];
-                slot = g_sring[slot_idx];
-            } else {
-                slot = g_sscratch;
-            }
-            if (cap_read_exact(reader, slot, bytes, deadline) < 0) {
-                if (save) g_free_stack[g_free_n++] = slot_idx;
-                cap_log("stream: incomplete payload at", at);
-                return -1;
-            }
-            if (g_bench) bench_count_copy(&g_usb_copy_bytes, bytes);
-        }
+        if (g_bench) bench_count_copy(&g_usb_copy_bytes, bytes);
         const u32 *h = (const u32 *)(const void *)slot;
         int valid_magic = h[0] == SB_MAGIC;
         u32 ns = h[6], info = h[7];
-        if (!valid_magic || ns > bytes - SB_HDR) {
-            if (save) g_free_stack[g_free_n++] = slot_idx;
-            return -1;
-        }
+        if (!valid_magic || ns > bytes - SB_HDR) return -1;
         count_work(&g_rx_blocks, 1u);
         if (!ns) count_work(&g_rx_empty, 1u);
         if ((info & 0xffu) != RK_FMT_FM_S8) wrong_format = 1;
-        if (wrong_format) {
-            if (save) g_free_stack[g_free_n++] = slot_idx;
-            continue;
-        }
+        if (wrong_format) continue;
         if (g_bench && ns && ((info >> 8) & 0xffu) == 1u) {
             u64 samples = __atomic_load_n(&g_bench_usb_samples, __ATOMIC_RELAXED);
             __atomic_store_n(&g_bench_usb_samples, samples + ns, __ATOMIC_RELAXED);
@@ -1468,7 +1392,6 @@ static int stream_request(struct cap_reader *reader, u32 req_no, int *next)
             g_rx_last_us = received;
         }
         if (save) {
-            g_sring_idx[w % SB_N] = slot_idx;
             g_sreq[w % SB_N] = req_no;
             g_sring_rx_us[w % SB_N] = received;
             st_rel(&g_sw, w + 1u);
@@ -1490,8 +1413,6 @@ static void reader_main(void)
         sti(&g_reader_busy, 1);
         if (!ldi(&g_stream_want)) { sti(&g_reader_busy, 0); continue; }
         int r = 0, next = 0;
-        cap_pool_init();
-        cap_reclaim();
         for (u32 i = 0; i < CAP_URBS; i++) {
             if (cap_submit(i) == 0) continue;
             r = -1;
@@ -1852,7 +1773,7 @@ static void demod_main(void)
             }
         }
         u64 t0 = now_us();
-        u8 *b = g_sring[g_sring_idx[rd % SB_N]];
+        u8 *b = g_sring[rd % SB_N];
         const u32 *h = (const u32 *)(const void *)b;
         u64 ab = (u64)h[2] | ((u64)h[3] << 32);
         u32 req = g_sreq[rd % SB_N], ns = h[6];
