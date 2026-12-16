@@ -2303,12 +2303,9 @@ static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
     float glob_span   = d->white_level - d->sync_level;
     if (glob_span < 0.05f) glob_span = 0.05f;
     float video_span = glob_span * 0.7143f;
-    /* Anchor sync/blank midpoint and calibrated video span whenever this line shows a
-     * valid physical sync pulse, even if a bright lamp inflates active-video white_level. */
-    if (line_sync_h > 0.04f && line_sync_h < glob_span * 0.55f) {
+    if (line_sync_h > glob_span * 0.14f && line_sync_h < glob_span * 0.45f) {
         /* 40 IRE sync -> 100 IRE white = 2.5 * sync_h */
-        float sync_vspan = line_sync_h * 2.5f;
-        video_span = (video_span > sync_vspan * 1.4f) ? sync_vspan : (0.65f * sync_vspan + 0.35f * video_span);
+        video_span = 0.65f * (line_sync_h * 2.5f) + 0.35f * video_span;
         /* Anchor sync_thr_locked at exact 50% sync-to-blanking midpoint (20 IRE, bright-scene invariant) */
         if (d->hsync_locked) {
             float mid = 0.5f * (sync_avg + blank_avg);
@@ -2895,7 +2892,8 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
             uint64_t edge = g_fs.edge;
             if (edge < g_st.line_start) edge = g_st.line_start;
             if (edge > now) edge = now;
-            if (d->hsync_locked && min_phase_ok) {
+            if (d->hsync_locked && min_phase_ok && d->hsync_count >= 8u && d->vsync_count >= 2u &&
+                d->missed_hsync == 0) {
                 float pred_pos = d->line_pos + 4.0f - (float)(now - edge);
                 float err = pred_pos - g_fs.k_nom;
                 if (err < -g_fs.k_lock_win || err > g_fs.k_lock_win)
