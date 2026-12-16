@@ -349,7 +349,9 @@ static popmap *g_pm;                         /* worker only */
 static volatile int g_pop_pending;           /* an apply is queued */
 static volatile uint32_t g_pop_have;         /* the frame the bitmap holds (0: none usable) */
 /* UI thread only */
-static void *g_pop_view, *g_pop_raw, *g_pop_group, *g_pop_parent;
+static void *g_pop_view, *g_pop_raw, *g_pop_group, *g_pop_parent, *g_pop_spare;
+static XPoint g_pop_spare_sz;
+static XRect g_pop_at;
 static popmap *g_pop_pm;                     /* the popup the view shows */
 
 typedef int (*needs_update_fn)(void *root);
@@ -386,9 +388,12 @@ static void popup_remove(void *arg) {
     popmap *pm = arg;
     if (pm == g_pop_pm) {
         popup_ack(0);
-        if (g_pop_group && g_pop_parent) E.remove(g_pop_parent, g_pop_group);
+        if (g_pop_group && g_pop_parent) {
+            E.remove(g_pop_parent, g_pop_group);
+            E.invalidate(g_pop_parent, g_pop_at);
+        }
         /* the group, the view, its ResourcesBitmap and the bitmap are the UI's garbage now */
-        g_pop_group = g_pop_view = g_pop_raw = NULL;
+        g_pop_group = g_pop_view = g_pop_raw = g_pop_parent = NULL;
         g_pop_pm = NULL;
         __atomic_store_n(&g_pop_have, 0, __ATOMIC_RELAXED);
     }
@@ -424,16 +429,40 @@ static void popup_apply(void *arg) {
     if (!root || ew_load() <= 0 || !seq) goto out;
     if (g_pop_view && g_pop_pm != pm) goto out;   /* not reached: the old popup's remove runs first */
     tg_popup_rect a = { 0, 0, hd->w, hd->h };
+    void *raw = g_pop_raw;
+    unsigned char *res = NULL;
+    void *view = NULL, *group = NULL;
+    XPoint sz = { hd->w, hd->h };
     if (!g_pop_view) {
-        XPoint sz = { hd->w, hd->h }, dl = { 0, 0 };
-        void *raw = E.create_bmp(EW_FMT_RGBA, sz, dl, 1);
-        unsigned char *res = raw ? E.new_obj(E.vmt_res_bmp, 0) : NULL;
-        void *view = res ? E.new_obj(E.vmt_image, 0) : NULL;
-        void *group = view ? E.new_obj(E.vmt_group, 0) : NULL;
+        XPoint dl = { 0, 0 };
+        raw = g_pop_spare && g_pop_spare_sz.x == sz.x && g_pop_spare_sz.y == sz.y ? g_pop_spare
+                                                                                 : E.create_bmp(EW_FMT_RGBA, sz, dl, 1);
+        if (raw == g_pop_spare) g_pop_spare = NULL;
+        res = raw ? E.new_obj(E.vmt_res_bmp, 0) : NULL;
+        view = res ? E.new_obj(E.vmt_image, 0) : NULL;
+        group = view ? E.new_obj(E.vmt_group, 0) : NULL;
         /* a failure is not retried for this frame (no log line every 20 ms); no ack, so the app
          * goes full screen */
-        if (!group) { TG_LOG(H, TG_WARN, "popup: no bitmap, view or group"); goto failed; }
-        if (popup_copy(raw, hd, a) < 0) { TG_LOG(H, TG_WARN, "popup: bitmap not writable"); goto failed; }
+        if (!group || popup_copy(raw, hd, a) < 0) {
+            TG_LOG(H, TG_WARN, "popup: %s", group ? "bitmap not writable" : "no bitmap, view or group");
+            if (raw) { g_pop_spare = raw; g_pop_spare_sz = sz; }
+            goto failed;
+        }
+    } else {
+        a = tg_popup_area(hd, seq, __atomic_load_n(&g_pop_have, __ATOMIC_RELAXED));
+        if (popup_copy(raw, hd, a) < 0) goto out;
+    }
+    /* torn (the app wrote meanwhile): the whole of its newest frame, a few times, before anything is
+     * attached or acked; a card that stays torn is not attached, and the next frame is copied whole */
+    for (int again = 0; !tg_popup_end(hd, seq); again++) {
+        a = (tg_popup_rect){ 0, 0, hd->w, hd->h };
+        if (again == 3 || !(seq = tg_popup_begin(hd)) || popup_copy(raw, hd, a) < 0) {
+            if (!g_pop_view && raw) { g_pop_spare = raw; g_pop_spare_sz = sz; }
+            __atomic_store_n(&g_pop_have, 0, __ATOMIC_RELAXED);
+            goto out;
+        }
+    }
+    if (!g_pop_view) {
         /* a ResourcesBitmap around the raw bitmap, as core.menu does for its icons */
         unsigned char *rb = raw;
         *(void **)(res + 40) = raw;
@@ -448,15 +477,12 @@ static void popup_apply(void *arg) {
         E.add(group, view, 0);
         E.add(root, group, 0);
         g_pop_parent = root;
+        g_pop_at = r;
         g_pop_group = group; g_pop_view = view; g_pop_raw = raw; g_pop_pm = pm;
         TG_LOG(H, TG_INFO, "popup shown (%dx%d at %d,%d)", hd->w, hd->h, hd->x, hd->y);
         popup_ack(1);
-    } else {
-        a = tg_popup_area(hd, seq, __atomic_load_n(&g_pop_have, __ATOMIC_RELAXED));
-        if (popup_copy(g_pop_raw, hd, a) < 0) goto out;
     }
-    /* torn (the app wrote meanwhile): the next frame is copied whole */
-    __atomic_store_n(&g_pop_have, tg_popup_end(hd, seq) ? seq : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pop_have, seq, __ATOMIC_RELAXED);
     { void (*top)(void *, void *) = dlsym(RTLD_DEFAULT, "CoreGroup__RestackTop");
       if (top) top(g_pop_parent, g_pop_group); }
     XRect dirty = { a.x0, a.y0, a.x1, a.y1 };

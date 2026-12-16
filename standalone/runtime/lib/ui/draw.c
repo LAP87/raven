@@ -150,19 +150,35 @@ static unsigned corner_cov(int px, int py, int x, int y, int w, int h, int r) {
     return c <= 0 ? 0 : c >= 1 ? 255 : (unsigned)(c * 255);
 }
 
+/* A run of pixels with one coverage of 255: an opaque colour is stored as it is; a translucent one is blended once per
+ * run of equal pixels below it, which on a panel is nearly the whole run. */
+static void span(uint32_t *d, int n, uint32_t argb) {
+    if (n <= 0 || !(argb >> 24)) return;
+    if (argb >> 24 == 255) { for (int i = 0; i < n; i++) d[i] = argb; return; }
+    uint32_t under = d[0], over = d[0];
+    blend(&over, argb, 255);
+    for (int i = 0; i < n; i++) {
+        if (d[i] != under) { under = over = d[i]; blend(&over, argb, 255); }
+        d[i] = over;
+    }
+}
+
 void tg_ui_rect(tg_ui *ui, int x, int y, int w, int h, int r, uint32_t argb) {
+    if (w <= 0 || h <= 0) return;
+    if (r < 0) r = 0;
     if (r * 2 > w) r = w / 2;
     if (r * 2 > h) r = h / 2;
     int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
     int x1 = x + w > TG_UI_W ? TG_UI_W : x + w, y1 = y + h > TG_UI_H ? TG_UI_H : y + h;
+    if (x0 >= x1 || y0 >= y1) return;
+    /* the columns between the corners */
+    int m0 = x + r < x0 ? x0 : x + r, m1 = x + w - r > x1 ? x1 : x + w - r;
     for (int py = y0; py < y1; py++) {
         uint32_t *row = ui->px + (size_t)py * TG_UI_W;
-        int corner_row = py < y + r || py >= y + h - r;
-        for (int px = x0; px < x1; px++) {
-            unsigned cov = 255;
-            if (corner_row && (px < x + r || px >= x + w - r)) cov = corner_cov(px, py, x, y, w, h, r);
-            if (cov) blend(&row[px], argb, cov);
-        }
+        if (py >= y + r && py < y + h - r) { span(row + x0, x1 - x0, argb); continue; }
+        for (int px = x0; px < x1 && px < m0; px++) { unsigned cov = corner_cov(px, py, x, y, w, h, r); if (cov) blend(&row[px], argb, cov); }
+        span(row + m0, m1 - m0, argb);
+        for (int px = m1 > m0 ? m1 : m0; px < x1; px++) { unsigned cov = corner_cov(px, py, x, y, w, h, r); if (cov) blend(&row[px], argb, cov); }
     }
 }
 
