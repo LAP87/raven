@@ -49,11 +49,14 @@ def test_osd_mode_config_persistence_and_legacy_fallback(tmp_path):
 int main(void) {
     rk_conf_t c;
 
-    /* Default is Auto (1) and low_latency enabled (1) */
+    /* Default is Auto (1) and low_latency Beam (2); legacy 0 -> Genlock (1) */
     rk_conf_parse(&c, "");
     assert(c.topbar == 1);
-    assert(c.low_latency == 1);
+    assert(c.low_latency == 2);
     assert(strcmp(rk_osd_mode_name(c.topbar), "auto") == 0);
+    rk_conf_parse(&c, "low_latency=0\n"); assert(c.low_latency == 1);
+    rk_conf_parse(&c, "low_latency=1\n"); assert(c.low_latency == 1);
+    rk_conf_parse(&c, "low_latency=2\n"); assert(c.low_latency == 2);
 
     /* Explicit osd_mode values */
     rk_conf_parse(&c, "osd_mode=classic\n"); assert(c.topbar == 2);
