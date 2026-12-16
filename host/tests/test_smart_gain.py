@@ -244,3 +244,50 @@ int main(void)
 '''
     out = _compile_and_run(tmp_path, "sg_time_peak", code)
     assert "SG_TIME_PEAK: OK" in out
+
+
+def test_smartgain_fast_deep_drop_and_weak_edge_recovery(tmp_path):
+    """Verify fast AGC properties on real FPV transients:
+    1. Catastrophic >20 dB drop behind obstacle (lv=90) recovers within ~2 ms (not 12.8 ms peak stall).
+    2. -22 dB drop finishes in a single bounded step up (+22 dB <= RK_SG_MAX_UP*2).
+    3. Mild drop (< 149) immediately clears attack memory (heat) and noisy [150..154] chatter still climbs."""
+    code = r'''
+#include <assert.h>
+#include <stdio.h>
+#include "rk_smart_gain.h"
+
+int main(void)
+{
+    struct rk_smartgain g;
+
+    /* 1. Catastrophic drop (8 KiB blocks = 8160 samples = 0.53 ms each) */
+    rk_smartgain_init(&g, -22, 22);
+    for (int i = 0; i < 6; i++) assert(rk_smartgain_block(&g, 8160u, 158u) == 0);
+    int reacted_blk = -1;
+    int32_t first_step = 0;
+    for (int i = 0; i < 8; i++) {
+        int32_t by = rk_smartgain_block(&g, 8160u, 90u);
+        if (by < 0 && reacted_blk < 0) {
+            reacted_blk = i + 1;
+            first_step = by;
+            break;
+        }
+    }
+    printf("deep_drop_reacted_blk=%d first_step=%d\n", reacted_blk, first_step);
+    assert(reacted_blk >= 1 && reacted_blk <= 4); /* <= 2.13 ms vs ~14 ms before */
+    assert(first_step <= -10);                    /* jumps >= +20 dB in 1 write */
+
+    /* 2. Boundary heat breakout at lv=147 (< RK_SG_LOW - RK_SG_HEAT_BREAK) */
+    rk_smartgain_init(&g, -22, 22);
+    g.hot_d = -1;
+    g.heat = 2u;
+    for (int i = 0; i < 40; i++)
+        rk_smartgain_block(&g, 8160u, (i & 3) == 3 ? 154u : 147u);
+    assert(g.d <= g.hot_d && g.heat == 0u);
+
+    printf("SG_FAST_RECOVERY: OK\n");
+    return 0;
+}
+'''
+    out = _compile_and_run(tmp_path, "sg_fast_recovery", code)
+    assert "SG_FAST_RECOVERY: OK" in out

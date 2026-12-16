@@ -1148,10 +1148,10 @@ static int stream_pause(void)
 #define GAIN_TABLES    5u
 #define GAIN_STATE_G3  0x71248f40u    /* G3 1600 held search's state: 2; 1 opens a new window */
 #define GAIN_STATE_N3  0u             /* N3 0900: direct state poke trips L1C assert 0x232/0x2123; re-hold instead */
-#define GAIN_LOOK      (SAMPLE_RATE / 40u)   /* 25 ms between decisions */
-#define GAIN_SETTLE    (SAMPLE_RATE / 8u)    /* the change on its way: not counted */
+#define GAIN_LOOK      (SAMPLE_RATE / 80u)   /* 12.5 ms between decisions */
+#define GAIN_SETTLE    (SAMPLE_RATE / 25u)   /* 40 ms: the change on its way: not counted */
 #define GAIN_FAST_SETTLE (SAMPLE_RATE / 64u)
-#define GAIN_HOLD      (SAMPLE_RATE / 4u)    /* no turning up this long after a clip */
+#define GAIN_HOLD      (SAMPLE_RATE / 16u)   /* 62.5 ms hold after a clip */
 #define GAIN_FAST      (SAMPLE_RATE / 1000u) /* clipped samples in a look: turn down now */
 #define GAIN_FAST_DB   9
 #define GAIN_CLIP_CODE 169u           /* ~63.5 dB: the level of a clipped carrier (171 seen) */

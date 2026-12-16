@@ -541,8 +541,20 @@ RK_COLD static int rf_gain_set(void)
     return 1;
 }
 
+/* Compute how many DMA samples currently sit unread in the IQ ring after a gain write. */
+static inline uint32_t fg_ring_behind(uint32_t base, uint32_t ring_base, uint32_t ring_len,
+                                      uint32_t rd_byte, uint32_t sb)
+{
+    uint32_t wr = REG32(base + 0x5cu) - ring_base;
+    if (wr >= ring_len) return ring_len / (sb * 4u);
+    uint32_t behind = (wr >= rd_byte) ? (wr - rd_byte) : (wr + ring_len - rd_byte);
+    uint32_t max_behind = ring_len / 2u;
+    if (behind > max_behind) behind = max_behind;
+    return behind / sb + 128u;
+}
+
 /* At each request: is the window one this can work in, and still the one it began with? */
-RK_COLD static void fg_look(uint32_t ring_n)
+RK_COLD static void fg_look(uint32_t settle_samples)
 {
     if (RK_SEARCH_BR == 0u || RK_GAIN_CHAINS == 0u) { g_fg.on = 0u; return; }
     uint32_t w[4], same = 1u, ok = REG32(RK_SEARCH_BR) == RK_SEARCH_HOLD;
@@ -575,7 +587,7 @@ RK_COLD static void fg_look(uint32_t ring_n)
     rk_fastgain_init(&g_fg.g, -(up < hi ? up : hi), (int32_t)RK_FG_STEPS - 1 - lo);
 #endif
     g_fg.in = g_fg.db;
-    g_fg.left = (int32_t)ring_n;    /* whatever is in the ring already */
+    g_fg.left = (int32_t)settle_samples;    /* only unread ring samples, never whole ring_n (17 ms) */
     g_fg.on = 1u;
     (void)rf_gain_set();            /* an earlier stream may have left the window at another gain */
 }
@@ -602,9 +614,7 @@ static uint32_t fg_block(uint32_t base, uint32_t ring_base, uint32_t ring_len, u
             return 0u;
         }
         /* the samples between the read and the write pointer were taken at the old gain */
-        uint32_t wr = REG32(base + 0x5cu) - ring_base;
-        uint32_t behind = wr >= ring_len ? ring_len : (wr >= rd_byte ? wr - rd_byte : wr + ring_len - rd_byte);
-        g_fg.left = (int32_t)(behind / sb) + 1024;
+        g_fg.left = (int32_t)fg_ring_behind(base, ring_base, ring_len, rd_byte, sb);
     }
     return 0x80u | (uint32_t)((g_fg.in + FG_GAIN_ZERO) & 0x7f);
 }
@@ -1249,7 +1259,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
 
     if (fast) {
         if (!resume) g_fg.on = g_fg.failed = 0u;
-        fg_look(ring_n);
+        fg_look(fg_ring_behind(base, ring_base, ring_len, rd_pos * sb, sb));
     } else {
         g_fg.on = 0u;
     }
