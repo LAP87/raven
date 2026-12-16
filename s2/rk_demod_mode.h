@@ -35,6 +35,20 @@ static inline uint32_t rk_fm_block_bytes(uint32_t modes)
     if (modes & RK_FM_SHORT_BLOCK_FLAG) return 16384u;
     return RK_FM_BLOCK_MAX;
 }
+/* Convert a signal-time budget (microseconds) to a bounded block count for the
+ * negotiated FM_S8 payload size (32 KiB / 16 KiB / 8 KiB). */
+static inline uint32_t rk_fm_budget_blocks(uint32_t budget_us, uint32_t block_bytes,
+                                           uint32_t sample_rate, uint32_t min_blocks,
+                                           uint32_t max_blocks)
+{
+    if (!block_bytes || !sample_rate) return min_blocks;
+    uint32_t payload = block_bytes > 32u ? block_bytes - 32u : block_bytes;
+    uint64_t want_samples = ((uint64_t)budget_us * sample_rate + 500000ull) / 1000000ull;
+    uint32_t blocks = (uint32_t)((want_samples + payload - 1u) / payload);
+    if (blocks < min_blocks) blocks = min_blocks;
+    if (blocks > max_blocks) blocks = max_blocks;
+    return blocks;
+}
 #define RK_FM_CMD_PARK_STREAM 25u
 /* 27 was RK_FM_CMD_IQ8X4_CFG (a dump format word for IQ8X4). Retired: IQ8X4 uses the stock
  * word 0x00103100 with mask 0x0f plus path-mode alignment (rk_s2_hook.c rk_cal_align). A hook

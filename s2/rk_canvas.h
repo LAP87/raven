@@ -251,6 +251,18 @@ static inline void rk_canvas_publish(struct rk_canvas_shared *shared, uint32_t s
     __atomic_store_n(&shared->front, slot, __ATOMIC_SEQ_CST);
 }
 
+/* Live video fields (MODE_ANALOG with valid field seq) require tight freshness;
+ * intentional no-signal / scanning placeholders keep the longer hold budget. */
+static inline int rk_canvas_hdr_fresh(const struct rk_canvas_header *hdr, uint64_t now_ms,
+                                      uint64_t live_max_ms, uint64_t hold_max_ms)
+{
+    if (!hdr || now_ms < hdr->published_ms) return 0;
+    uint32_t field = (hdr->reserved[RK_CANVAS_FIELD_META] == RK_CANVAS_FIELD_TAG)
+                         ? hdr->reserved[RK_CANVAS_FIELD_SEQ] : 0u;
+    uint64_t limit = (field != 0u && hdr->mode == 1u) ? live_max_ms : hold_max_ms;
+    return (now_ms - hdr->published_ms) <= limit;
+}
+
 /* Monotonic source publication gate for multi-writer canvas producers (direct field_done
  * vs main-thread render_canvas/scan_keepalive). Prevents older fields, stale epochs, or
  * obsolete blank/placeholder frames from overwriting newer live fields. */

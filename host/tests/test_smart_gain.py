@@ -204,3 +204,43 @@ int main(void)
 '''
     out = _compile_and_run(tmp_path, "sg_behavior", code)
     assert "smartgain_all: OK" in out
+
+
+def test_smartgain_time_indexed_peak_across_block_sizes(tmp_path):
+    """Peak memory must cover ~8.5 ms regardless of 8/16/32 KiB USB block size."""
+    code = r'''
+#include <assert.h>
+#include <stdio.h>
+#include "rk_smart_gain.h"
+
+static void run_trace(uint32_t blk_n)
+{
+    struct rk_smartgain g;
+    rk_smartgain_init(&g, -22, 22);
+    /* Inject a single high peak (163, just below HIGH=164) at t=0, then quiet lv=120.
+     * Both 8 KiB (~0.53 ms) and 32 KiB (~2.13 ms) must hold recent_peak >= 163 for ~8.5 ms,
+     * and release only once >8.5 ms of low input has elapsed. */
+    assert(rk_smartgain_block(&g, blk_n, 163u) == 0);
+    uint32_t elapsed = 0u;
+    int stepped_at_ms = -1;
+    for (int i = 0; i < 40; i++) {
+        int32_t by = rk_smartgain_block(&g, blk_n, 120u);
+        elapsed += blk_n;
+        if (by < 0 && stepped_at_ms < 0)
+            stepped_at_ms = (int)(elapsed * 1000ull / 15360000ull);
+    }
+    /* Must hold peak across ~12.8 ms (not drop at 3.2 ms for 8 KiB) and step up once expired */
+    assert(stepped_at_ms >= 11 && stepped_at_ms <= 16);
+}
+
+int main(void)
+{
+    run_trace(32736u); /* 32 KiB */
+    run_trace(16352u); /* 16 KiB */
+    run_trace(8160u);  /*  8 KiB */
+    printf("SG_TIME_PEAK: OK\n");
+    return 0;
+}
+'''
+    out = _compile_and_run(tmp_path, "sg_time_peak", code)
+    assert "SG_TIME_PEAK: OK" in out

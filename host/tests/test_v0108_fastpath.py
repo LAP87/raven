@@ -913,14 +913,21 @@ int main(void)
     assert(rk_fm_block_bytes(rk_fm_block_mode(caps_old, 2)) == 16384u);
     assert(rk_fm_block_bytes(rk_fm_block_mode(0u, 2)) == 32768u);
 
-    /* 2. 4-line beam stripes & tight lead bounds */
-    assert(RK_BEAM_ROWS == 4u);
+    /* 2. 8-row beam stripes (512 us PAL) & 0.1.07.1 headroom bounds */
+    assert(RK_BEAM_ROWS == 8u);
     assert(RK_BEAM_SLOTS == 32u);
-    assert(RK_BEAM_AIM_LEAD_US == 1100);
-    assert(RK_BEAM_INIT_OK_MAX_US == 2200);
-    assert(RK_BEAM_HEALTHY_MAX_US == 3200);
+    assert(RK_BEAM_MIN_LEAD_US == 1600u);
+    assert(RK_BEAM_ACTIVE_LEAD_US == 600u);
+    assert(RK_BEAM_POST_FLUSH_LEAD_US == 250u);
+    assert(RK_BEAM_AIM_MIN_US == 1200);
+    assert(RK_BEAM_AIM_LEAD_US == 1600);
+    assert(RK_BEAM_AIM_MAX_US == 3200);
+    assert(RK_BEAM_INIT_OK_MIN_US == 1000);
+    assert(RK_BEAM_INIT_OK_MAX_US == 4500);
+    assert(RK_BEAM_HEALTHY_MIN_US == 250);
+    assert(RK_BEAM_HEALTHY_MAX_US == 6500);
 
-    /* 3. Pacer rejects sloppy 3500 us initial lock and requests phase sync toward 1100 us */
+    /* 3. Pacer rejects too-tight 500 us or loose 5000 us initial lock and syncs toward 1600 us */
     struct rk_beam_pacer p;
     rk_beam_pacer_init(&p);
     struct rk_beam_clock clk = { .edge_us = 1000000u, .period_us = 16683u, .total_rows = 1144u, .blank_rows = 16u };
@@ -928,24 +935,72 @@ int main(void)
     int decided = 0;
     for (unsigned f = 0; f < RK_BEAM_WINDOW_FIELDS; f++) {
         rk_beam_pacer_begin_field(&p);
-        rk_beam_pacer_observe_row(&p, &clk, 0u, row0_t - 3500u);
+        rk_beam_pacer_observe_row(&p, &clk, 0u, row0_t - 500u);
         if (rk_beam_pacer_finish_field(&p, clk.period_us)) decided = 1;
     }
     assert(decided == 1);
     assert(p.phase_aligned == 0u);
     assert(p.need_phase_sync == 1u);
 
-    /* Tight 1200 us initial phase locks immediately without phase sync */
+    /* Healthy 2400 us initial phase locks immediately without phase sync */
     rk_beam_pacer_init(&p);
     decided = 0;
     for (unsigned f = 0; f < RK_BEAM_WINDOW_FIELDS; f++) {
         rk_beam_pacer_begin_field(&p);
-        rk_beam_pacer_observe_row(&p, &clk, 0u, row0_t - 1200u);
+        rk_beam_pacer_observe_row(&p, &clk, 0u, row0_t - 2400u);
         if (rk_beam_pacer_finish_field(&p, clk.period_us)) decided = 1;
     }
     assert(decided == 1);
     assert(p.phase_aligned == 1u);
     assert(p.need_phase_sync == 0u);
+
+    /* 4. Adaptive elastic aim: widens on late jitter, slowly tightens over clean runs */
+    int32_t base_aim = p.aim_lead_us;
+    for (unsigned f = 0; f < RK_BEAM_WINDOW_FIELDS; f++) {
+        rk_beam_pacer_begin_field(&p);
+        rk_beam_pacer_observe_row(&p, &clk, 0u, row0_t - 2400u);
+        if (f == 0u) rk_beam_pacer_note_late_field(&p, 200);
+        rk_beam_pacer_finish_field(&p, clk.period_us);
+    }
+    assert(p.aim_lead_us == base_aim + RK_BEAM_ADAPT_UP_STEP);
+    assert(p.phase_aligned == 1u && p.need_phase_sync == 0u); /* widened without blinking panel */
+    for (unsigned w = 0; w < RK_BEAM_ADAPT_DOWN_WINDOWS; w++) {
+        for (unsigned f = 0; f < RK_BEAM_WINDOW_FIELDS; f++) {
+            rk_beam_pacer_begin_field(&p);
+            rk_beam_pacer_observe_row(&p, &clk, 0u, row0_t - 2400u);
+            rk_beam_pacer_finish_field(&p, clk.period_us);
+        }
+    }
+    assert(p.aim_lead_us == base_aim + RK_BEAM_ADAPT_UP_STEP - RK_BEAM_ADAPT_DOWN_STEP);
+
+    /* 5. Hardware PLL genlock: asymmetric VSync tracking, +/-20ppm (h,v) search, and 1ppm slew */
+    uint32_t ph = 0, pv = 0;
+    assert(rk_beam_choose_timing_mode(240u, 16683333u, 0, 0u, 1, &ph, &pv) == 1);
+    assert(pv >= RK_BEAM_V_MIN && pv <= RK_BEAM_V_MAX);
+    uint64_t tracked = rk_beam_clock_track(1000000u, 16683u, 1016683u + 200u);
+    assert(tracked > 1016683u && tracked < 1016683u + 20u); /* late jitter weighted only 3% */
+    tracked = rk_beam_clock_track(1000000u, 16683u, 1016683u - 100u);
+    assert(tracked < 1016683u && tracked > 1016683u - 40u); /* early wakes pull 30% */
+
+    struct rk_beam_pacer pllp;
+    rk_beam_pacer_init(&pllp);
+    rk_beam_pacer_set_pll(&pllp, 1);
+    rk_beam_pacer_set_pll_fit(&pllp, ph, pv, 16683333u, 0);
+    /* Initial lock at 2900 us > 1600 us aim must speed panel PLL up smoothly without re-sync */
+    for (unsigned f = 0; f < RK_BEAM_WINDOW_FIELDS; f++) {
+        rk_beam_pacer_begin_field(&pllp);
+        rk_beam_pacer_observe_row(&pllp, &clk, 0u, row0_t - 2900u);
+        rk_beam_pacer_finish_field(&pllp, clk.period_us);
+    }
+    assert(pllp.phase_aligned == 1u && pllp.need_phase_sync == 0u);
+    for (unsigned f = 0; f < RK_BEAM_WINDOW_FIELDS; f++) {
+        rk_beam_pacer_begin_field(&pllp);
+        rk_beam_pacer_observe_row(&pllp, &clk, 0u, row0_t - 2900u);
+        rk_beam_pacer_finish_field(&pllp, clk.period_us);
+    }
+    assert(pllp.pll_trim_ppm > pllp.pll_fit_ppm);
+    double step1 = rk_beam_pacer_step_clock(&pllp);
+    assert(step1 <= RK_BEAM_PLL_STEP_PPM + 1e-9);
 
     printf("ultra_low_latency_beam_and_tiny_usb: OK\n");
     return 0;
@@ -1094,5 +1149,79 @@ int main(void)
 }
 '''
     out = _compile_and_run(tmp_path, "beam_geom_pub_test", code, extra_flags=["-lpthread"])
+    assert "OK" in out
+
+
+def test_fastlock_and_canvas_freshness_policy(tmp_path):
+    """Verify FastLock 8-pair cadence + 12-field startup window (switching to 30 fields
+    once aligned) and live-video vs hold freshness separation."""
+    code = r'''
+#include <assert.h>
+#include <stdio.h>
+#include "rk_canvas.h"
+#include "rk_beam.h"
+
+int main(void)
+{
+    /* 1. FastLock cadence publishes after 8 pairs (~0.13-0.16 s) */
+    struct rk_beam_rate rt;
+    rk_beam_rate_reset(&rt);
+    const uint32_t fs = 15360000u;
+    const double line_ntsc = (double)fs / 15734.2657;
+    double origin = 2000.0;
+    uint32_t field_ns = 0u, warm = 0u;
+    int first_pub = -1;
+    for (int f = 0; f < 16; f++) {
+        if (rk_beam_rate_add_field(&rt, origin, 0, fs, &field_ns, &warm) && first_pub < 0)
+            first_pub = f;
+        origin += ((f & 1) ? 263.0 : 262.0) * line_ntsc;
+    }
+    assert(first_pub >= 8 && first_pub <= 10);
+    assert(field_ns >= 16682000u && field_ns <= 16685000u);
+
+    /* 2. FastLock 12-field initial window decides at field 12 (rejecting 2 outliers),
+     *    then transitions to full 30-field window once phase_aligned == 1. */
+    struct rk_beam_pacer p;
+    rk_beam_pacer_init(&p);
+    rk_beam_pacer_set_init_window(&p, RK_BEAM_INIT_WINDOW_FIELDS);
+    struct rk_beam_clock clk = { .edge_us = 1000000u, .period_us = 16683u, .total_rows = 1144u, .blank_rows = 16u };
+    uint64_t row0_t = rk_beam_row_time(&clk, clk.edge_us, 0u);
+    int decided_at = -1;
+    for (unsigned f = 0; f < RK_BEAM_INIT_WINDOW_FIELDS; f++) {
+        rk_beam_pacer_begin_field(&p);
+        /* Inject 2 jitter spikes on fields 3 and 7; 3rd-worst selection must ignore both */
+        uint64_t t = (f == 3u || f == 7u) ? (row0_t - 4500u) : (row0_t - 2400u);
+        rk_beam_pacer_observe_row(&p, &clk, 0u, t);
+        if (rk_beam_pacer_finish_field(&p, clk.period_us)) decided_at = (int)(f + 1u);
+    }
+    assert(decided_at == (int)RK_BEAM_INIT_WINDOW_FIELDS);
+    assert(p.phase_aligned == 1u && !p.need_phase_sync);
+
+    /* Now aligned: must require full RK_BEAM_WINDOW_FIELDS (30) */
+    for (unsigned f = 0; f < RK_BEAM_WINDOW_FIELDS; f++) {
+        rk_beam_pacer_begin_field(&p);
+        rk_beam_pacer_observe_row(&p, &clk, 0u, row0_t - 1100u);
+        int d = rk_beam_pacer_finish_field(&p, clk.period_us);
+        assert(d == (f + 1u == RK_BEAM_WINDOW_FIELDS));
+    }
+
+    /* 3. Live-video vs hold freshness separation */
+    struct rk_canvas_header live_hdr = { .mode = 1u, .published_ms = 1000u };
+    live_hdr.reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
+    live_hdr.reserved[RK_CANVAS_FIELD_SEQ] = 42u;
+    assert(rk_canvas_hdr_fresh(&live_hdr, 1100u, 150u, 1500u) == 1);
+    assert(rk_canvas_hdr_fresh(&live_hdr, 1200u, 150u, 1500u) == 0);
+
+    struct rk_canvas_header hold_hdr = { .mode = 1u, .published_ms = 1000u };
+    hold_hdr.reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
+    hold_hdr.reserved[RK_CANVAS_FIELD_SEQ] = 0u; /* NO VIDEO placeholder */
+    assert(rk_canvas_hdr_fresh(&hold_hdr, 1800u, 150u, 1500u) == 1);
+    assert(rk_canvas_hdr_fresh(&hold_hdr, 2600u, 150u, 1500u) == 0);
+
+    printf("fastlock_and_canvas_freshness: OK\n");
+    return 0;
+}
+'''
+    out = _compile_and_run(tmp_path, "fastlock_freshness_test", code)
     assert "OK" in out
 

@@ -95,6 +95,7 @@ static struct {
     int8_t plane;
     v0_buf_t buf[V0_BUFS];
     pthread_mutex_t mu;
+    pthread_mutex_t push_mu;
     uint32_t pushed, returned;
     int lease;
     int standalone;               /* RAM viewer has completed its one GUI negotiation */
@@ -108,7 +109,7 @@ static struct {
     struct rk_canvas_shared *bench;
     char lease_path[256], ack_path[256];
     char lease_keys[40];          /* claimed button codes, "28,158" */
-} V0 = { .plane = -1, .mu = PTHREAD_MUTEX_INITIALIZER, .lease = -1, .return_fd = -1 };
+} V0 = { .plane = -1, .mu = PTHREAD_MUTEX_INITIALIZER, .push_mu = PTHREAD_MUTEX_INITIALIZER, .lease = -1, .return_fd = -1 };
 
 static char v0_error[128];
 
@@ -363,10 +364,14 @@ static int v0_load_hal(void)
  * from returning to MODE_OWN with zeroed parameters. */
 static void v0_restore_panel_mode(void)
 {
-    if (!V0.disp || !V0.timing_modified || !V0H.mode_set) return;
-    uint32_t w[64] = { V0.saved_mode };
-    (void)V0H.mode_set(V0.disp, w);
-    V0.timing_modified = 0;
+    if (!V0.disp) return;
+    if (V0.timing_modified && V0H.mode_set) {
+        uint32_t w[64] = { V0.saved_mode };
+        (void)V0H.mode_set(V0.disp, w);
+        V0.timing_modified = 0;
+    }
+    /* Always guarantee panel output is enabled on restore so OLED never stays black. */
+    if (V0H.output_ctrl) (void)V0H.output_ctrl(V0.disp, 1);
 }
 
 static void v0_init_panel_timing_state(void)
@@ -400,6 +405,52 @@ static void v0_init_panel_timing_state(void)
     }
     if (tw[0] == RK_BEAM_PIXEL_KHZ && tw[1] == V0_PANEL_W && tw[6] == V0_PANEL_H)
         V0.timing_ready = 1;
+}
+
+static v0_buf_t *v0_borrow_free_buf(void)
+{
+    if (!V0.active) return NULL;
+    v0_buf_t *b = NULL;
+    pthread_mutex_lock(&V0.mu);
+    for (int i = 0; i < V0_BUFS && !b; i++) {
+        if (V0.buf[i].state == V0_FREE && V0.buf[i].y && V0.buf[i].uv && V0.buf[i].stride) {
+            V0.buf[i].state = V0_OURS;
+            b = &V0.buf[i];
+        }
+    }
+    pthread_mutex_unlock(&V0.mu);
+    return b;
+}
+
+static void v0_return_free_buf(v0_buf_t *b)
+{
+    if (!b) return;
+    pthread_mutex_lock(&V0.mu);
+    if (b->state == V0_OURS)
+        b->state = V0_FREE;
+    pthread_mutex_unlock(&V0.mu);
+}
+
+static int v0_push_stage_frame(v0_buf_t *b)
+{
+    if (!b || !V0.active || !V0.disp || !V0H.push_frame) return -1;
+    if (V0H.mem_sync && b->fb) V0H.mem_sync(V0_PTR(b->fb, V0_FRM_MEM), 1);
+    uint64_t submit = v0_now_us();
+    pthread_mutex_lock(&V0.mu);
+    b->state = V0_QUEUED;
+    b->seq = V0.pushed++;
+    b->submit_us = submit;
+    pthread_mutex_unlock(&V0.mu);
+    pthread_mutex_lock(&V0.push_mu);
+    int r = V0H.push_frame(V0.disp, V0.plane, b->fb);
+    pthread_mutex_unlock(&V0.push_mu);
+    if (r != 0) {
+        pthread_mutex_lock(&V0.mu);
+        b->state = V0_FREE;
+        pthread_mutex_unlock(&V0.mu);
+        return -1;
+    }
+    return 0;
 }
 
 /* Hand a retired beam-raced front buffer back to V0_QUEUED so v0_on_pop reclaims it
@@ -761,7 +812,7 @@ static void v0_scale_nv12_span_cached(const uint8_t *base_y, const uint8_t *base
                                       struct v0_row_cache cache[2], uint32_t gen)
 {
     v0_filter_init(&v0_filter_g, v0_width);
-    struct v0_layers layers = {v0_osd, v0_menu_take(), v0_marker_active()};
+    struct v0_layers layers = {__atomic_load_n(&v0_osd, __ATOMIC_ACQUIRE), v0_menu_take(), v0_marker_active()};
     struct v0_scale_job j = { base_y, base_uv, base_y, base_uv, height, 0u, avail_end, avail_end,
                               {top_y, top_uv}, {bot_y, bot_uv}, 0u,
                               y_plane, uv_plane, stride, &layers, cache, gen };
@@ -777,7 +828,7 @@ static void v0_scale_nv12_rows_cached(const uint8_t *src_y, const uint8_t *src_u
                                       const uint8_t *base_y, const uint8_t *base_uv, unsigned avail_end)
 {
     v0_filter_init(&v0_filter_g, v0_width);
-    struct v0_layers layers = {v0_osd, v0_menu_take(), v0_marker_active()};
+    struct v0_layers layers = {__atomic_load_n(&v0_osd, __ATOMIC_ACQUIRE), v0_menu_take(), v0_marker_active()};
     struct v0_scale_job j = { src_y, src_uv, base_y, base_uv, height, first, end,
                               avail_end > end ? avail_end : end,
                               {0, 0}, {0, 0}, 0, y_plane, uv_plane, stride, &layers, cache, gen };
@@ -875,7 +926,9 @@ static int v0_present_frame(const uint32_t *argb, const struct rk_nv12_pixels *n
     b->submit_us = submit;
     pthread_mutex_unlock(&V0.mu);
     uint64_t t4 = v0_now_us();
+    pthread_mutex_lock(&V0.push_mu);
     int r = V0H.push_frame(V0.disp, V0.plane, b->fb);
+    pthread_mutex_unlock(&V0.push_mu);
     v0_t_push += v0_now_us() - t4;
     if (r != 0) {
         pthread_mutex_lock(&V0.mu);

@@ -428,15 +428,15 @@ static void test_beam_aim_ab(void)
     rk_beam_pacer_init(&p);
     assert(p.aim_lead_us == RK_BEAM_AIM_LEAD_US);
 
-    /* 1.0 ms A/B target lead */
-    rk_beam_pacer_set_aim(&p, 1000);
-    assert(p.aim_lead_us == 1000);
+    /* 1.6 ms adaptive target lead */
+    rk_beam_pacer_set_aim(&p, 1600);
+    assert(p.aim_lead_us == 1600);
 
     /* Clamping bounds */
     rk_beam_pacer_set_aim(&p, 100);
-    assert(p.aim_lead_us == RK_BEAM_INIT_OK_MIN_US);
+    assert(p.aim_lead_us == RK_BEAM_AIM_MIN_US);
     rk_beam_pacer_set_aim(&p, 99999);
-    assert(p.aim_lead_us == RK_BEAM_INIT_OK_MAX_US);
+    assert(p.aim_lead_us == RK_BEAM_AIM_MAX_US);
 }
 
 static void test_scaler_cache(void)
@@ -730,4 +730,136 @@ int main(void)
 }
 '''
     out = _compile_and_run(tmp_path, "smartsync_regression_test", code, extra_flags=["-DRK_NEON=0"])
+    assert "OK" in out
+
+
+def test_fm_budget_blocks_and_async_cancel_nonblocking(tmp_path: Path) -> None:
+    """Verify ms-scaled FM skip/keep/shed block counts across 8/16/32 KiB, non-blocking
+    async rk_cvbs_decode_cancel() in mode 2, and non-blocking sync admission when g_lq is full."""
+    code = r'''
+#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "rk_demod_mode.h"
+#include "rk_cvbs_demod.c"
+
+static pthread_mutex_t g_wmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_wcv = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_pcv = PTHREAD_COND_INITIALIZER;
+static volatile int g_pause_worker = 1;
+static volatile int g_quit_worker = 0;
+static unsigned g_decoded_lines = 0;
+
+static void w_wait(uint32_t *word, uint32_t seen)
+{
+    pthread_mutex_lock(&g_wmu);
+    if (__atomic_load_n(word, __ATOMIC_SEQ_CST) == seen && !__atomic_load_n(&g_quit_worker, __ATOMIC_SEQ_CST))
+        pthread_cond_wait(&g_wcv, &g_wmu);
+    pthread_mutex_unlock(&g_wmu);
+}
+
+static void w_wake(uint32_t *word)
+{
+    (void)word;
+    pthread_mutex_lock(&g_wmu);
+    pthread_cond_broadcast(&g_wcv);
+    pthread_mutex_unlock(&g_wmu);
+}
+
+static void sink_pause_cb(const struct rk_cvbs_line *l)
+{
+    (void)l;
+    g_decoded_lines++;
+}
+
+static void fe_pause_cb(const struct rk_cvbs_field_end *f)
+{
+    (void)f;
+}
+
+static void *worker_fn(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&g_pmu);
+    while (g_pause_worker && !g_quit_worker)
+        pthread_cond_wait(&g_pcv, &g_pmu);
+    pthread_mutex_unlock(&g_pmu);
+    rk_cvbs_decode_worker(&g_quit_worker);
+    return NULL;
+}
+
+static void make_lines(uint8_t *buf, unsigned n_lines, unsigned line_len)
+{
+    for (unsigned l = 0; l < n_lines; l++) {
+        uint8_t *p = buf + l * line_len;
+        for (unsigned i = 0; i < line_len; i++) {
+            int8_t v = (i < 72u) ? -80 : (i < 145u) ? -30 : 40;
+            p[i] = (uint8_t)v;
+        }
+    }
+}
+
+int main(void)
+{
+    /* 1. Block-size invariant ms budgets */
+    assert(rk_fm_budget_blocks(25000u, 16384u, 15360000u, 2u, 40u) == 24u);
+    assert(rk_fm_budget_blocks(8500u,  16384u, 15360000u, 2u, 40u) == 8u);
+    assert(rk_fm_budget_blocks(25000u, 8192u,  15360000u, 2u, 40u) == 40u);
+    assert(rk_fm_budget_blocks(8500u,  8192u,  15360000u, 2u, 40u) == 16u);
+    assert(rk_fm_budget_blocks(25000u, 32768u, 15360000u, 2u, 40u) == 12u);
+
+    /* 2. Mode 2 async cancel + non-blocking sync admission while worker is paused */
+    const unsigned line_len = 976u;
+    const unsigned n_lines = 430u; /* > RK_LQ_N (384) so queue saturates */
+    static uint8_t fm[430u * 976u];
+    make_lines(fm, n_lines, line_len);
+
+    static fm_cvbs_demod_t d;
+    fm_cvbs_init(&d, 15360000u, 0);
+    rk_cvbs_set_line_sink(sink_pause_cb);
+    rk_cvbs_set_field_end(fe_pause_cb);
+    assert(rk_cvbs_decode_async(2, w_wait, w_wake) == 0);
+    rk_cvbs_set_nonblocking(1);
+
+    pthread_t th;
+    assert(pthread_create(&th, NULL, worker_fn, NULL) == 0);
+
+    /* Feed > 384 lines while worker is paused: sync must NOT block, and must omit overflow lines */
+    (void)rk_cvbs_feed(&d, fm, n_lines * line_len, 1, 0);
+    assert(rk_cvbs_decode_omitted() > 0u);
+    assert(rk_cvbs_decode_pending() <= RK_LQ_N);
+
+    /* Async cancel must return immediately even while worker is still paused */
+    rk_cvbs_decode_cancel();
+    assert(__atomic_load_n(&g_lq.cancel_on, __ATOMIC_SEQ_CST) == 1);
+
+    /* Resume worker: cancelled lines are skipped, zero decoded from cancelled batch */
+    pthread_mutex_lock(&g_pmu);
+    g_pause_worker = 0;
+    pthread_cond_broadcast(&g_pcv);
+    pthread_mutex_unlock(&g_pmu);
+    rk_cvbs_decode_drain();
+    assert(g_decoded_lines == 0u);
+    assert(rk_cvbs_decode_cancelled() >= 300u);
+
+    /* Subsequent clean field after field-boundary recovery decodes normally */
+    (void)rk_cvbs_feed(&d, fm, 300u * line_len, 0, 16384u);
+    rk_cvbs_decode_drain();
+    assert(g_decoded_lines > 100u);
+
+    pthread_mutex_lock(&g_wmu);
+    __atomic_store_n(&g_quit_worker, 1, __ATOMIC_SEQ_CST);
+    pthread_cond_broadcast(&g_wcv);
+    pthread_mutex_unlock(&g_wmu);
+    pthread_join(th, NULL);
+    rk_cvbs_set_nonblocking(0);
+    printf("fm_budget_async_cancel_nonblocking: OK\n");
+    return 0;
+}
+'''
+    out = _compile_and_run(tmp_path, "async_cancel_nb_test", code, extra_flags=["-DRK_NEON=0", "-lpthread"])
     assert "OK" in out

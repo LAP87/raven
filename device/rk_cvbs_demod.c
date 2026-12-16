@@ -746,7 +746,9 @@ static struct {
     uint32_t line_ns;
     uint32_t cancel_to;            /* lines < cancel_to (signed diff) are skipped when cancel_on */
     int cancel_on;
+    int nonblocking;               /* live mode: omit pixel jobs instead of blocking sync */
     uint32_t cancelled_lines;      /* total obsolete pixel lines skipped by rk_cvbs_decode_cancel */
+    uint32_t omitted_lines;        /* pixel lines omitted by non-blocking sync admission */
     void (*wait)(uint32_t *word, uint32_t seen);
     void (*wake)(uint32_t *word);
     fm_cvbs_demod_t *d;
@@ -2297,9 +2299,20 @@ static void rk_lq_sleep_sync(uint32_t r)
     rk_prof_add(RK_CVBS_PROF_WAIT, t);
 }
 
+static void rk_lq_cancel_retire(void)
+{
+    if (__atomic_load_n(&g_lq.cancel_on, __ATOMIC_RELAXED)) {
+        uint32_t r = __atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST);
+        uint32_t to = __atomic_load_n(&g_lq.cancel_to, __ATOMIC_RELAXED);
+        if ((int32_t)(r - to) >= 0)
+            __atomic_store_n(&g_lq.cancel_on, 0, __ATOMIC_SEQ_CST);
+    }
+}
+
 static struct rk_line_rec *rk_lq_slot(void)
 {
     if (!g_lq.mode) return &g_line_now;
+    rk_lq_cancel_retire();
     for (;;) {
         uint32_t r = __atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST);
         if (g_lq.w - r < RK_LQ_N) return &g_lq.rec[g_lq.w % RK_LQ_N];
@@ -2308,13 +2321,30 @@ static struct rk_line_rec *rk_lq_slot(void)
     }
 }
 
+static struct rk_line_rec *rk_lq_try_slot(void)
+{
+    if (!g_lq.mode) return &g_line_now;
+    rk_lq_cancel_retire();
+    uint32_t r = __atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST);
+    if (g_lq.w - r < RK_LQ_N) return &g_lq.rec[g_lq.w % RK_LQ_N];
+    if (!g_lq.nonblocking || g_lq.mode != 2) return rk_lq_slot();
+    rk_cvbs_decode_cancel();
+    r = __atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST);
+    if (g_lq.w - r < RK_LQ_N) return &g_lq.rec[g_lq.w % RK_LQ_N];
+    return 0;
+}
+
 /* A field just completed (frames_completed and last_rendered are set): with async field ends,
  * queue its field-end record behind its last line (see rk_cvbs_set_field_end). */
 static int g_no_mark;   /* a flush (stop) ends no field the old way either */
 static void rk_field_mark(fm_cvbs_demod_t *d)
 {
     if (g_no_mark || !rk_cvbs_field_async()) return;
-    struct rk_line_rec *r = rk_lq_slot();
+    struct rk_line_rec *r = rk_lq_try_slot();
+    if (!r) {
+        g_st.last_rendered = 0;
+        return;
+    }
     r->marker = 1;
     r->start = g_st.line_start;
     r->fe.frames_completed = d->frames_completed;
@@ -2411,7 +2441,13 @@ static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
     if (d->frames_completed != g_st.par_field) rk_field_parity(d, y);
 
     rk_fx_tables_sync(d, d->sample_rate_hz, is_pal);
-    struct rk_line_rec *r = rk_lq_slot();
+    struct rk_line_rec *r = rk_lq_try_slot();
+    if (!r) {
+        g_st.render = 0;
+        g_st.last_rendered = 0;
+        __atomic_fetch_add(&g_lq.omitted_lines, 1u, __ATOMIC_RELAXED);
+        return;
+    }
     r->marker = 0;
     r->v.fb = d->fb;
     r->v.row = (unsigned)y;
@@ -2453,15 +2489,18 @@ static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
 
 static inline int rk_lq_cancelled(uint32_t n)
 {
-    return __atomic_load_n(&g_lq.cancel_on, __ATOMIC_ACQUIRE) &&
-           (int32_t)(__atomic_load_n(&g_lq.cancel_to, __ATOMIC_RELAXED) - n) > 0;
+    return __atomic_load_n(&g_lq.cancel_on, __ATOMIC_SEQ_CST) &&
+           (int32_t)(__atomic_load_n(&g_lq.cancel_to, __ATOMIC_ACQUIRE) - n) > 0;
 }
 
 void rk_cvbs_decode_drain(void)
 {
     for (;;) {
         uint32_t r = __atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST);
-        if (r == g_lq.w) return;
+        if (r == g_lq.w) {
+            rk_lq_cancel_retire();
+            return;
+        }
         if (g_lq.mode == 2) rk_lq_sleep_sync(r);
         else rk_lq_run_one();
     }
@@ -2472,7 +2511,10 @@ void rk_cvbs_decode_cancel(void)
     if (!g_lq.mode) return;
     const uint32_t target = g_lq.w;
     uint32_t r = __atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST);
-    if (r == target) return;
+    if (r == target) {
+        rk_lq_cancel_retire();
+        return;
+    }
     if (g_lq.mode == 1) {
         uint32_t skipped = 0;
         for (uint32_t n = r; n != target; n++) {
@@ -2492,20 +2534,29 @@ void rk_cvbs_decode_cancel(void)
         __atomic_store_n(&g_lq.r, target, __ATOMIC_SEQ_CST);
         return;
     }
-    __atomic_store_n(&g_lq.cancel_to, target, __ATOMIC_RELAXED);
+    rk_lq_cancel_retire();
+    if (__atomic_load_n(&g_lq.cancel_on, __ATOMIC_RELAXED) &&
+        (int32_t)(target - __atomic_load_n(&g_lq.cancel_to, __ATOMIC_RELAXED)) <= 0)
+        return;
+    __atomic_store_n(&g_lq.cancel_to, target, __ATOMIC_RELEASE);
     __atomic_store_n(&g_lq.cancel_on, 1, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&g_lq.waiting_w, __ATOMIC_SEQ_CST) > 0) g_lq.wake(&g_lq.w);
-    for (;;) {
-        r = __atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST);
-        if (r == target) break;
-        rk_lq_sleep_sync(r);
-    }
-    __atomic_store_n(&g_lq.cancel_on, 0, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_lq.waiting_r, __ATOMIC_SEQ_CST) > 0) g_lq.wake(&g_lq.r);
 }
 
 uint32_t rk_cvbs_decode_cancelled(void)
 {
     return __atomic_load_n(&g_lq.cancelled_lines, __ATOMIC_RELAXED);
+}
+
+void rk_cvbs_set_nonblocking(int on)
+{
+    __atomic_store_n(&g_lq.nonblocking, on != 0, __ATOMIC_RELEASE);
+}
+
+uint32_t rk_cvbs_decode_omitted(void)
+{
+    return __atomic_load_n(&g_lq.omitted_lines, __ATOMIC_RELAXED);
 }
 
 int rk_cvbs_decode_async(int mode, void (*wait)(uint32_t *word, uint32_t seen), void (*wake)(uint32_t *word))
@@ -3331,6 +3382,7 @@ int rk_cvbs_feed(fm_cvbs_demod_t *d, const uint8_t *p, uint32_t n, int begin, ui
     if (n) {
         /* room in the map: lines still queued may need the oldest block */
         while (g_fmap_w - rk_cvbs_feed_released() >= RK_FEED_MAP) {
+            if (g_lq.mode == 2) rk_lq_cancel_retire();
             uint32_t r = __atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST);
             if (r == g_lq.w) break;   /* only the line in progress: a block shorter than a line */
             if (g_lq.mode == 1) rk_lq_run_one();

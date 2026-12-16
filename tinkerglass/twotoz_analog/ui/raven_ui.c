@@ -290,7 +290,7 @@ void raven_draw_menu(tg_ui *ui, const raven_model *m, int sel)
 }
 
 #define RX_H (132 + RAVEN_RX_COUNT * ROW_H + 24 + 80)
-#define DIAG_H (132 + 10 * 64 + 24 + 80)
+#define DIAG_H (132 + 11 * 64 + 24 + 80)
 
 void raven_receiver_rows(int *top, int *bottom)
 {
@@ -312,9 +312,14 @@ void raven_draw_receiver(tg_ui *ui, const raven_model *m, int sel)
     row(ui, MENU_X, y, MENU_W, ROW_H, "Picture",
         m->picture == 1 ? "Sharp" : m->picture == 2 ? "Rescue" : "Auto",
         ROW_CHOICE, sel == RAVEN_RX_PICTURE, RV_TEXT); y += ROW_H;
-    row(ui, MENU_X, y, MENU_W, ROW_H, "Low latency (beta)",
-        !m->beam ? "Off" : m->beam_state == RAVEN_ACTIVE ? "Active" :
-        m->beam_state == RAVEN_FALLBACK ? "Fallback" : m->beam_state == RAVEN_CROPPED ? "Cropped" : "Syncing",
+    const char *lat_val = !m->beam ? "Off"
+        : (m->beam == 1) ? (m->beam_state == RAVEN_CROPPED ? "Genlock · Crop"
+                          : m->beam_state == RAVEN_FALLBACK ? "Genlock · Wait"
+                          : m->beam_state == RAVEN_ACTIVE ? "Genlock" : "Genlock · Sync")
+        : (m->beam_state == RAVEN_ACTIVE ? "Beam · Active"
+         : m->beam_state == RAVEN_FALLBACK ? "Beam · Fallback"
+         : m->beam_state == RAVEN_CROPPED ? "Beam · Cropped" : "Beam · Syncing");
+    row(ui, MENU_X, y, MENU_W, ROW_H, "Low latency", lat_val,
         ROW_CHOICE, sel == RAVEN_RX_LATENCY, RV_TEXT); y += ROW_H;
     row(ui, MENU_X, y, MENU_W, ROW_H, "Aspect ratio",
         m->aspect == 1 ? "4:3" : m->aspect == 2 ? "16:9" : "Auto",
@@ -376,6 +381,8 @@ void raven_draw_diag(tg_ui *ui, const raven_model *m, const raven_diag *d)
         diag_row(ui, y, "Stream", v, d->req_err || d->drops ? RV_WARN : RV_TEXT); y += 64;
         snprintf(v, sizeof v, "%d:%02d", d->uptime_s / 60, d->uptime_s % 60);
         diag_row(ui, y, "Receiver up", v, d->s2_usb ? RV_TEXT : RV_WARN); y += 64;
+        diag_row(ui, y, "Beam", d->beam_info[0] ? d->beam_info : "--",
+                 d->beam_ok ? RV_LOCK : RV_WARN); y += 64;
     }
     hint(ui, MENU_X, MENU_Y + DIAG_H - 80, MENU_W, "Updates every second   BACK receiver");
 }
