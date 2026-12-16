@@ -355,7 +355,7 @@ static inline int rk_pq_sat(void)
 
 /* Colour level in percent of the calibrated one (cvbs_acc=1 only): 100 by default */
 #ifdef RK_N3
-static float g_chroma = 0.60f;       /* N3: trim ACC cross-colour on weak bursts; <ipc>/chroma_pct */
+static float g_chroma = 1.00f;       /* N3: full chroma; <ipc>/chroma_pct can trim if wanted */
 #else
 static float g_chroma = 1.0f;
 #endif
