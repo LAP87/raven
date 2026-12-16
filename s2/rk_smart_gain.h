@@ -32,24 +32,25 @@
 /* Bounded step limits per write */
 #define RK_SG_MIN_HARD_DOWN  6           /* >= 12 dB down on hard clip (compressed amplitude) */
 #define RK_SG_MIN_TOP_DOWN   3           /* >= 6 dB down on near-rail clip */
-#define RK_SG_MAX_DOWN       10          /* <= 20 dB down in one write */
-#define RK_SG_MAX_UP         6           /* <= +12 dB up in one write (SNEL herstel!) */
+#define RK_SG_MAX_DOWN       14          /* <= 28 dB down in one write */
+#define RK_SG_MAX_UP         11          /* <= +22 dB up in one write (SNEL herstel!) */
 
 /* Timing windows (in 15.36 MS/s input samples) */
-#define RK_SG_HIGH_N         30000u      /* ~2.0 ms sustained high before gentle step down */
-#define RK_SG_RELEASE_N      45000u      /* ~2.9 ms sustained low before first predictive step up */
-#define RK_SG_UP_N           16384u      /* ~1.07 ms between subsequent steps up while still low */
-#define RK_SG_HEAT_WIN_N     250000u     /* ~16.3 ms: attack after a rise marks that row hot */
-#define RK_SG_HEAT_DECAY_N   1400000u    /* ~91 ms per unit of heat decay (max ~182 ms vs 520 ms) */
-#define RK_SG_HEAT_MAX       2u          /* <= ~115 ms total recovery ceiling */
-#define RK_SG_HEAT_BREAK     8u          /* ~3 dB below RK_SG_LOW overrides heat immediately */
+#define RK_SG_HIGH_N         16384u      /* ~1.07 ms sustained high before gentle step down */
+#define RK_SG_RELEASE_N      24000u      /* ~1.56 ms sustained low before first predictive step up */
+#define RK_SG_UP_N           8192u       /* ~0.53 ms between subsequent steps up while still low */
+#define RK_SG_HEAT_WIN_N     180000u     /* ~11.7 ms: attack after a rise marks that row hot */
+#define RK_SG_HEAT_DECAY_N   1400000u    /* ~91 ms per unit of heat decay at exact boundary */
+#define RK_SG_HEAT_MAX       2u          /* boundary hold ceiling (overridden at >1.5 dB drop) */
+#define RK_SG_HEAT_BREAK     4u          /* ~1.5 dB below RK_SG_LOW overrides heat immediately */
+#define RK_SG_DEEP_LOW       105u        /* >20 dB below AIM: severe drop bypasses 12.8 ms peak memory */
 #define RK_SG_PEAK_BUCKETS   8u          /* 8 x 1.6 ms = 12.8 ms time-indexed peak window */
 #define RK_SG_PEAK_BUCKET_N  24576u      /* 1.6 ms per bucket at 15.36 MS/s */
 
 struct rk_smartgain {
     int32_t  d;                          /* steps down from window start (lower = higher gain) */
     int32_t  min, max;                   /* table limits */
-    uint32_t high, low;                  /* sustained high/low sample counters */
+    uint32_t high, low, deep_low;        /* sustained high/low/severe-drop sample counters */
     uint32_t settle;                     /* optional settling samples to ignore */
     uint32_t since_up;                   /* samples elapsed since last gain increase */
     uint32_t heat_decay;                 /* samples elapsed toward next heat decay */
@@ -68,6 +69,7 @@ static inline void rk_smartgain_init(struct rk_smartgain *g, int32_t min, int32_
     g->max = max;
     g->high = 0u;
     g->low = 0u;
+    g->deep_low = 0u;
     g->settle = 0u;
     g->since_up = RK_SG_HEAT_WIN_N;
     g->heat_decay = 0u;
@@ -139,7 +141,7 @@ static inline int32_t rk_smartgain_block_ex(struct rk_smartgain *g, uint32_t n, 
     if (g->since_up < RK_SG_HEAT_WIN_N) {
         g->since_up = (g->since_up + n >= RK_SG_HEAT_WIN_N) ? RK_SG_HEAT_WIN_N : g->since_up + n;
     }
-    if (g->heat > 0u && !real_top && lv < RK_SG_HIGH) {
+    if (g->heat > 0u && !real_top) {
         g->heat_decay += n;
         if (g->heat_decay >= RK_SG_HEAT_DECAY_N) {
             g->heat--;
@@ -151,13 +153,19 @@ static inline int32_t rk_smartgain_block_ex(struct rk_smartgain *g, uint32_t n, 
     if (lv >= RK_SG_HIGH || real_top) {
         g->high += n;
         g->low = 0u;
+        g->deep_low = 0u;
     } else {
         g->high = 0u;
+        if (lv < RK_SG_DEEP_LOW) g->deep_low += n;
+        else g->deep_low = 0u;
         if (lv < RK_SG_LOW) g->low += n;
-        else g->low >>= 1; /* single non-clipping bump inside deadband doesn't wipe low history */
+        else if (lv < RK_SG_AIM) g->low = g->low > (n >> 1) ? g->low - (n >> 1) : 0u;
+        else g->low >>= 1;
     }
 
     int32_t by = 0;
+    const int deep_drop = (g->deep_low >= RK_SG_RELEASE_N);
+    const uint32_t eff_peak = deep_drop ? lv : recent_peak;
     if (real_hard) {
         int32_t pred = lv > RK_SG_AIM ? (int32_t)(((lv - RK_SG_AIM) * 3u + 15u) >> 4) : RK_SG_MIN_HARD_DOWN;
         by = pred < RK_SG_MIN_HARD_DOWN ? RK_SG_MIN_HARD_DOWN : pred;
@@ -169,18 +177,18 @@ static inline int32_t rk_smartgain_block_ex(struct rk_smartgain *g, uint32_t n, 
     } else if (g->high >= RK_SG_HIGH_N) {
         int32_t pred = lv > RK_SG_AIM ? (int32_t)(((lv - RK_SG_AIM) * 3u + 15u) >> 4) : 1;
         by = pred < 1 ? 1 : (pred > 2 ? 2 : pred);
-    } else if (g->low >= RK_SG_RELEASE_N && recent_peak < RK_SG_LOW) {
-        /* Sustained low confirmed by peak memory: bounded predictive step up toward RK_SG_AIM. */
-        uint32_t under = RK_SG_AIM > recent_peak ? RK_SG_AIM - recent_peak : 1u;
+    } else if (g->low >= RK_SG_RELEASE_N && (deep_drop || recent_peak < RK_SG_LOW)) {
+        /* Sustained low confirmed by peak memory (or severe >20 dB drop): bounded predictive step up. */
+        uint32_t under = RK_SG_AIM > eff_peak ? RK_SG_AIM - eff_peak : 1u;
         int32_t up = (int32_t)((under * 3u + 4u) >> 4);
         if (up < 1) up = 1;
         if (up > RK_SG_MAX_UP) up = RK_SG_MAX_UP;
         int32_t target_d = g->d - up;
 
         /* Attack-memory guard: avoid immediate return to a row that just overloaded after a rise,
-         * unless convincing weaker input (>6 dB below RK_SG_LOW) proves a real level drop. */
+         * unless convincing weaker input (>1.5 dB below RK_SG_LOW) proves a real level drop. */
         if (g->heat > 0u && target_d <= g->hot_d) {
-            if (recent_peak + RK_SG_HEAT_BREAK < RK_SG_LOW) {
+            if (eff_peak + RK_SG_HEAT_BREAK < RK_SG_LOW) {
                 g->heat = 0u;
                 g->heat_decay = 0u;
             } else {
@@ -190,6 +198,7 @@ static inline int32_t rk_smartgain_block_ex(struct rk_smartgain *g, uint32_t n, 
         if (target_d < g->d) {
             by = target_d - g->d;
             g->low = RK_SG_RELEASE_N > RK_SG_UP_N ? RK_SG_RELEASE_N - RK_SG_UP_N : 0u;
+            if (deep_drop) g->deep_low = g->low;
         }
     }
 
@@ -206,6 +215,7 @@ static inline int32_t rk_smartgain_block_ex(struct rk_smartgain *g, uint32_t n, 
         }
         g->high = 0u;
         g->low = 0u;
+        g->deep_low = 0u;
     } else if (by < 0) {
         g->since_up = 0u;
     }
