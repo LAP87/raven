@@ -511,7 +511,7 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
 
     (void)sp_agent(logf, 1, 3000);
     /* let the stock agent finish its RFIC/RXDFE bringup before the first tune */
-    usleep(4000 * 1000);
+    usleep(8000 * 1000);
 
     {
         char band4_path[256];
