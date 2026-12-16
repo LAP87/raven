@@ -13,8 +13,8 @@
 #include <stdint.h>
 
 #define RK_BEAM_WIDTH              640u
-#define RK_BEAM_ROWS               8u
-#define RK_BEAM_SLOTS              16u
+#define RK_BEAM_ROWS               4u
+#define RK_BEAM_SLOTS              32u
 #define RK_BEAM_CANVAS_SLOTS       5u
 #define RK_BEAM_PANEL_W            1920u
 #define RK_BEAM_PANEL_ROWS         1080u
@@ -22,9 +22,9 @@
 #define RK_BEAM_BLANK_ROWS         16u
 
 /* Write-window safety margins (microseconds) */
-#define RK_BEAM_MIN_LEAD_US        1600u
-#define RK_BEAM_ACTIVE_LEAD_US     600u
-#define RK_BEAM_POST_FLUSH_LEAD_US 250u
+#define RK_BEAM_MIN_LEAD_US        1100u
+#define RK_BEAM_ACTIVE_LEAD_US     450u
+#define RK_BEAM_POST_FLUSH_LEAD_US 200u
 #define RK_BEAM_MAX_START_LEAD_US  6500u
 #define RK_BEAM_AFTER_US           1300u
 
@@ -37,14 +37,15 @@
 
 /* 30-field windowed pacing & bounded re-sync policy */
 #define RK_BEAM_WINDOW_FIELDS      30u
-#define RK_BEAM_AIM_LEAD_US        1600
+#define RK_BEAM_AIM_LEAD_US        1100
 #define RK_BEAM_HEALTHY_MIN_US     250
-#define RK_BEAM_HEALTHY_MAX_US     6500
-#define RK_BEAM_INIT_OK_MIN_US     600
-#define RK_BEAM_INIT_OK_MAX_US     4500
+#define RK_BEAM_HEALTHY_MAX_US     3200
+#define RK_BEAM_INIT_OK_MIN_US     500
+#define RK_BEAM_INIT_OK_MAX_US     2200
 #define RK_BEAM_BAD_WINDOWS_MAX    3u
 #define RK_BEAM_MAX_PANEL_SYNCS    3u
 #define RK_BEAM_LONG_WINDOWS       600u
+#define RK_BEAM_FALLBACK_RETRY_US  5000000u
 
 /* Skew & camera rate estimator limits */
 #define RK_BEAM_MAX_SKEW_PPM_X100  20000   /* +/- 200.00 ppm crystal bound */
@@ -123,6 +124,28 @@ static inline uint64_t rk_beam_row_time(const struct rk_beam_clock *clock,
                                         uint64_t edge, unsigned row)
 {
     return edge + (uint64_t)(clock->blank_rows + row) * clock->period_us / clock->total_rows;
+}
+
+/* Exact panel row span [write_top, write_bot) touched when scaling luma [from_y, ready_y)
+ * and NV12 chroma [from_uv, ready_uv). Returns 0 if both planes are empty. */
+static inline int rk_beam_write_span(unsigned from_y, unsigned ready_y,
+                                     unsigned from_uv, unsigned ready_uv,
+                                     unsigned *write_top, unsigned *write_bot)
+{
+    int has_y = ready_y > from_y;
+    int has_uv = ready_uv > from_uv;
+    if (!has_y && !has_uv) {
+        *write_top = 0u;
+        *write_bot = 0u;
+        return 0;
+    }
+    unsigned top = has_y ? from_y : 2u * from_uv;
+    if (has_uv && 2u * from_uv < top) top = 2u * from_uv;
+    unsigned bot = has_y ? ready_y : 2u * ready_uv;
+    if (has_uv && 2u * ready_uv > bot) bot = 2u * ready_uv;
+    *write_top = top;
+    *write_bot = bot;
+    return top < bot;
 }
 
 /* Compare one fixed refresh for the entire field. Writes must fall after the

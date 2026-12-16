@@ -554,7 +554,7 @@ static u32 g_gateb_cfg;        /* <ipc>/gateb: 1 = arm gate B after a tune (stop
 #define SB_POOL    (CAP_URBS + SB_N)      /* 80 shared slots: 32 in USB + up to 48 in FM ring */
 static u32 g_stream_modes;
 static inline u32 ld_acq(const u32 *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
-static int g_short_blocks = 1;
+static int g_short_blocks = 2; /* 2 = 8 KiB (~0.53 ms), 1 = 16 KiB (~1.07 ms), 0 = 32 KiB */
 #define SB_HDR     32u
 #define SB_MAGIC   0x31424b52u   /* RKB1 */
 static struct usbdevfs_urb g_urb[CAP_URBS];
@@ -1087,11 +1087,23 @@ static void wait_worker(u32 *published, u32 seen)
     if (result == -38 || result == -1) nap_us(250); /* ENOSYS or EPERM */
 }
 
+static u32 g_demod_signal;
+static u32 g_demod_wait_rel;
+static u32 g_disp_epoch = 1u;
+
+static void wake_demod(void)
+{
+    __atomic_add_fetch(&g_demod_signal, 1u, __ATOMIC_SEQ_CST);
+    notify_worker(&g_demod_signal);
+}
+
 /* main thread: stop the reader (it finishes the request on the wire: a cut-off transfer wedges
  * the hook) and wait until it has let go of the USB */
 static int stream_pause(void)
 {
     sti(&g_stream_want, 0);
+    __atomic_add_fetch(&g_disp_epoch, 1u, __ATOMIC_SEQ_CST);
+    wake_demod();
     u64 end = now_ms() + 3500u;
     while (ldi(&g_reader_busy) && now_ms() < end) nap_us(1000);
     return ldi(&g_reader_busy) ? -1 : 0;
@@ -1488,7 +1500,7 @@ static int stream_request(struct cap_reader *reader, u32 req_no, int *next)
             g_sreq[w % SB_N] = req_no;
             g_sring_rx_us[w % SB_N] = received;
             st_rel(&g_sw, w + 1u);
-            notify_worker(&g_sw);
+            wake_demod();
         } else {
             count_work(&st_drops, 1u);
         }
@@ -1682,6 +1694,54 @@ static void wake_main_loop(void)
 
 static u32 g_canvas_seq;
 static u32 g_disp_direct_seq;
+static struct rk_canvas_pub_state g_canvas_pub = { .epoch = 1u };
+
+static void canvas_pub_lock(void)
+{
+    u32 expected = 0u;
+    if (__atomic_compare_exchange_n(&g_canvas_pub.lock, &expected, 1u, 0,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return;
+    do {
+        if (expected == 2u ||
+            __atomic_compare_exchange_n(&g_canvas_pub.lock, &expected, 2u, 0,
+                                          __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            struct timespec ts = { 0, 50000000 };
+            s64 r = sc6(SYS_futex, (u64)&g_canvas_pub.lock, 128 /* WAIT_PRIVATE */, 2u, (u64)&ts, 0, 0);
+            if (r == -38 || r == -1) nap_us(50);
+        }
+        expected = 0u;
+    } while (!__atomic_compare_exchange_n(&g_canvas_pub.lock, &expected, 2u, 0,
+                                          __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+}
+
+static void canvas_pub_unlock(void)
+{
+    if (__atomic_exchange_n(&g_canvas_pub.lock, 0u, __ATOMIC_RELEASE) != 1u)
+        sc6(SYS_futex, (u64)&g_canvas_pub.lock, 129 /* WAKE_PRIVATE */, 1, 0, 0, 0);
+}
+
+static void canvas_pub_snapshot(u32 *epoch_out, u32 *seq_out)
+{
+    canvas_pub_lock();
+    *epoch_out = __atomic_load_n(&g_disp_epoch, __ATOMIC_SEQ_CST);
+    *seq_out = g_canvas_pub.have_live ? g_canvas_pub.seq : 0u;
+    canvas_pub_unlock();
+}
+
+static int canvas_publish_monotonic(u32 slot, u32 epoch, u32 seq,
+                                    int expected_seq_valid, u32 expected_seq)
+{
+    int ok = 0;
+    canvas_pub_lock();
+    if (rk_canvas_can_publish(&g_canvas_pub, epoch, seq, expected_seq_valid, expected_seq)) {
+        rk_canvas_pub_commit(&g_canvas_pub, epoch, seq);
+        rk_canvas_publish(g_shared_canvas, slot);
+        ok = 1;
+    }
+    canvas_pub_unlock();
+    return ok;
+}
 
 /* A field is complete and every one of its lines decoded: hand it to the display. Runs where
  * the sink runs (the decode thread with async field ends, else the sync thread after the drain).
@@ -1704,6 +1764,7 @@ static void field_done(u32 frames_completed, unsigned out_h, int rendered, u64 r
         g_disp_slot_height[nx] = out_h;
         g_disp_slot_vshift[nx] = g_field_vshift;
         g_disp_rx_us[nx] = rx_us;
+        u32 epoch = __atomic_load_n(&g_disp_epoch, __ATOMIC_SEQ_CST);
         if (g_canvas_viewer && g_shared_canvas && __atomic_load_n(&S.live, __ATOMIC_RELAXED) &&
             __atomic_load_n(&S.mode, __ATOMIC_RELAXED) == MODE_ANALOG && ldi(&g_stream_synced)) {
             u32 slot = (u32)nx + 1u;
@@ -1722,11 +1783,12 @@ static void field_done(u32 frames_completed, unsigned out_h, int rendered, u64 r
             header->reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
             header->reserved[RK_CANVAS_PQ] = rk_canvas_pq(rk_cvbs_picture(), rk_cvbs_pq_level(), g_field_vshift);
             rk_canvas_set_rx_us(header, g_bench ? rx_us : 0u);
-            rk_canvas_publish(g_shared_canvas, slot);
+            if (canvas_publish_monotonic(slot, epoch, seq, 0, 0u)) {
+                u64 wake = 1u;
+                (void)sys_write(g_canvas_event, &wake, sizeof(wake));
+                st_rel(&g_disp_direct_seq, seq);
+            }
             rk_canvas_release_slot(g_canvas_reserved, slot);
-            u64 wake = 1u;
-            (void)sys_write(g_canvas_event, &wake, sizeof(wake));
-            st_rel(&g_disp_direct_seq, seq);
             st_rel(&g_disp_seq, seq);
             return;
         }
@@ -1839,14 +1901,26 @@ static void demod_main(void)
     rt_self();
     rk_beam_skew_init(&g_beam_skew, 0);
     while (!g_quit) {
+        u32 sig = __atomic_load_n(&g_demod_signal, __ATOMIC_SEQ_CST);
         direct_release(fed, rd);
+        u32 rel0 = rk_cvbs_feed_released();
         u32 w = ld_acq(&g_sw);
         if (w == rd) {
-            if (!ldi(&g_stream_want) && rk_cvbs_feed_released() != fed) {
+            if (!ldi(&g_stream_want) && rel0 != fed) {
                 rk_cvbs_feed_flush(&g_demod);   /* stopped: give every slot back */
                 direct_release(fed, rd);
+                rel0 = rk_cvbs_feed_released();
             }
-            wait_worker(&g_sw, w);
+            if (rel0 != fed && rk_cvbs_decode_pending() > 0u) {
+                __atomic_store_n(&g_demod_wait_rel, 1u, __ATOMIC_SEQ_CST);
+                if (ld_acq(&g_sw) != w || rk_cvbs_feed_released() != rel0 ||
+                    rk_cvbs_decode_pending() == 0u || g_quit || !ldi(&g_stream_want)) {
+                    __atomic_store_n(&g_demod_wait_rel, 0u, __ATOMIC_RELEASE);
+                    continue;
+                }
+            }
+            wait_worker(&g_demod_signal, sig);
+            __atomic_store_n(&g_demod_wait_rel, 0u, __ATOMIC_RELEASE);
             continue;
         }
         int overload_skip = 0;
@@ -1989,6 +2063,11 @@ static void lq_wake(uint32_t *word)
 {
     sc6(SYS_futex, (u64)word, 129 /* WAKE_PRIVATE */, 1, 0, 0, 0);
 }
+static void lq_rel_wake(void)
+{
+    if (__atomic_load_n(&g_demod_wait_rel, __ATOMIC_SEQ_CST))
+        wake_demod();
+}
 static uint64_t decoder_clock_us(void) { return (uint64_t)now_us(); }   /* u64 is not uint64_t */
 static void decode_main(void)
 {
@@ -2003,6 +2082,7 @@ static void stream_threads_start(void)
     g_threads_up = 1;
     thread_spawn(reader_main, g_reader_stack + sizeof(g_reader_stack));
     rk_cvbs_set_clock(decoder_clock_us);
+    rk_cvbs_set_release_wake(lq_rel_wake);
     if (g_decode_thread && rk_cvbs_decode_async(2, lq_wait, lq_wake) == 0) {
         for (int k = 0; k < g_decode_thread; k++)
             thread_spawn(decode_main, g_decode_stack[k] + sizeof(g_decode_stack[k]));
@@ -2169,6 +2249,7 @@ static int go_digital(void)
     S.mode = MODE_DIGITAL;
     S.live = 0;
     S.locked = 0;
+    __atomic_add_fetch(&g_disp_epoch, 1u, __ATOMIC_SEQ_CST);
     render_canvas();          /* mode digital in the canvas */
     return r;
 }
@@ -2548,6 +2629,8 @@ static void scan_keepalive(void)
     u64 t = now_ms();
     if (last && t - last < 50u) return;
     last = t;
+    u32 obs_epoch = 0u, obs_seq = 0u;
+    canvas_pub_snapshot(&obs_epoch, &obs_seq);
     u32 front = __atomic_load_n(&g_shared_canvas->front, __ATOMIC_SEQ_CST);
     u32 slot = rk_canvas_reserve(g_shared_canvas, g_canvas_reserved);
     if (!slot) return;
@@ -2579,10 +2662,11 @@ static void scan_keepalive(void)
     header->reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
     header->reserved[RK_CANVAS_PQ] = 0;
     rk_canvas_set_rx_us(header, 0u);
-    rk_canvas_publish(g_shared_canvas, slot);
+    if (canvas_publish_monotonic(slot, obs_epoch, 0u, 1, obs_seq)) {
+        u64 wake = 1u;
+        (void)sys_write(g_canvas_event, &wake, sizeof(wake));
+    }
     rk_canvas_release_slot(g_canvas_reserved, slot);
-    u64 wake = 1u;
-    (void)sys_write(g_canvas_event, &wake, sizeof(wake));
 }
 
 /* Publish the newest decoded field (or a dark NO VIDEO field) as it is, plus the OSD values.
@@ -2590,6 +2674,8 @@ static void scan_keepalive(void)
 static void render_canvas(void)
 {
     static int video_slot = -1;
+    u32 obs_epoch = 0u, obs_seq = 0u;
+    canvas_pub_snapshot(&obs_epoch, &obs_seq);
     u32 hold = g_last_lock_ms && now_ms() - g_last_lock_ms < LOCK_HOLD_MS;
     u32 slot = __atomic_exchange_n(&g_canvas_ready, 0u, __ATOMIC_SEQ_CST);
     if (!S.locked) {
@@ -2632,34 +2718,35 @@ static void render_canvas(void)
     header->reserved[RK_CANVAS_PQ] = rk_canvas_pq(rk_cvbs_picture(), rk_cvbs_pq_level(),
                                                   show_lock ? g_disp_slot_vshift[video_slot] : 0);
     rk_canvas_set_rx_us(header, g_bench && source ? g_disp_rx_us[video_slot] : 0u);
-    rk_canvas_publish(g_shared_canvas, slot);
-    if (g_canvas_viewer) {
-        u64 wake = 1u;
-        (void)sys_write(g_canvas_event, &wake, sizeof(wake));
-    } else {
-        static u64 last_file_ms;
-        u64 t = now_ms();
-        if (!last_file_ms || t - last_file_ms >= FILE_CANVAS_MIN_MS) {
-            last_file_ms = t;
-            slot_to_argb(&frame->pixels, height);
-            struct rk_osd_ops ops = { 0, file_fill, file_shade };
-            rk_osd_draw(osd, &ops);
-            g_file_canvas.hdr = *header;
-            g_file_canvas.hdr.magic = RK_CANVAS_MAGIC;
-            g_file_canvas.hdr.h = CH;
-            if (g_bench) bench_count_copy(&g_canvas_frame_copy_bytes, sizeof(g_file_canvas.argb));
-            (void)write_file_atomic(g_canvas_path, &g_file_canvas, sizeof(g_file_canvas));
+    if (canvas_publish_monotonic(slot, obs_epoch, source, 1, obs_seq)) {
+        if (g_canvas_viewer) {
+            u64 wake = 1u;
+            (void)sys_write(g_canvas_event, &wake, sizeof(wake));
+        } else {
+            static u64 last_file_ms;
+            u64 t = now_ms();
+            if (!last_file_ms || t - last_file_ms >= FILE_CANVAS_MIN_MS) {
+                last_file_ms = t;
+                slot_to_argb(&frame->pixels, height);
+                struct rk_osd_ops ops = { 0, file_fill, file_shade };
+                rk_osd_draw(osd, &ops);
+                g_file_canvas.hdr = *header;
+                g_file_canvas.hdr.magic = RK_CANVAS_MAGIC;
+                g_file_canvas.hdr.h = CH;
+                if (g_bench) bench_count_copy(&g_canvas_frame_copy_bytes, sizeof(g_file_canvas.argb));
+                (void)write_file_atomic(g_canvas_path, &g_file_canvas, sizeof(g_file_canvas));
+            }
         }
-    }
-    if (source && source != g_published_field_seq) {
-        g_published_field_seq = source;
-        g_canvas_published++;
-        u64 received = g_disp_rx_us[video_slot];
-        g_rx_to_publish_us = received ? now_us() - received : 0u;
-        if (g_bench && received) {
-            g_bench_latency[rk_bench_latency_bin(g_rx_to_publish_us)]++;
-            if (g_rx_to_publish_us > g_bench_latency_max_us)
-                g_bench_latency_max_us = g_rx_to_publish_us;
+        if (source && source != g_published_field_seq) {
+            g_published_field_seq = source;
+            g_canvas_published++;
+            u64 received = g_disp_rx_us[video_slot];
+            g_rx_to_publish_us = received ? now_us() - received : 0u;
+            if (g_bench && received) {
+                g_bench_latency[rk_bench_latency_bin(g_rx_to_publish_us)]++;
+                if (g_rx_to_publish_us > g_bench_latency_max_us)
+                    g_bench_latency_max_us = g_rx_to_publish_us;
+            }
         }
     }
     rk_canvas_release_slot(g_canvas_reserved, slot);
@@ -3298,7 +3385,7 @@ static void load_config_files(void)
     }
     scpy(path, g_ipc_dir); scat(path, "/short_blocks");
     n = read_file(path, t, sizeof(t) - 1);
-    if (n > 0) { t[n] = 0; g_short_blocks = parse_u32(t, NULL) != 0; }
+    if (n > 0) { t[n] = 0; g_short_blocks = (int)parse_u32(t, NULL); }
     scpy(path, g_ipc_dir); scat(path, "/usb_window_blocks");
     n = read_file(path, t, sizeof(t) - 1);
     if (n > 0) {

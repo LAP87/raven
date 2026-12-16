@@ -890,3 +890,209 @@ int main(void)
     if shutil.which("qemu-aarch64"):
         qres = subprocess.run(["qemu-aarch64", str(arm_exe)], capture_output=True, text=True)
         assert qres.returncode == 0 and "OK" in qres.stdout, f"qemu-aarch64 failed:\n{qres.stdout}\n{qres.stderr}"
+
+
+def test_ultra_low_latency_beam_and_tiny_usb_blocks(tmp_path):
+    """Verify 8 KiB USB block negotiation, backwards-compat fallback, 4-line beam stripes,
+    and tighter beam-pacer initial/drift bounds."""
+    code = r'''
+#include <assert.h>
+#include <stdio.h>
+#include "rk_demod_mode.h"
+#include "rk_beam.h"
+
+int main(void)
+{
+    /* 1. 8 KiB / 16 KiB / 32 KiB USB block negotiation & backwards compatibility */
+    uint32_t caps_full = RK_FM_CAP_SHORT_BLOCK | RK_FM_CAP_TINY_BLOCK;
+    uint32_t caps_old  = RK_FM_CAP_SHORT_BLOCK;
+    assert(rk_fm_block_bytes(rk_fm_block_mode(caps_full, 2)) == 8192u);
+    assert(rk_fm_block_bytes(rk_fm_block_mode(caps_full, 1)) == 16384u);
+    assert(rk_fm_block_bytes(rk_fm_block_mode(caps_full, 0)) == 32768u);
+    /* Old hook without RK_FM_CAP_TINY_BLOCK falls back cleanly to 16 KiB */
+    assert(rk_fm_block_bytes(rk_fm_block_mode(caps_old, 2)) == 16384u);
+    assert(rk_fm_block_bytes(rk_fm_block_mode(0u, 2)) == 32768u);
+
+    /* 2. 4-line beam stripes & tight lead bounds */
+    assert(RK_BEAM_ROWS == 4u);
+    assert(RK_BEAM_SLOTS == 32u);
+    assert(RK_BEAM_AIM_LEAD_US == 1100);
+    assert(RK_BEAM_INIT_OK_MAX_US == 2200);
+    assert(RK_BEAM_HEALTHY_MAX_US == 3200);
+
+    /* 3. Pacer rejects sloppy 3500 us initial lock and requests phase sync toward 1100 us */
+    struct rk_beam_pacer p;
+    rk_beam_pacer_init(&p);
+    struct rk_beam_clock clk = { .edge_us = 1000000u, .period_us = 16683u, .total_rows = 1144u, .blank_rows = 16u };
+    uint64_t row0_t = rk_beam_row_time(&clk, clk.edge_us, 0u);
+    int decided = 0;
+    for (unsigned f = 0; f < RK_BEAM_WINDOW_FIELDS; f++) {
+        rk_beam_pacer_begin_field(&p);
+        rk_beam_pacer_observe_row(&p, &clk, 0u, row0_t - 3500u);
+        if (rk_beam_pacer_finish_field(&p, clk.period_us)) decided = 1;
+    }
+    assert(decided == 1);
+    assert(p.phase_aligned == 0u);
+    assert(p.need_phase_sync == 1u);
+
+    /* Tight 1200 us initial phase locks immediately without phase sync */
+    rk_beam_pacer_init(&p);
+    decided = 0;
+    for (unsigned f = 0; f < RK_BEAM_WINDOW_FIELDS; f++) {
+        rk_beam_pacer_begin_field(&p);
+        rk_beam_pacer_observe_row(&p, &clk, 0u, row0_t - 1200u);
+        if (rk_beam_pacer_finish_field(&p, clk.period_us)) decided = 1;
+    }
+    assert(decided == 1);
+    assert(p.phase_aligned == 1u);
+    assert(p.need_phase_sync == 0u);
+
+    printf("ultra_low_latency_beam_and_tiny_usb: OK\n");
+    return 0;
+}
+'''
+    out = _compile_and_run(tmp_path, "ull_beam_usb_test", code)
+    assert "OK" in out
+
+
+def test_beam_preflight_exact_geometry_and_monotonic_publish(tmp_path):
+    """Verify exact Y/UV panel write spans (PAL/NTSC, vshift -3..3, 8/4/2-row stripes)
+    and monotonic source publication under concurrent delayed-main vs direct-field stress."""
+    code = r'''
+#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "rk_canvas.h"
+#include "rk_beam.h"
+
+static void check_geometry(unsigned height, unsigned step, int vshift)
+{
+    unsigned from_y = 0u, from_uv = 0u;
+    int saw_uv_lag = 0;
+    for (unsigned row = 0u; row < height; row += step) {
+        unsigned end = row + step;
+        if (end > height) end = height;
+        unsigned ready_y = rk_scale_ready_bottom(end, height, RK_BEAM_PANEL_ROWS, vshift);
+        unsigned ready_uv = rk_scale_ready_bottom(end / 2u, height / 2u, RK_BEAM_PANEL_ROWS / 2u, 0);
+        unsigned wtop = 0u, wbot = 0u;
+        int has_write = rk_beam_write_span(from_y, ready_y, from_uv, ready_uv, &wtop, &wbot);
+        unsigned nom_top = rk_scale_row_start(row, height, RK_BEAM_PANEL_ROWS);
+        if (ready_y <= from_y && ready_uv <= from_uv) {
+            assert(!has_write);
+        } else {
+            assert(has_write && wtop < wbot && wbot <= RK_BEAM_PANEL_ROWS);
+            if (ready_y > from_y) assert(wtop <= from_y && wbot >= ready_y);
+            if (ready_uv > from_uv) assert(wtop <= 2u * from_uv && wbot >= 2u * ready_uv);
+            if (row > 0u && ready_uv > from_uv && 2u * from_uv < nom_top) saw_uv_lag = 1;
+        }
+        if (ready_y > from_y) from_y = ready_y;
+        if (ready_uv > from_uv) from_uv = ready_uv;
+    }
+    assert(from_y == RK_BEAM_PANEL_ROWS);
+    assert(from_uv == RK_BEAM_PANEL_ROWS / 2u);
+    assert(saw_uv_lag == 1);
+}
+
+/* Verify empty write span helper directly */
+static void check_empty_span(void)
+{
+    unsigned t = 99u, b = 99u;
+    assert(!rk_beam_write_span(10u, 10u, 5u, 5u, &t, &b));
+    assert(t == 0u && b == 0u);
+    /* Chroma-only stripe uses 2*from_uv..2*ready_uv */
+    assert(rk_beam_write_span(100u, 100u, 40u, 46u, &t, &b));
+    assert(t == 80u && b == 92u);
+}
+
+static struct rk_canvas_shared g_shared;
+static struct rk_canvas_pub_state g_pub;
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_epoch = 1u;
+static volatile int g_stop = 0;
+
+static int try_pub(uint32_t slot, uint32_t epoch, uint32_t seq, int exp_valid, uint32_t exp_seq)
+{
+    int ok = 0;
+    pthread_mutex_lock(&g_mu);
+    if (rk_canvas_can_publish(&g_pub, epoch, seq, exp_valid, exp_seq)) {
+        g_shared.frames[slot - 1u].hdr.reserved[RK_CANVAS_FIELD_SEQ] = seq;
+        g_shared.frames[slot - 1u].hdr.reserved[RK_CANVAS_FIELD_META] = epoch;
+        rk_canvas_pub_commit(&g_pub, epoch, seq);
+        rk_canvas_publish(&g_shared, slot);
+        ok = 1;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return ok;
+}
+
+static void *main_blank_racer(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < 4000; i++) {
+        uint32_t e, s;
+        pthread_mutex_lock(&g_mu);
+        e = g_pub.epoch;
+        s = g_pub.have_live ? g_pub.seq : 0u;
+        pthread_mutex_unlock(&g_mu);
+        /* Deliberately race an obsolete NO VIDEO placeholder against live field_done */
+        (void)try_pub(1u, e, 0u, 1, s);
+        /* Also test stale older seq rejection within the same epoch */
+        if (s > 1u) {
+            pthread_mutex_lock(&g_mu);
+            if (g_pub.epoch == e && g_pub.have_live && g_pub.seq >= s) {
+                assert(!rk_canvas_can_publish(&g_pub, e, s - 1u, 0, 0u));
+            }
+            pthread_mutex_unlock(&g_mu);
+        }
+    }
+    __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+int main(void)
+{
+    check_empty_span();
+    const unsigned heights[2] = { 240u, 288u };
+    const unsigned steps[3] = { 8u, 4u, 2u };
+    for (int hi = 0; hi < 2; hi++) {
+        for (int si = 0; si < 3; si++) {
+            for (int vs = -3; vs <= 3; vs++) {
+                check_geometry(heights[hi], steps[si], vs);
+            }
+        }
+    }
+
+    /* Monotonic publish stress */
+    g_pub.epoch = 1u;
+    pthread_t th;
+    assert(pthread_create(&th, NULL, main_blank_racer, NULL) == 0);
+    uint32_t seq = 1u, iter = 0u;
+    while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE) || iter < 500u) {
+        uint32_t e = __atomic_load_n(&g_epoch, __ATOMIC_SEQ_CST);
+        uint32_t slot = 2u + (seq % 3u);
+        assert(try_pub(slot, e, seq, 0, 0u));
+        /* Older epoch must never overwrite current live field */
+        if (e > 1u) assert(!try_pub(2u, e - 1u, seq + 100u, 0, 0u));
+        uint32_t f = __atomic_load_n(&g_shared.front, __ATOMIC_SEQ_CST);
+        assert(f >= 1u && f <= RK_CANVAS_SLOTS);
+        if (f != 1u) {
+            uint32_t pseq = g_shared.frames[f - 1u].hdr.reserved[RK_CANVAS_FIELD_SEQ];
+            assert(pseq >= 1u && pseq <= seq);
+        }
+        seq++;
+        iter++;
+        if ((seq % 250u) == 0u) {
+            __atomic_add_fetch(&g_epoch, 1u, __ATOMIC_SEQ_CST);
+            seq = 1u;
+        }
+    }
+    pthread_join(th, NULL);
+
+    printf("beam_preflight_and_monotonic_publish: OK\n");
+    return 0;
+}
+'''
+    out = _compile_and_run(tmp_path, "beam_geom_pub_test", code, extra_flags=["-lpthread"])
+    assert "OK" in out
+

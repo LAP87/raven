@@ -1672,7 +1672,7 @@ struct rk_front {
 #define RK_DECODE_WORKERS_MAX 4
 /* Latency (2026-12-13): a worker takes up to RK_DECODE_BATCH queued lines at once, runs their
  * fronts, waits for its turn once and runs their backs. ~5.1 KB a line: 8 lines x 2 workers ~81 KB. */
-#define RK_DECODE_BATCH 8
+#define RK_DECODE_BATCH 4
 static struct rk_front g_front[RK_DECODE_WORKERS_MAX][RK_DECODE_BATCH] __attribute__((aligned(64)));
 static struct rk_front_scratch g_scratch[RK_DECODE_WORKERS_MAX] __attribute__((aligned(64)));
 _Static_assert(RK_DECODE_WORKERS_MAX == RK_CVBS_WORKERS_MAX, "worker counts");
@@ -2205,10 +2205,14 @@ static void rk_lq_rate(uint32_t n, uint32_t lines)
     g_lq.done_busy = __atomic_load_n(&g_lq.w, __ATOMIC_SEQ_CST) - (n + 1u) > 0u;
 }
 
+static void (*g_rel_wake)(void);
+void rk_cvbs_set_release_wake(void (*wake)(void)) { g_rel_wake = wake; }
+
 static void rk_lq_wake_r(void)
 {
     if (g_lq.mode == 2)
         for (int k = __atomic_load_n(&g_lq.waiting_r, __ATOMIC_SEQ_CST); k > 0; k--) g_lq.wake(&g_lq.r);
+    if (g_rel_wake) g_rel_wake();
 }
 
 /* Line n decoded; rate_lines > 0: measure the rate over that many lines; wake: let the sleepers
@@ -2312,6 +2316,7 @@ static void rk_field_mark(fm_cvbs_demod_t *d)
     if (g_no_mark || !rk_cvbs_field_async()) return;
     struct rk_line_rec *r = rk_lq_slot();
     r->marker = 1;
+    r->start = g_st.line_start;
     r->fe.frames_completed = d->frames_completed;
     r->fe.out_h = (unsigned)d->out_h;
     r->fe.rendered = g_st.last_rendered;
@@ -2795,7 +2800,7 @@ static struct {
     float thr_f;                     /* d->sync_thr_locked the Q12 copy was made from */
     int32_t thr_q;
     /* per standard (rk_fs_consts): the float path's limits, in samples */
-    float k_nom, k_fly, k_ph_lock, k_ph_free, k_vp_lo, k_vp_hi;
+    float k_nom, k_fly, k_ph_lock, k_ph_free, k_lock_win, k_vp_lo, k_vp_hi;
     int32_t k_min_hsync, k_broad, k_rearm, k_train;
     uint32_t k_fs;
 } g_fs = { .a4 = 0, .rebase = 1 };
@@ -2888,6 +2893,7 @@ static void rk_fs_consts(const fm_cvbs_demod_t *d)
     g_fs.k_fly = nom * 1.06f;
     g_fs.k_ph_lock = nom * 0.78f;
     g_fs.k_ph_free = nom * 0.55f;
+    g_fs.k_lock_win = fs * 3.0e-6f;
     g_fs.k_vp_lo = nom * 0.35f;
     g_fs.k_vp_hi = nom * 1.65f;
     g_fs.k_min_hsync = (int)(fs * 2.0e-6f);
@@ -2978,6 +2984,13 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
             uint64_t edge = g_fs.edge;
             if (edge < g_st.line_start) edge = g_st.line_start;
             if (edge > now) edge = now;
+            if (d->hsync_locked && min_phase_ok && d->hsync_count >= 8u && d->vsync_count >= 2u &&
+                d->missed_hsync == 0) {
+                float pred_pos = d->line_pos + 4.0f - (float)(now - edge);
+                float err = pred_pos - g_fs.k_nom;
+                if (err < -g_fs.k_lock_win || err > g_fs.k_lock_win)
+                    min_phase_ok = 0;
+            }
             if (min_phase_ok) {
                 g_st.last_edge_samp = edge;
                 g_st.last_edge_valid = 1;
@@ -3005,16 +3018,18 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
         int vsync_hit = (g_fs.run >= g_fs.k_train);
         if (!g_st.vp_in_broad && g_fs.run >= g_fs.k_broad) {
             g_st.vp_in_broad = 1;
-            uint64_t p0 = now >= (uint64_t)g_fs.run ? now - (uint64_t)g_fs.run : 0u;
-            if (!g_st.vp_armed || p0 <= g_st.last_vp_start ||
-                (float)(p0 - g_st.last_vp_start) > g_fs.k_vp_hi)
-                g_st.vp_series = p0;
-            if (g_st.vp_armed && p0 > g_st.last_vp_start) {
-                float dt = (float)(p0 - g_st.last_vp_start);
-                if (dt >= g_fs.k_vp_lo && dt <= g_fs.k_vp_hi) vsync_hit = 1;
+            if (d->vsync_cooldown == 0) {
+                uint64_t p0 = now >= (uint64_t)g_fs.run ? now - (uint64_t)g_fs.run : 0u;
+                if (!g_st.vp_armed || p0 <= g_st.last_vp_start ||
+                    (float)(p0 - g_st.last_vp_start) > g_fs.k_vp_hi)
+                    g_st.vp_series = p0;
+                if (g_st.vp_armed && p0 > g_st.last_vp_start) {
+                    float dt = (float)(p0 - g_st.last_vp_start);
+                    if (dt >= g_fs.k_vp_lo && dt <= g_fs.k_vp_hi) vsync_hit = 1;
+                }
+                g_st.last_vp_start = p0;
+                g_st.vp_armed = 1;
             }
-            g_st.last_vp_start = p0;
-            g_st.vp_armed = 1;
         }
         if (vsync_hit && d->force_std == CVBS_STD_AUTO) {
             const float fs = (float)d->sample_rate_hz;
@@ -3046,6 +3061,7 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
             }
             d->cur_line = 0;
             d->vsync_cooldown = 180;
+            g_st.vp_armed = 0;
 
             rk_fs_consts(d);
         }
@@ -3080,6 +3096,7 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
         if (d->vsync_cooldown > 0) d->vsync_cooldown--;
         if (d->cur_line >= (d->detected_std == CVBS_STD_PAL ? 313 : 263)) {
             d->cur_line = 0;
+            g_st.vp_armed = 0;
             if (g_st.on) g_st.vs_miss++;
             d->frames_completed++;
             rk_field_shed();
@@ -3276,6 +3293,7 @@ static uint64_t rk_feed_need(void)
 {
     uint64_t need = g_st.line_start;
     uint32_t r = __atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST);
+    while (r != g_lq.w && g_lq.rec[r % RK_LQ_N].marker) r++;
     if (r != g_lq.w) {
         const struct rk_line_rec *o = &g_lq.rec[r % RK_LQ_N];
         if (o->start < need) need = o->start;

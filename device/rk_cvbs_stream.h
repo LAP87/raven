@@ -106,6 +106,7 @@ struct rk_cvbs_field_end {
 void rk_cvbs_set_field_end(void (*field_end)(const struct rk_cvbs_field_end *f));
 void rk_cvbs_set_field_tag(uint64_t tag);
 int rk_cvbs_field_async(void);   /* 1 when field ends go to the callback (no drain) */
+void rk_cvbs_set_release_wake(void (*wake)(void));
 void rk_cvbs_decode_drain(void);
 /* Bounded overload recovery: cancel queued obsolete pixel work while letting any
  * in-flight worker batch finish safely so sample/buffer ownership stays exact. */
