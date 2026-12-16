@@ -565,6 +565,13 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         }
 
         now = v0_now_us();
+        unsigned from_y = row ? beam->rendered_y : 0u;
+        unsigned from_uv = row ? beam->rendered_uv : 0u;
+        unsigned ready_y = rk_scale_ready_bottom(end, height, V0_PANEL_H, s->vshift);
+        unsigned ready_uv = rk_scale_ready_bottom(end / 2u, height / 2u, V0_PANEL_H / 2u, 0);
+        unsigned write_top = 0u, write_bot = 0u;
+        int has_write = rk_beam_write_span(from_y, ready_y, from_uv, ready_uv, &write_top, &write_bot);
+
         if (!row) {
             if (beam->target) {
                 /* Previous field missed its final stripe(s); finalize & start new field cleanly */
@@ -579,9 +586,11 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
                 beam->aborted_field = field;
                 continue;
             }
-            uint64_t target = rk_beam_target_window(&beam->clock, now, top, bottom,
+            unsigned win_top = has_write ? write_top : top;
+            unsigned win_bot = has_write ? write_bot : bottom;
+            uint64_t target = rk_beam_target_window(&beam->clock, now, win_top, win_bot,
                                                     RK_BEAM_ACTIVE_LEAD_US, 8500u);
-            int32_t lead0 = rk_beam_pacer_observe_row(&beam->pacer, &beam->clock, top, now);
+            int32_t lead0 = rk_beam_pacer_observe_row(&beam->pacer, &beam->clock, win_top, now);
             if (!target) {
                 /* Single field row-0 arrived late: skip ONLY this field, keep beam->front armed! */
                 rk_beam_pacer_note_late_field(&beam->pacer, lead0 < 0 ? lead0 : 0);
@@ -607,10 +616,12 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         }
 
         now = v0_now_us();
-        int32_t lead = rk_beam_pacer_observe_row(&beam->pacer, &beam->clock, top, now);
+        int32_t lead = rk_beam_pacer_observe_row(&beam->pacer, &beam->clock,
+                                                 has_write ? write_top : top, now);
         if (field != beam->field || row != beam->next_row ||
-            !rk_beam_can_write_lead(&beam->clock, beam->target, now, top, bottom,
-                                    RK_BEAM_ACTIVE_LEAD_US)) {
+            (has_write && !rk_beam_can_write_lead(&beam->clock, beam->target, now,
+                                                  write_top, write_bot,
+                                                  RK_BEAM_ACTIVE_LEAD_US))) {
             /* Single stripe missed its scanout deadline: abort remainder of THIS field only! */
             rk_beam_consume(ring);
             __atomic_add_fetch(&ring->late_stripes, 1u, __ATOMIC_RELAXED);
@@ -624,7 +635,7 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             continue;
         }
 
-        {
+        if (has_write) {
             if (!beam->frames || slot < 1u || slot > RK_BEAM_CANVAS_SLOTS) {
                 rk_beam_consume(ring);
                 beam->aborted_field = field;
@@ -645,17 +656,9 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             const struct rk_nv12_pixels *px = &beam->frames[slot - 1u].pixels;
             v0_buf_t *b = beam->front;
             v0_vshift = s->vshift;
-            /* Only render output rows whose 4-tap vertical support is available (no internal
-             * stripe-boundary clamping); final stripe (end == height) completes the frame. */
-            unsigned ready_y = rk_scale_ready_bottom(end, height, V0_PANEL_H, s->vshift);
-            unsigned ready_uv = rk_scale_ready_bottom(end / 2u, height / 2u, V0_PANEL_H / 2u, 0);
-            unsigned from_y = beam->rendered_y;
-            unsigned from_uv = beam->rendered_uv;
-            if (ready_y > from_y || ready_uv > from_uv) {
-                v0_scale_nv12_span_cached(px->y, px->uv, height, end,
-                                          from_y, ready_y, from_uv, ready_uv,
-                                          b->y, b->uv, b->stride, beam->scale_cache, field);
-            }
+            v0_scale_nv12_span_cached(px->y, px->uv, height, end,
+                                      from_y, ready_y, from_uv, ready_uv,
+                                      b->y, b->uv, b->stride, beam->scale_cache, field);
             __atomic_store_n(&ring->reader_slot, 0u, __ATOMIC_SEQ_CST);
             if (ready_y > from_y) {
                 v0_beam_flush(b->y, b->stride, from_y, ready_y);
@@ -665,9 +668,8 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
                 v0_beam_flush(b->uv, b->stride, from_uv, ready_uv);
                 beam->rendered_uv = ready_uv;
             }
-            unsigned check_row = from_y < ready_y ? from_y : top;
             if (v0_now_us() + RK_BEAM_POST_FLUSH_LEAD_US >=
-                rk_beam_row_time(&beam->clock, beam->target, check_row)) {
+                rk_beam_row_time(&beam->clock, beam->target, write_top)) {
                 /* Flush completed tight against scanout: stop mutating further stripes of this field */
                 rk_beam_consume(ring);
                 __atomic_add_fetch(&ring->late_stripes, 1u, __ATOMIC_RELAXED);

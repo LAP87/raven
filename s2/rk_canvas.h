@@ -251,6 +251,52 @@ static inline void rk_canvas_publish(struct rk_canvas_shared *shared, uint32_t s
     __atomic_store_n(&shared->front, slot, __ATOMIC_SEQ_CST);
 }
 
+/* Monotonic source publication gate for multi-writer canvas producers (direct field_done
+ * vs main-thread render_canvas/scan_keepalive). Prevents older fields, stale epochs, or
+ * obsolete blank/placeholder frames from overwriting newer live fields. */
+struct rk_canvas_pub_state {
+    uint32_t lock;
+    uint32_t epoch;
+    uint32_t seq;
+    uint32_t have_live;
+};
+
+static inline int rk_canvas_seq_newer(uint32_t seq, uint32_t cur_seq)
+{
+    return seq != 0u && (int32_t)(seq - cur_seq) > 0;
+}
+
+static inline int rk_canvas_can_publish(const struct rk_canvas_pub_state *pub,
+                                        uint32_t epoch, uint32_t seq,
+                                        int expected_seq_valid, uint32_t expected_seq)
+{
+    if (epoch < pub->epoch) return 0;
+    if (epoch > pub->epoch) return 1;
+    if (seq == 0u) {
+        if (!pub->have_live) return 1;
+        return expected_seq_valid && expected_seq == pub->seq;
+    }
+    if (!pub->have_live) return 1;
+    return rk_canvas_seq_newer(seq, pub->seq);
+}
+
+static inline void rk_canvas_pub_commit(struct rk_canvas_pub_state *pub,
+                                        uint32_t epoch, uint32_t seq)
+{
+    if (epoch != pub->epoch) {
+        pub->epoch = epoch;
+        pub->have_live = 0u;
+        pub->seq = 0u;
+    }
+    if (seq != 0u) {
+        pub->seq = seq;
+        pub->have_live = 1u;
+    } else {
+        pub->have_live = 0u;
+        pub->seq = 0u;
+    }
+}
+
 static inline void rk_canvas_unpin(struct rk_canvas_shared *shared)
 {
     __atomic_store_n(&shared->reader, 0u, __ATOMIC_SEQ_CST);

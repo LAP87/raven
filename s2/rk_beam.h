@@ -126,6 +126,28 @@ static inline uint64_t rk_beam_row_time(const struct rk_beam_clock *clock,
     return edge + (uint64_t)(clock->blank_rows + row) * clock->period_us / clock->total_rows;
 }
 
+/* Exact panel row span [write_top, write_bot) touched when scaling luma [from_y, ready_y)
+ * and NV12 chroma [from_uv, ready_uv). Returns 0 if both planes are empty. */
+static inline int rk_beam_write_span(unsigned from_y, unsigned ready_y,
+                                     unsigned from_uv, unsigned ready_uv,
+                                     unsigned *write_top, unsigned *write_bot)
+{
+    int has_y = ready_y > from_y;
+    int has_uv = ready_uv > from_uv;
+    if (!has_y && !has_uv) {
+        *write_top = 0u;
+        *write_bot = 0u;
+        return 0;
+    }
+    unsigned top = has_y ? from_y : 2u * from_uv;
+    if (has_uv && 2u * from_uv < top) top = 2u * from_uv;
+    unsigned bot = has_y ? ready_y : 2u * ready_uv;
+    if (has_uv && 2u * ready_uv > bot) bot = 2u * ready_uv;
+    *write_top = top;
+    *write_bot = bot;
+    return top < bot;
+}
+
 /* Compare one fixed refresh for the entire field. Writes must fall after the
  * last affected row of the previous scan and before the first of this scan. */
 static inline int rk_beam_can_write_lead(const struct rk_beam_clock *clock, uint64_t edge,

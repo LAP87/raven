@@ -2113,10 +2113,14 @@ static void rk_lq_rate(uint32_t n, uint32_t lines)
     g_lq.done_busy = __atomic_load_n(&g_lq.w, __ATOMIC_SEQ_CST) - (n + 1u) > 0u;
 }
 
+static void (*g_rel_wake)(void);
+void rk_cvbs_set_release_wake(void (*wake)(void)) { g_rel_wake = wake; }
+
 static void rk_lq_wake_r(void)
 {
     if (g_lq.mode == 2)
         for (int k = __atomic_load_n(&g_lq.waiting_r, __ATOMIC_SEQ_CST); k > 0; k--) g_lq.wake(&g_lq.r);
+    if (g_rel_wake) g_rel_wake();
 }
 
 /* Line n decoded; rate_lines > 0: measure the rate over that many lines; wake: let the sleepers
@@ -2299,9 +2303,12 @@ static void rk_line_begin_at(fm_cvbs_demod_t *d, int line_len)
     float glob_span   = d->white_level - d->sync_level;
     if (glob_span < 0.05f) glob_span = 0.05f;
     float video_span = glob_span * 0.7143f;
-    if (line_sync_h > glob_span * 0.14f && line_sync_h < glob_span * 0.45f) {
+    /* Anchor sync/blank midpoint and calibrated video span whenever this line shows a
+     * valid physical sync pulse, even if a bright lamp inflates active-video white_level. */
+    if (line_sync_h > 0.04f && line_sync_h < glob_span * 0.55f) {
         /* 40 IRE sync -> 100 IRE white = 2.5 * sync_h */
-        video_span = 0.65f * (line_sync_h * 2.5f) + 0.35f * video_span;
+        float sync_vspan = line_sync_h * 2.5f;
+        video_span = (video_span > sync_vspan * 1.4f) ? sync_vspan : (0.65f * sync_vspan + 0.35f * video_span);
         /* Anchor sync_thr_locked at exact 50% sync-to-blanking midpoint (20 IRE, bright-scene invariant) */
         if (d->hsync_locked) {
             float mid = 0.5f * (sync_avg + blank_avg);
@@ -2704,7 +2711,7 @@ static struct {
     float thr_f;                     /* d->sync_thr_locked the Q12 copy was made from */
     int32_t thr_q;
     /* per standard (rk_fs_consts): the float path's limits, in samples */
-    float k_nom, k_fly, k_ph_lock, k_ph_free, k_vp_lo, k_vp_hi;
+    float k_nom, k_fly, k_ph_lock, k_ph_free, k_lock_win, k_vp_lo, k_vp_hi;
     int32_t k_min_hsync, k_broad, k_rearm, k_train;
     uint32_t k_fs;
 } g_fs = { .a4 = 0, .rebase = 1 };
@@ -2797,6 +2804,7 @@ static void rk_fs_consts(const fm_cvbs_demod_t *d)
     g_fs.k_fly = nom * 1.06f;
     g_fs.k_ph_lock = nom * 0.78f;
     g_fs.k_ph_free = nom * 0.55f;
+    g_fs.k_lock_win = fs * 3.0e-6f;
     g_fs.k_vp_lo = nom * 0.35f;
     g_fs.k_vp_hi = nom * 1.65f;
     g_fs.k_min_hsync = (int)(fs * 2.0e-6f);
@@ -2887,6 +2895,12 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
             uint64_t edge = g_fs.edge;
             if (edge < g_st.line_start) edge = g_st.line_start;
             if (edge > now) edge = now;
+            if (d->hsync_locked && min_phase_ok) {
+                float pred_pos = d->line_pos + 4.0f - (float)(now - edge);
+                float err = pred_pos - g_fs.k_nom;
+                if (err < -g_fs.k_lock_win || err > g_fs.k_lock_win)
+                    min_phase_ok = 0;
+            }
             if (min_phase_ok) {
                 g_st.last_edge_samp = edge;
                 g_st.last_edge_valid = 1;
@@ -2914,16 +2928,18 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
         int vsync_hit = (g_fs.run >= g_fs.k_train);
         if (!g_st.vp_in_broad && g_fs.run >= g_fs.k_broad) {
             g_st.vp_in_broad = 1;
-            uint64_t p0 = now >= (uint64_t)g_fs.run ? now - (uint64_t)g_fs.run : 0u;
-            if (!g_st.vp_armed || p0 <= g_st.last_vp_start ||
-                (float)(p0 - g_st.last_vp_start) > g_fs.k_vp_hi)
-                g_st.vp_series = p0;
-            if (g_st.vp_armed && p0 > g_st.last_vp_start) {
-                float dt = (float)(p0 - g_st.last_vp_start);
-                if (dt >= g_fs.k_vp_lo && dt <= g_fs.k_vp_hi) vsync_hit = 1;
+            if (d->vsync_cooldown == 0) {
+                uint64_t p0 = now >= (uint64_t)g_fs.run ? now - (uint64_t)g_fs.run : 0u;
+                if (!g_st.vp_armed || p0 <= g_st.last_vp_start ||
+                    (float)(p0 - g_st.last_vp_start) > g_fs.k_vp_hi)
+                    g_st.vp_series = p0;
+                if (g_st.vp_armed && p0 > g_st.last_vp_start) {
+                    float dt = (float)(p0 - g_st.last_vp_start);
+                    if (dt >= g_fs.k_vp_lo && dt <= g_fs.k_vp_hi) vsync_hit = 1;
+                }
+                g_st.last_vp_start = p0;
+                g_st.vp_armed = 1;
             }
-            g_st.last_vp_start = p0;
-            g_st.vp_armed = 1;
         }
         if (vsync_hit && d->force_std == CVBS_STD_AUTO) {
             const float fs = (float)d->sample_rate_hz;
@@ -2955,6 +2971,7 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
             }
             d->cur_line = 0;
             d->vsync_cooldown = 180;
+            g_st.vp_armed = 0;
 
             rk_fs_consts(d);
         }
@@ -2989,6 +3006,7 @@ static void rk_fs_event(fm_cvbs_demod_t *d, int32_t thr)
         if (d->vsync_cooldown > 0) d->vsync_cooldown--;
         if (d->cur_line >= (d->detected_std == CVBS_STD_PAL ? 313 : 263)) {
             d->cur_line = 0;
+            g_st.vp_armed = 0;
             if (g_st.on) g_st.vs_miss++;
             d->frames_completed++;
             rk_field_shed();

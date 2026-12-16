@@ -553,3 +553,181 @@ int main(void)
 '''
     out = _compile_and_run(tmp_path, "field_mark_feed_need_test", code, extra_flags=["-DRK_NEON=0"])
     assert "OK" in out
+
+
+def test_release_wake_callback_on_line_retire(tmp_path: Path) -> None:
+    """Advancing g_lq.r via rk_lq_wake_r() must fire rk_cvbs_set_release_wake() callback."""
+    code = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "rk_cvbs_demod.c"
+
+static void dummy_wake(uint32_t *w) { (void)w; }
+static void dummy_wait(uint32_t *w, uint32_t v) { (void)w; (void)v; }
+static int g_rel_wakes = 0;
+static void on_rel_wake(void) { g_rel_wakes++; }
+
+int main(void)
+{
+    memset(&g_lq, 0, sizeof g_lq);
+    g_lq.mode = 2;
+    g_lq.wake = dummy_wake;
+    g_lq.wait = dummy_wait;
+    rk_cvbs_set_release_wake(on_rel_wake);
+
+    rk_lq_done(0u, NULL);
+    assert(g_rel_wakes == 1);
+    assert(__atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST) == 1u);
+
+    rk_lq_done_n(1u, NULL, 0u, 0);
+    assert(g_rel_wakes == 1);
+    rk_lq_wake_r();
+    assert(g_rel_wakes == 2);
+
+    rk_cvbs_set_release_wake(NULL);
+    printf("release_wake_callback: OK\n");
+    return 0;
+}
+'''
+    out = _compile_and_run(tmp_path, "release_wake_test", code, extra_flags=["-DRK_NEON=0"])
+    assert "OK" in out
+
+
+def test_smartsync_predicted_window_false_sync_and_bright_lamp(tmp_path: Path) -> None:
+    """SmartSync must reject early dark pulses while locked, ignore false V-sync candidates
+    during cooldown, keep sync_thr_locked anchored under bright-lamp saturation, and reacquire
+    after holdover on genuine phase jumps."""
+    code = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "rk_cvbs_demod.c"
+
+static void emit_samples(fm_cvbs_demod_t *d, int8_t *buf, uint32_t max_n,
+                         uint32_t *pos, uint32_t count, int8_t code)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        buf[(*pos)++] = code;
+        if (*pos == max_n) {
+            rk_cvbs_feed(d, (const uint8_t *)buf, max_n, 0, 0);
+            *pos = 0;
+        }
+    }
+}
+
+/* Convert radians to FM_S8 code (+1.0 rad -> ~40.4) */
+static int8_t rad_to_fm(float rad)
+{
+    int v = (int)(rad * (127.0f / 3.14159265f));
+    if (v > 127) v = 127;
+    if (v < -128) v = -128;
+    return (int8_t)v;
+}
+
+static void emit_line(fm_cvbs_demod_t *d, int8_t *buf, uint32_t max_n, uint32_t *pos,
+                      uint32_t line_samp, uint32_t sync_samp, float sync_rad,
+                      float blank_rad, float active_rad, int false_dark_at,
+                      int false_dark_len)
+{
+    const uint32_t bp_end = 154u; /* ~10 us at 15.36 MS/s */
+    int8_t c_sync = rad_to_fm(sync_rad);
+    int8_t c_blank = rad_to_fm(blank_rad);
+    int8_t c_act = rad_to_fm(active_rad);
+    emit_samples(d, buf, max_n, pos, sync_samp, c_sync);
+    emit_samples(d, buf, max_n, pos, bp_end - sync_samp, c_blank);
+    uint32_t rem = line_samp - bp_end;
+    if (false_dark_at > (int)bp_end && false_dark_len > 0 &&
+        (uint32_t)false_dark_at + (uint32_t)false_dark_len < line_samp) {
+        uint32_t pre = (uint32_t)false_dark_at - bp_end;
+        emit_samples(d, buf, max_n, pos, pre, c_act);
+        emit_samples(d, buf, max_n, pos, (uint32_t)false_dark_len, c_sync);
+        emit_samples(d, buf, max_n, pos, rem - pre - (uint32_t)false_dark_len, c_act);
+    } else {
+        emit_samples(d, buf, max_n, pos, rem, c_act);
+    }
+}
+
+static void emit_vsync_field(fm_cvbs_demod_t *d, int8_t *buf, uint32_t max_n, uint32_t *pos,
+                             uint32_t line_samp, int active_lines, float sync_rad,
+                             float blank_rad, float active_rad, int inject_false_dark,
+                             int inject_cooldown_broad)
+{
+    int8_t c_sync = rad_to_fm(sync_rad);
+    int8_t c_blank = rad_to_fm(blank_rad);
+    /* 6 broad V-sync pulses (~27 us low, ~5 us high) across 3 lines */
+    for (int p = 0; p < 6; p++) {
+        emit_samples(d, buf, max_n, pos, 415u, c_sync);
+        emit_samples(d, buf, max_n, pos, line_samp / 2u - 415u, c_blank);
+    }
+    for (int l = 0; l < active_lines; l++) {
+        if (inject_cooldown_broad && l == 20) {
+            /* Stray 20 us broad pulse during cooldown must not arm vp_armed */
+            emit_samples(d, buf, max_n, pos, 320u, c_sync);
+            emit_samples(d, buf, max_n, pos, line_samp - 320u, c_blank);
+            continue;
+        }
+        int dark_at = (inject_false_dark && l > 30 && l < 200) ? (int)(line_samp * 85u / 100u) : 0;
+        emit_line(d, buf, max_n, pos, line_samp, 72u, sync_rad, blank_rad, active_rad,
+                  dark_at, 40);
+    }
+}
+
+int main(void)
+{
+    static fm_cvbs_demod_t d;
+    static int8_t buf[16384];
+    uint32_t pos = 0;
+
+    fm_cvbs_init(&d, 15360000u, 1);
+    rk_cvbs_decode_async(0, NULL, NULL);
+    rk_cvbs_stream_begin(&d);
+
+    const uint32_t ntsc_line = 976u;
+    const float sync_r = -0.35f, blank_r = -0.05f, normal_white = 0.65f, lamp_white = 2.10f;
+
+    /* 1. Acquire NTSC lock over 2 clean fields */
+    emit_vsync_field(&d, buf, sizeof buf, &pos, ntsc_line, 259, sync_r, blank_r, normal_white, 0, 0);
+    emit_vsync_field(&d, buf, sizeof buf, &pos, ntsc_line, 259, sync_r, blank_r, normal_white, 0, 0);
+    if (pos) { rk_cvbs_feed(&d, (const uint8_t *)buf, pos, 0, 0); pos = 0; }
+    assert(d.hsync_locked == 1);
+    assert(d.detected_std == CVBS_STD_NTSC);
+    float base_thr = d.sync_thr_locked;
+    assert(base_thr < -0.10f && base_thr > -0.30f);
+
+    /* 2. Early dark pulses at 0.85 * line while locked + stray broad pulse during cooldown */
+    uint32_t vs_before = d.vsync_count;
+    emit_vsync_field(&d, buf, sizeof buf, &pos, ntsc_line, 259, sync_r, blank_r, normal_white, 1, 1);
+    if (pos) { rk_cvbs_feed(&d, (const uint8_t *)buf, pos, 0, 0); pos = 0; }
+    assert(d.hsync_locked == 1);
+    assert(d.vsync_count == vs_before + 1);
+    assert(g_st.vp_armed == 0);
+    assert(d.detected_std == CVBS_STD_NTSC);
+
+    /* 3. Bright-lamp transient (white = 2.10 rad -> glob_span ~2.45, sync_h = 0.30 -> 0.122 < 0.14):
+     *    must keep H-sync locked, keep sync_thr_locked near 20 IRE midpoint, and keep NTSC. */
+    emit_vsync_field(&d, buf, sizeof buf, &pos, ntsc_line, 259, sync_r, blank_r, lamp_white, 0, 0);
+    if (pos) { rk_cvbs_feed(&d, (const uint8_t *)buf, pos, 0, 0); pos = 0; }
+    assert(d.hsync_locked == 1);
+    assert(d.detected_std == CVBS_STD_NTSC);
+    assert(d.sync_thr_locked < -0.10f && d.sync_thr_locked > -0.30f);
+
+    /* 4. Genuine large phase jump (+300 samples): holdover clears after 10 missed H-syncs and reacquires */
+    emit_samples(&d, buf, sizeof buf, &pos, 300u, rad_to_fm(blank_r));
+    for (int l = 0; l < 25; l++) {
+        emit_line(&d, buf, sizeof buf, &pos, ntsc_line, 72u, sync_r, blank_r, normal_white, 0, 0);
+    }
+    if (pos) { rk_cvbs_feed(&d, (const uint8_t *)buf, pos, 0, 0); pos = 0; }
+    assert(d.hsync_locked == 1);
+    assert(d.missed_hsync == 0);
+
+    printf("smartsync_predicted_false_bright_lamp: OK\n");
+    return 0;
+}
+'''
+    out = _compile_and_run(tmp_path, "smartsync_regression_test", code, extra_flags=["-DRK_NEON=0"])
+    assert "OK" in out
