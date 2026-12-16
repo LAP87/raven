@@ -112,6 +112,8 @@ void rk_cvbs_decode_drain(void);
  * in-flight worker batch finish safely so sample/buffer ownership stays exact. */
 void rk_cvbs_decode_cancel(void);
 uint32_t rk_cvbs_decode_cancelled(void);
+void rk_cvbs_set_nonblocking(int on);
+uint32_t rk_cvbs_decode_omitted(void);
 unsigned rk_cvbs_decode_pending(void);
 /* The queued lines as time on the screen: pending lines x the workers' measured time per line
  * (rk_cvbs_set_clock gives the clock; without one, or before a measurement, a line period).

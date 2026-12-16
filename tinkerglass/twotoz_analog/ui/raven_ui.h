@@ -87,6 +87,8 @@ typedef struct {
     int req_err, drops, shed, uptime_s, std, s2_usb;
     char demod[16];
     int workers, worker_pct[4];                     /* per decode worker, 100 = one core full */
+    char beam_info[48];
+    int beam_ok;
 } raven_diag;
 
 enum raven_row {

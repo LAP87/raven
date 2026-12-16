@@ -13,7 +13,7 @@
 #include <stdint.h>
 
 #define RK_BEAM_WIDTH              640u
-#define RK_BEAM_ROWS               4u
+#define RK_BEAM_ROWS               8u
 #define RK_BEAM_SLOTS              32u
 #define RK_BEAM_CANVAS_SLOTS       5u
 #define RK_BEAM_PANEL_W            1920u
@@ -21,10 +21,10 @@
 #define RK_BEAM_PIXEL_KHZ          237600u
 #define RK_BEAM_BLANK_ROWS         16u
 
-/* Write-window safety margins (microseconds) */
-#define RK_BEAM_MIN_LEAD_US        1100u
-#define RK_BEAM_ACTIVE_LEAD_US     450u
-#define RK_BEAM_POST_FLUSH_LEAD_US 200u
+/* Write-window safety margins (0.1.07.1 headroom, microseconds) */
+#define RK_BEAM_MIN_LEAD_US        1600u
+#define RK_BEAM_ACTIVE_LEAD_US     600u
+#define RK_BEAM_POST_FLUSH_LEAD_US 250u
 #define RK_BEAM_MAX_START_LEAD_US  6500u
 #define RK_BEAM_AFTER_US           1300u
 
@@ -35,13 +35,19 @@
 #define RK_BEAM_V_MAX              1320u
 #define RK_BEAM_SLOWER_PPM         2.0e-6
 
-/* 30-field windowed pacing & bounded re-sync policy */
+/* 30-field windowed pacing, adaptive elastic aim & PLL genlock control */
 #define RK_BEAM_WINDOW_FIELDS      30u
-#define RK_BEAM_AIM_LEAD_US        1100
+#define RK_BEAM_INIT_WINDOW_FIELDS 12u
+#define RK_BEAM_AIM_MIN_US         1200
+#define RK_BEAM_AIM_LEAD_US        1600
+#define RK_BEAM_AIM_MAX_US         3200
+#define RK_BEAM_ADAPT_UP_STEP      200
+#define RK_BEAM_ADAPT_DOWN_STEP    100
+#define RK_BEAM_ADAPT_DOWN_WINDOWS 20u
 #define RK_BEAM_HEALTHY_MIN_US     250
-#define RK_BEAM_HEALTHY_MAX_US     3200
-#define RK_BEAM_INIT_OK_MIN_US     500
-#define RK_BEAM_INIT_OK_MAX_US     2200
+#define RK_BEAM_HEALTHY_MAX_US     6500
+#define RK_BEAM_INIT_OK_MIN_US     1000
+#define RK_BEAM_INIT_OK_MAX_US     4500
 #define RK_BEAM_BAD_WINDOWS_MAX    3u
 #define RK_BEAM_MAX_PANEL_SYNCS    3u
 #define RK_BEAM_LONG_WINDOWS       600u
@@ -50,6 +56,7 @@
 /* Skew & camera rate estimator limits */
 #define RK_BEAM_MAX_SKEW_PPM_X100  20000   /* +/- 200.00 ppm crystal bound */
 #define RK_BEAM_MAX_WARM_PPM_X100  2500u   /* <= 25.00 ppm thermal warm-up */
+#define RK_BEAM_RATE_MIN_PAIRS     8u      /* FastLock: initial cadence after 8 pairs (~0.13-0.16 s) */
 #define RK_BEAM_RATE_PAIRS         60u     /* 60 two-field pairs (~2-2.4 s) */
 
 /* Zero-copy ready-row watermark descriptor referencing the growing NV12 canvas slot. */
@@ -319,9 +326,9 @@ static inline int rk_beam_rate_add_field(struct rk_beam_rate *r, double origin_s
     r->prev_origin[0] = r->prev_origin[1];
     r->prev_origin[1] = origin_samples;
 
-    /* Produce an estimate as soon as >= 16 pairs (~0.55 s) exist, refining up to 60 pairs */
+    /* Produce an estimate as soon as >= RK_BEAM_RATE_MIN_PAIRS (8) exist, refining up to 60 pairs */
     uint32_t n = r->count < RK_BEAM_RATE_PAIRS ? r->count : RK_BEAM_RATE_PAIRS;
-    if (n < 16u) return 0;
+    if (n < RK_BEAM_RATE_MIN_PAIRS) return 0;
 
     double sorted[RK_BEAM_RATE_PAIRS];
     uint32_t base = r->count > n ? (r->count - n) : 0u;
@@ -370,13 +377,24 @@ static inline int rk_beam_rate_add_field(struct rk_beam_rate *r, double origin_s
     return 1;
 }
 
+/* PLL clock-trimming control parameters (informed by tinkerglass view/pace.h) */
+#define RK_BEAM_PLL_MOST_PPM       100.0
+#define RK_BEAM_PLL_FIT_PPM        20.0
+#define RK_BEAM_PLL_PULL           0.1
+#define RK_BEAM_PLL_LEARN          0.0025
+#define RK_BEAM_PLL_CLOSE_US       100.0
+#define RK_BEAM_PLL_STEP_PPM       1.0
+#define RK_BEAM_PLL_GAP_ALPHA      60.0
+#define RK_BEAM_PLL_GAP0_US        280.0
+
 /* ---- 3. Integer (h, v) Panel Timing Factorization (237,600 kHz pixel clock) ----
- * Picks (h, v) with v in [1112..1320] so h * v / 237.6 us matches the camera field period
- * within a few ppm (biased +2 ppm slower so incoming scanlines drift slightly earlier rather
- * than into the active beam) while matching active vertical scan speed. */
-static inline int rk_beam_choose_timing(unsigned height, uint32_t field_ns,
-                                        int32_t skew_ppm_x100, uint32_t warm_ppm_x100,
-                                        uint32_t *out_h, uint32_t *out_v)
+ * Picks (h, v) with v in [1112..1320] so h * v / 237.6 us matches the camera field period.
+ * When `pll_locked` is enabled (media0_pll fine trim available), searches floor & ceil
+ * within +/-20 ppm and optimizes active scan-speed match; otherwise keeps a +2 ppm
+ * slower panel bias so incoming scanlines drift earlier rather than into scanout. */
+static inline int rk_beam_choose_timing_mode(unsigned height, uint32_t field_ns,
+                                             int32_t skew_ppm_x100, uint32_t warm_ppm_x100,
+                                             int pll_locked, uint32_t *out_h, uint32_t *out_v)
 {
     if (height != 240u && height != 288u) return 0;
     const int is_pal = (height == 288u);
@@ -392,24 +410,42 @@ static inline int rk_beam_choose_timing(unsigned height, uint32_t field_ns,
     double skew = (double)skew_ppm_x100 * 1.0e-8;
     double warm = (double)warm_ppm_x100 * 1.0e-8;
     double pixels_per_us = (double)RK_BEAM_PIXEL_KHZ * 1.0e-3; /* 237.6 px/us */
-    double want_px = field_us * pixels_per_us * (1.0 + skew) * (1.0 + warm + RK_BEAM_SLOWER_PPM);
+    double bias = pll_locked ? 1.0 : (1.0 + warm + RK_BEAM_SLOWER_PPM);
+    double want_px = field_us * pixels_per_us * (1.0 + skew) * bias;
     double in_row_us = (is_pal ? (288.0 * 64.0) : (240.0 * 63.555556)) / (double)RK_BEAM_PANEL_ROWS;
 
     double best_cost = 1.0e30;
     uint32_t best_h = RK_BEAM_NTSC_H_NOM, best_v = RK_BEAM_NTSC_V_NOM;
     for (uint32_t v = RK_BEAM_V_MIN; v <= RK_BEAM_V_MAX; v++) {
-        /* ceil(want_px / v) guarantees panel period >= want_px (never faster than camera) */
-        uint32_t h = (uint32_t)(want_px / (double)v);
-        if ((double)h * (double)v < want_px) h++;
-        if (h <= RK_BEAM_PANEL_W + 164u || h > 65535u) continue;
-        double prod = (double)h * (double)v;
-        double rel_err = prod / want_px - 1.0;
-        double row_diff = rk_beam_absd((double)h / pixels_per_us - in_row_us);
-        double cost = rel_err * 150.0e6 + row_diff * ((double)RK_BEAM_PANEL_ROWS * 0.5);
-        if (cost < best_cost) {
-            best_cost = cost;
-            best_h = h;
-            best_v = v;
+        uint32_t h_floor = (uint32_t)(want_px / (double)v);
+        if (!pll_locked) {
+            uint32_t h = h_floor;
+            if ((double)h * (double)v < want_px) h++;
+            if (h <= RK_BEAM_PANEL_W + 164u || h > 65535u) continue;
+            double prod = (double)h * (double)v;
+            double rel_err = prod / want_px - 1.0;
+            double row_diff = rk_beam_absd((double)h / pixels_per_us - in_row_us);
+            double cost = rel_err * 150.0e6 + row_diff * ((double)RK_BEAM_PANEL_ROWS * 0.5);
+            if (cost < best_cost) {
+                best_cost = cost;
+                best_h = h;
+                best_v = v;
+            }
+        } else {
+            for (int n = 0; n < 2; n++) {
+                uint32_t h = h_floor + (uint32_t)n;
+                if (h <= RK_BEAM_PANEL_W + 164u || h > 65535u) continue;
+                double prod = (double)h * (double)v;
+                double ppm = (prod / want_px - 1.0) * 1.0e6;
+                double ap = rk_beam_absd(ppm);
+                double rows = rk_beam_absd((double)h / pixels_per_us - in_row_us) * (double)RK_BEAM_PANEL_ROWS;
+                double cost = (ap > RK_BEAM_PLL_FIT_PPM) ? (1.0e9 + ap) : (rows + ap);
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    best_h = h;
+                    best_v = v;
+                }
+            }
         }
     }
     if (out_h) *out_h = best_h;
@@ -417,26 +453,58 @@ static inline int rk_beam_choose_timing(unsigned height, uint32_t field_ns,
     return 1;
 }
 
-/* ---- 4. Non-Latching Per-Field Recovery & 30-Field Windowed Phase Pacer ----
- *  - A single late stripe aborts ONLY the remainder of that field (no permanent disarm!).
- *  - Phase health is evaluated every 30 fields using `least[2]` (3rd-worst field),
- *    so 1-2 isolated OS-jitter fields in a 30-field window never trigger a blink or fallback.
- *  - Requests a VSync phase alignment when 3 consecutive windows drift out of bounds,
- *    falling back to whole-field mode only after exhausting RK_BEAM_MAX_PANEL_SYNCS. */
+static inline int rk_beam_choose_timing(unsigned height, uint32_t field_ns,
+                                        int32_t skew_ppm_x100, uint32_t warm_ppm_x100,
+                                        uint32_t *out_h, uint32_t *out_v)
+{
+    return rk_beam_choose_timing_mode(height, field_ns, skew_ppm_x100, warm_ppm_x100, 0, out_h, out_v);
+}
+
+/* Asymmetric hardware VSync tracker (tinkerglass pace_vsync): early wakeups pull
+ * strongly (0.30) toward hardware VSync while late OS wakeups up to 2 ms barely nudge (0.02)
+ * without breaking clock lock. */
+static inline uint64_t rk_beam_clock_track(uint64_t est_edge, uint32_t period_us, uint64_t obs_us)
+{
+    if (!est_edge || !period_us || obs_us < est_edge) return obs_us;
+    uint64_t T = period_us;
+    uint64_t elapsed = obs_us - est_edge;
+    uint64_t k = (elapsed + T / 2u) / T;
+    if (!k || k >= 100u) return obs_us;
+    uint64_t pred = est_edge + k * T;
+    int64_t err = (int64_t)obs_us - (int64_t)pred;
+    if (err <= -800 || err >= 2000) return obs_us;
+    double gain = (err < 0) ? 0.30 : 0.02;
+    int64_t adj = (int64_t)pred + (int64_t)((double)err * gain + (err >= 0 ? 0.5 : -0.5));
+    return adj > 0 ? (uint64_t)adj : obs_us;
+}
+
+/* ---- 4. Non-Latching Per-Field Recovery, PLL Genlock & 30-Field Pacer ---- */
 struct rk_beam_pacer {
     int32_t  window_leads[RK_BEAM_WINDOW_FIELDS];
     uint32_t window_count;
     int32_t  cur_min_lead;
     int      cur_has_obs;
+    uint8_t  cur_late;
     int32_t  last_third_lead;
-    int32_t  aim_lead_us;         /* target lead (default RK_BEAM_AIM_LEAD_US; A/B testable) */
+    int32_t  last_mid_lead;
+    int32_t  aim_lead_us;         /* adaptive elastic target lead (us) */
     uint32_t phase_shift_us;      /* desired +delta_us shift of VSync (0..period_us-1) */
     uint32_t bad_windows;
     uint32_t good_windows;
+    uint32_t window_lates;
+    uint32_t clean_windows;
     uint32_t syncs_used;
     uint8_t  phase_aligned;       /* 1 once VSync phase is verified/locked behind stripes */
     uint8_t  need_phase_sync;     /* 1 when parent should align VSync phase by phase_shift_us */
     uint8_t  fallback_whole;      /* 1 only after RK_BEAM_MAX_PANEL_SYNCS + 3 bad windows */
+    uint8_t  init_window;         /* 0 = RK_BEAM_WINDOW_FIELDS; >0 = FastLock startup window */
+    /* Optional media0_pll fractional clock-tracking state */
+    int      pll_locked;
+    double   pll_fit_ppm;         /* base static rate residual for current (h, v) vs camera */
+    double   pll_trim_ppm;        /* target clock speed offset (+ = faster panel) */
+    double   pll_learnt_ppm;      /* integral residual learnt from steady-state phase error */
+    double   pll_clock_ppm;       /* current slew-limited clock offset applied to hardware */
+    double   pll_gap_us;          /* running mid - third spread */
 };
 
 static inline void rk_beam_pacer_init(struct rk_beam_pacer *p)
@@ -444,12 +512,50 @@ static inline void rk_beam_pacer_init(struct rk_beam_pacer *p)
     *p = (struct rk_beam_pacer){0};
     p->cur_min_lead = INT32_MAX;
     p->aim_lead_us = RK_BEAM_AIM_LEAD_US;
+    p->pll_gap_us = RK_BEAM_PLL_GAP0_US;
+}
+
+static inline void rk_beam_pacer_set_pll(struct rk_beam_pacer *p, int locked)
+{
+    p->pll_locked = locked ? 1 : 0;
+    if (!p->pll_locked)
+        p->pll_fit_ppm = p->pll_trim_ppm = p->pll_learnt_ppm = p->pll_clock_ppm = 0.0;
+}
+
+static inline void rk_beam_pacer_set_pll_fit(struct rk_beam_pacer *p,
+                                             uint32_t h, uint32_t v,
+                                             uint32_t field_ns, int32_t skew_ppm_x100)
+{
+    if (!p || !h || !v || !field_ns) return;
+    double t_panel_us = (double)h * (double)v * 1000.0 / (double)RK_BEAM_PIXEL_KHZ;
+    double t_cam_us = ((double)field_ns * 1.0e-3) * (1.0 + (double)skew_ppm_x100 * 1.0e-8);
+    if (t_cam_us <= 0.0) return;
+    double fit = (t_panel_us / t_cam_us - 1.0) * 1.0e6;
+    if (fit > RK_BEAM_PLL_MOST_PPM) fit = RK_BEAM_PLL_MOST_PPM;
+    if (fit < -RK_BEAM_PLL_MOST_PPM) fit = -RK_BEAM_PLL_MOST_PPM;
+    p->pll_fit_ppm = fit;
+}
+
+static inline double rk_beam_pacer_step_clock(struct rk_beam_pacer *p)
+{
+    if (!p || !p->pll_locked) return 0.0;
+    double d = p->pll_trim_ppm - p->pll_clock_ppm;
+    if (d > RK_BEAM_PLL_STEP_PPM) d = RK_BEAM_PLL_STEP_PPM;
+    else if (d < -RK_BEAM_PLL_STEP_PPM) d = -RK_BEAM_PLL_STEP_PPM;
+    p->pll_clock_ppm += d;
+    return p->pll_clock_ppm;
+}
+
+static inline void rk_beam_pacer_set_init_window(struct rk_beam_pacer *p, unsigned fields)
+{
+    if (fields > RK_BEAM_WINDOW_FIELDS) fields = RK_BEAM_WINDOW_FIELDS;
+    p->init_window = (uint8_t)fields;
 }
 
 static inline void rk_beam_pacer_set_aim(struct rk_beam_pacer *p, int32_t aim_us)
 {
-    if (aim_us < RK_BEAM_INIT_OK_MIN_US) aim_us = RK_BEAM_INIT_OK_MIN_US;
-    if (aim_us > RK_BEAM_INIT_OK_MAX_US) aim_us = RK_BEAM_INIT_OK_MAX_US;
+    if (aim_us < RK_BEAM_AIM_MIN_US) aim_us = RK_BEAM_AIM_MIN_US;
+    if (aim_us > RK_BEAM_AIM_MAX_US) aim_us = RK_BEAM_AIM_MAX_US;
     p->aim_lead_us = aim_us;
 }
 
@@ -459,18 +565,26 @@ static inline void rk_beam_pacer_reset_signal(struct rk_beam_pacer *p)
     p->window_count = 0u;
     p->cur_min_lead = INT32_MAX;
     p->cur_has_obs = 0;
+    p->cur_late = 0u;
     p->bad_windows = 0u;
     p->good_windows = 0u;
+    p->window_lates = 0u;
+    p->clean_windows = 0u;
     p->syncs_used = 0u;
     p->phase_aligned = 0u;
     p->need_phase_sync = 0u;
     p->fallback_whole = 0u;
+    p->pll_learnt_ppm = 0.0;
+    p->pll_trim_ppm = p->pll_fit_ppm;
+    p->pll_gap_us = RK_BEAM_PLL_GAP0_US;
+    if (p->aim_lead_us < RK_BEAM_AIM_LEAD_US) p->aim_lead_us = RK_BEAM_AIM_LEAD_US;
 }
 
 static inline void rk_beam_pacer_begin_field(struct rk_beam_pacer *p)
 {
     p->cur_min_lead = INT32_MAX;
     p->cur_has_obs = 0;
+    p->cur_late = 0u;
 }
 
 /* Record when rows starting at `panel_row` are ready at `now_us` relative to `clock`. */
@@ -481,8 +595,11 @@ static inline int32_t rk_beam_pacer_observe_row(struct rk_beam_pacer *p,
     if (!clock->period_us || !clock->edge_us) return 0;
     uint32_t w = rk_beam_wait_us(clock, panel_row, now_us);
     int32_t T = (int32_t)clock->period_us;
-    /* Map [0..T) onto signed lead around scanout: > 0.65*T means we just missed scanout (< 0) */
-    int32_t lead = (w > (clock->period_us * 13u) / 20u) ? ((int32_t)w - T) : (int32_t)w;
+    int32_t aim = p->aim_lead_us > 0 ? p->aim_lead_us : RK_BEAM_AIM_LEAD_US;
+    /* Map onto signed lead around scanout relative to `aim` (tinkerglass pace_off):
+     * > 0.6*T beyond `aim` means we just missed scanout (< 0), without wrapping +11 ms early. */
+    int32_t x = (int32_t)w - aim;
+    int32_t lead = (x > (T * 6) / 10) ? ((int32_t)w - T) : (int32_t)w;
     if (!p->cur_has_obs || lead < p->cur_min_lead) {
         p->cur_min_lead = lead;
         p->cur_has_obs = 1;
@@ -494,31 +611,39 @@ static inline int32_t rk_beam_pacer_observe_row(struct rk_beam_pacer *p,
  * while isolated 1-2 field hiccups are filtered out by `least[2]`. */
 static inline void rk_beam_pacer_note_late_field(struct rk_beam_pacer *p, int32_t late_lead_us)
 {
+    p->cur_late = 1u;
     if (!p->cur_has_obs || late_lead_us < p->cur_min_lead) {
         p->cur_min_lead = late_lead_us;
         p->cur_has_obs = 1;
     }
 }
 
-/* Commit a field observation into the 30-field window.
- * Returns 1 when a 30-field window completed and updated `last_third_lead` / `need_phase_sync`. */
+/* Commit a field observation into the pacing window (FastLock init_window during acquisition,
+ * full 30-field window once aligned). Returns 1 when a window completed. */
 static inline int rk_beam_pacer_finish_field(struct rk_beam_pacer *p, uint32_t period_us)
 {
     if (!p->cur_has_obs || !period_us || p->need_phase_sync || p->fallback_whole) {
         p->cur_has_obs = 0;
+        p->cur_late = 0u;
         p->cur_min_lead = INT32_MAX;
         return 0;
     }
+    unsigned win_n = (!p->phase_aligned && p->init_window >= 4u && p->init_window <= RK_BEAM_WINDOW_FIELDS)
+                         ? p->init_window : RK_BEAM_WINDOW_FIELDS;
     p->window_leads[p->window_count++] = p->cur_min_lead;
+    if (p->cur_late) p->window_lates++;
     p->cur_has_obs = 0;
+    p->cur_late = 0u;
     p->cur_min_lead = INT32_MAX;
-    if (p->window_count < RK_BEAM_WINDOW_FIELDS) return 0;
+    if (p->window_count < win_n) return 0;
     p->window_count = 0u;
+    uint32_t window_lates = p->window_lates;
+    p->window_lates = 0u;
 
     int32_t T = (int32_t)period_us;
-    int32_t last = p->window_leads[RK_BEAM_WINDOW_FIELDS - 1u];
+    int32_t last = p->window_leads[win_n - 1u];
     int32_t sorted[RK_BEAM_WINDOW_FIELDS];
-    for (unsigned i = 0; i < RK_BEAM_WINDOW_FIELDS; i++) {
+    for (unsigned i = 0; i < win_n; i++) {
         int32_t x = p->window_leads[i];
         if (!p->phase_aligned) {
             /* Unwrap around `last` so free-running pre-lock phases near the wrap seam cluster cleanly */
@@ -535,9 +660,12 @@ static inline int rk_beam_pacer_finish_field(struct rk_beam_pacer *p, uint32_t p
         sorted[k] = x;
     }
 
-    /* 3rd-lowest field: ignores up to 2 isolated OS-scheduling hiccups per 30-field window */
-    int32_t third = sorted[2];
+    /* Ignore up to 2 hiccups in >=12-field mode, or 1 hiccup in 8..11-field mode */
+    unsigned pick = (win_n >= 12u) ? 2u : (win_n >= 8u ? 1u : 0u);
+    int32_t third = sorted[pick];
+    int32_t mid = sorted[win_n / 2u];
     p->last_third_lead = third;
+    p->last_mid_lead = mid;
 
     int32_t aim = p->aim_lead_us > 0 ? p->aim_lead_us : RK_BEAM_AIM_LEAD_US;
     int64_t shift = ((int64_t)aim - (int64_t)third) % (int64_t)T;
@@ -551,11 +679,50 @@ static inline int rk_beam_pacer_finish_field(struct rk_beam_pacer *p, uint32_t p
         if (mod_third >= RK_BEAM_INIT_OK_MIN_US && mod_third <= RK_BEAM_INIT_OK_MAX_US) {
             p->phase_aligned = 1u;
             p->bad_windows = 0u;
+            p->clean_windows = 0u;
+            if (p->pll_locked) {
+                double t = p->pll_fit_ppm + p->pll_learnt_ppm;
+                if (t > RK_BEAM_PLL_MOST_PPM) t = RK_BEAM_PLL_MOST_PPM;
+                else if (t < -RK_BEAM_PLL_MOST_PPM) t = -RK_BEAM_PLL_MOST_PPM;
+                p->pll_trim_ppm = t;
+            }
             return 1;
         }
         p->phase_shift_us = (uint32_t)shift;
         p->need_phase_sync = 1u;
         return 1;
+    }
+
+    /* Adaptive elastic margin: widen promptly on jitter/late stripes, ease down only after
+     * sustained glitch-free windows so panel re-syncs stay rare without sacrificing latency. */
+    if (window_lates > 0u || third < RK_BEAM_AIM_MIN_US) {
+        p->clean_windows = 0u;
+        rk_beam_pacer_set_aim(p, aim + RK_BEAM_ADAPT_UP_STEP);
+    } else if (third >= RK_BEAM_HEALTHY_MIN_US && third <= RK_BEAM_HEALTHY_MAX_US) {
+        if (++p->clean_windows >= RK_BEAM_ADAPT_DOWN_WINDOWS) {
+            p->clean_windows = 0u;
+            rk_beam_pacer_set_aim(p, aim - RK_BEAM_ADAPT_DOWN_STEP);
+        }
+    } else {
+        p->clean_windows = 0u;
+    }
+    aim = p->aim_lead_us > 0 ? p->aim_lead_us : RK_BEAM_AIM_LEAD_US;
+
+    /* Hardware PLL genlock control (tinkerglass pace_follow): steer media0_pll fractional F
+     * continuously so the panel tracks the camera crystal & warm-up with zero black blinks. */
+    if (p->pll_locked) {
+        p->pll_gap_us += ((double)(mid - third) - p->pll_gap_us) / RK_BEAM_PLL_GAP_ALPHA;
+        double e = (double)mid - p->pll_gap_us - (double)aim;
+        double e_clamped = e > RK_BEAM_PLL_CLOSE_US ? RK_BEAM_PLL_CLOSE_US
+                         : (e < -RK_BEAM_PLL_CLOSE_US ? -RK_BEAM_PLL_CLOSE_US : e);
+        double learnt = p->pll_learnt_ppm +
+                        RK_BEAM_PLL_LEARN * e_clamped * (double)win_n * ((double)period_us * 1.0e-6);
+        double trim = p->pll_fit_ppm + learnt + RK_BEAM_PLL_PULL * e;
+        if (rk_beam_absd(trim) < RK_BEAM_PLL_MOST_PPM || (trim > 0.0 ? e_clamped < 0.0 : e_clamped > 0.0))
+            p->pll_learnt_ppm = learnt;
+        if (trim > RK_BEAM_PLL_MOST_PPM) trim = RK_BEAM_PLL_MOST_PPM;
+        else if (trim < -RK_BEAM_PLL_MOST_PPM) trim = -RK_BEAM_PLL_MOST_PPM;
+        p->pll_trim_ppm = trim;
     }
 
     if (third >= RK_BEAM_HEALTHY_MIN_US && third <= RK_BEAM_HEALTHY_MAX_US) {
@@ -570,7 +737,15 @@ static inline int rk_beam_pacer_finish_field(struct rk_beam_pacer *p, uint32_t p
     if (p->bad_windows < RK_BEAM_BAD_WINDOWS_MAX) return 1;
     p->bad_windows = 0u;
 
+    /* With media0_pll trimming the clock walks the phase back by itself: never blink the
+     * panel (phase sync) or fall back across [-800 .. +11500] us; only recover if scanout
+     * genuinely fell > 0.8 ms behind or > 11.5 ms away for 3 windows. */
+    if (p->pll_locked && third > -800 && third < 11500) return 1;
+
     if (p->syncs_used < RK_BEAM_MAX_PANEL_SYNCS) {
+        aim = p->aim_lead_us > 0 ? p->aim_lead_us : RK_BEAM_AIM_LEAD_US;
+        shift = ((int64_t)aim - (int64_t)third) % (int64_t)T;
+        if (shift < 0) shift += (int64_t)T;
         p->phase_shift_us = (uint32_t)shift;
         p->need_phase_sync = 1u;
         p->phase_aligned = 0u;
@@ -588,8 +763,17 @@ static inline void rk_beam_pacer_mark_synced(struct rk_beam_pacer *p)
     p->window_count = 0u;
     p->bad_windows = 0u;
     p->good_windows = 0u;
+    p->window_lates = 0u;
+    p->clean_windows = 0u;
     p->cur_has_obs = 0;
+    p->cur_late = 0u;
     p->cur_min_lead = INT32_MAX;
+    if (p->pll_locked) {
+        double t = p->pll_fit_ppm + p->pll_learnt_ppm;
+        if (t > RK_BEAM_PLL_MOST_PPM) t = RK_BEAM_PLL_MOST_PPM;
+        else if (t < -RK_BEAM_PLL_MOST_PPM) t = -RK_BEAM_PLL_MOST_PPM;
+        p->pll_trim_ppm = t;
+    }
 }
 
 #endif

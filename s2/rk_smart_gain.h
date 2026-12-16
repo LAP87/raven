@@ -33,17 +33,18 @@
 #define RK_SG_MIN_HARD_DOWN  6           /* >= 12 dB down on hard clip (compressed amplitude) */
 #define RK_SG_MIN_TOP_DOWN   3           /* >= 6 dB down on near-rail clip */
 #define RK_SG_MAX_DOWN       10          /* <= 20 dB down in one write */
-#define RK_SG_MAX_UP         4           /* <= +8 dB up in one write */
+#define RK_SG_MAX_UP         6           /* <= +12 dB up in one write (SNEL herstel!) */
 
 /* Timing windows (in 15.36 MS/s input samples) */
 #define RK_SG_HIGH_N         30000u      /* ~2.0 ms sustained high before gentle step down */
-#define RK_SG_RELEASE_N      90000u      /* ~5.9 ms sustained low before first predictive step up */
-#define RK_SG_UP_N           30000u      /* ~2.0 ms between subsequent steps up while still low */
-#define RK_SG_HEAT_WIN_N     500000u     /* ~32.5 ms: attack after a rise marks that row hot */
-#define RK_SG_HEAT_DECAY_N   2000000u    /* ~130 ms per unit of heat decay */
-#define RK_SG_HEAT_MAX       4u
-#define RK_SG_HEAT_BREAK     16u         /* ~6 dB below RK_SG_LOW overrides heat (no lockout) */
-#define RK_SG_PEAK_SLOTS     6u          /* ~12.8 ms peak memory at 32 KiB blocks */
+#define RK_SG_RELEASE_N      45000u      /* ~2.9 ms sustained low before first predictive step up */
+#define RK_SG_UP_N           16384u      /* ~1.07 ms between subsequent steps up while still low */
+#define RK_SG_HEAT_WIN_N     250000u     /* ~16.3 ms: attack after a rise marks that row hot */
+#define RK_SG_HEAT_DECAY_N   1400000u    /* ~91 ms per unit of heat decay (max ~182 ms vs 520 ms) */
+#define RK_SG_HEAT_MAX       2u          /* <= ~115 ms total recovery ceiling */
+#define RK_SG_HEAT_BREAK     8u          /* ~3 dB below RK_SG_LOW overrides heat immediately */
+#define RK_SG_PEAK_BUCKETS   8u          /* 8 x 1.6 ms = 12.8 ms time-indexed peak window */
+#define RK_SG_PEAK_BUCKET_N  24576u      /* 1.6 ms per bucket at 15.36 MS/s */
 
 struct rk_smartgain {
     int32_t  d;                          /* steps down from window start (lower = higher gain) */
@@ -52,11 +53,12 @@ struct rk_smartgain {
     uint32_t settle;                     /* optional settling samples to ignore */
     uint32_t since_up;                   /* samples elapsed since last gain increase */
     uint32_t heat_decay;                 /* samples elapsed toward next heat decay */
+    uint32_t sample_pos;                 /* monotonic sample clock for time-indexed peak buckets */
+    uint32_t peak_bucket;                /* active bucket index (sample_pos / RK_SG_PEAK_BUCKET_N) */
     int32_t  hot_d;                      /* recently overloaded gain step after a rise */
     uint8_t  heat;                       /* attack-memory penalty [0..RK_SG_HEAT_MAX] */
-    uint8_t  peak_n;                     /* valid entries in peak[] [0..RK_SG_PEAK_SLOTS] */
-    uint8_t  peak_i;                     /* ring write index */
-    uint8_t  peak[RK_SG_PEAK_SLOTS];     /* recent block level codes */
+    uint8_t  peak_valid;                 /* 1 once at least one block has populated peak[] */
+    uint8_t  peak[RK_SG_PEAK_BUCKETS];   /* max block level code per ~1.07 ms time bucket */
 };
 
 static inline void rk_smartgain_init(struct rk_smartgain *g, int32_t min, int32_t max)
@@ -69,11 +71,12 @@ static inline void rk_smartgain_init(struct rk_smartgain *g, int32_t min, int32_
     g->settle = 0u;
     g->since_up = RK_SG_HEAT_WIN_N;
     g->heat_decay = 0u;
+    g->sample_pos = 0u;
+    g->peak_bucket = 0u;
     g->hot_d = min - 1;
     g->heat = 0u;
-    g->peak_n = 0u;
-    g->peak_i = 0u;
-    for (uint32_t i = 0; i < RK_SG_PEAK_SLOTS; i++) g->peak[i] = 0u;
+    g->peak_valid = 0u;
+    for (uint32_t i = 0; i < RK_SG_PEAK_BUCKETS; i++) g->peak[i] = 0u;
 }
 
 static inline void rk_smartgain_settle(struct rk_smartgain *g, uint32_t samples)
@@ -85,9 +88,10 @@ static inline void rk_smartgain_settle(struct rk_smartgain *g, uint32_t samples)
 static inline void rk_smartgain_rebase_peaks(struct rk_smartgain *g, int32_t by)
 {
     int32_t delta = -by * (int32_t)RK_SG_CODES_PER_STEP;
-    for (uint32_t i = 0; i < g->peak_n; i++) {
+    for (uint32_t i = 0; i < RK_SG_PEAK_BUCKETS; i++) {
+        if (!g->peak[i]) continue;
         int32_t v = (int32_t)g->peak[i] + delta;
-        g->peak[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+        g->peak[i] = (uint8_t)(v < 1 ? 1 : v > 255 ? 255 : v);
     }
 }
 
@@ -104,15 +108,30 @@ static inline int32_t rk_smartgain_block_ex(struct rk_smartgain *g, uint32_t n, 
     const int real_hard = (lv >= RK_SG_HARD) || (clip_cnt >= RK_SG_CLIP_HARD) || (peak_mag >= RK_SG_PEAK_HARD);
     const int real_top  = (lv >= RK_SG_TOP)  || (clip_cnt >= RK_SG_CLIP_TOP)  || (peak_mag >= RK_SG_PEAK_TOP);
 
-    /* Update time-indexed peak memory and find recent peak (O(RK_SG_PEAK_SLOTS)). */
+    /* Update time-indexed peak memory and find recent peak (O(RK_SG_PEAK_BUCKETS)). */
     uint8_t lv8 = (uint8_t)(lv > 255u ? 255u : lv);
     if (real_hard && lv8 < RK_SG_HARD) lv8 = (uint8_t)RK_SG_HARD;
     else if (real_top && lv8 < RK_SG_TOP) lv8 = (uint8_t)RK_SG_TOP;
-    g->peak[g->peak_i] = lv8;
-    g->peak_i = (uint8_t)((g->peak_i + 1u) % RK_SG_PEAK_SLOTS);
-    if (g->peak_n < RK_SG_PEAK_SLOTS) g->peak_n++;
+    if (lv8 == 0u) lv8 = 1u;
+    g->sample_pos += n;
+    uint32_t bucket = g->sample_pos / RK_SG_PEAK_BUCKET_N;
+    if (!g->peak_valid) {
+        g->peak_bucket = bucket;
+        g->peak_valid = 1u;
+    } else if (bucket != g->peak_bucket) {
+        uint32_t step = bucket - g->peak_bucket;
+        if (step >= RK_SG_PEAK_BUCKETS) {
+            for (uint32_t i = 0; i < RK_SG_PEAK_BUCKETS; i++) g->peak[i] = 0u;
+        } else {
+            for (uint32_t s = 1u; s <= step; s++)
+                g->peak[(g->peak_bucket + s) % RK_SG_PEAK_BUCKETS] = 0u;
+        }
+        g->peak_bucket = bucket;
+    }
+    uint32_t bi = bucket % RK_SG_PEAK_BUCKETS;
+    if (lv8 > g->peak[bi]) g->peak[bi] = lv8;
     uint32_t recent_peak = 0u;
-    for (uint32_t i = 0; i < g->peak_n; i++) {
+    for (uint32_t i = 0; i < RK_SG_PEAK_BUCKETS; i++) {
         if (g->peak[i] > recent_peak) recent_peak = g->peak[i];
     }
 
