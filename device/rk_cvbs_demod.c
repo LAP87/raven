@@ -92,12 +92,25 @@ static struct {
 #define RK_ACC_COHERENT  0.8f
 #define RK_ACC_VOTE_MAX  8
 #define RK_ACC_HOLD      60          /* 2 per bad line, -1 per usable one: the colour goes above */
+#ifdef RK_N3
+static int g_acc_hold = 240;         /* N3 bench: noisy but locked burst, keep colour longer */
+#else
 static int g_acc_hold = RK_ACC_HOLD; /* <ipc>/acc_hold: raise on a noisy but locked burst (N3) */
+#endif
 void rk_cvbs_set_acc_hold(int v) { g_acc_hold = v > 0 ? v : (int)RK_ACC_HOLD; }
 #define RK_ACC_ALPHA     0.25f       /* the burst flywheel: phase, of the error per line */
 #define RK_ACC_BETA      0.03125f    /* ... and its turn per line (the subcarrier against our clock) */
 #define RK_ACC_SETUP     0.075f      /* NTSC black above blanking, of the span */
 static int g_acc_on = 1;
+/* NTSC setup: -1 legacy (Sharp always, Auto adaptive), 0 off (zero-setup camera), 1 on,
+ * 2 adaptive in every picture mode. <ipc>/ntsc_setup. FPV cameras on the N3 are zero-setup;
+ * applying 7.5 IRE of broadcast setup crushes their near-black into solid black blotches. */
+#ifdef RK_N3
+static int g_setup_mode = 0;
+#else
+static int g_setup_mode = -1;
+#endif
+void rk_cvbs_set_setup_mode(int mode) { g_setup_mode = mode < 0 ? -1 : mode > 2 ? 2 : mode; }
 static struct {
     float ema;                       /* burst amplitude, 1/8 a coloured line */
     int vote, bad, locked;           /* coherent lines (to lock at RK_ACC_VOTE_MAX); once locked,
@@ -141,8 +154,38 @@ int rk_cvbs_acc(void)
  * ~8 dB measured). Full colour above RK_PQ_COL_HI, grey below RK_PQ_COL_LO. */
 #define RK_PQ_COL_HI    12.0f
 #define RK_PQ_COL_LO    5.0f
+#ifdef RK_N3
+static float g_pq_col_lo = 12.0f;    /* N3: grey below 12 dB, fade to full at 26 dB */
+static float g_pq_col_hi = 26.0f;
+#else
 static float g_pq_col_lo = RK_PQ_COL_LO; /* <ipc>/pq_col_lo: lower on a weak N3 signal */
+static float g_pq_col_hi = RK_PQ_COL_HI; /* <ipc>/pq_col_hi: raise to grey noisy N3 colour earlier */
+#endif
 void rk_cvbs_set_pq_col_lo(float v) { g_pq_col_lo = v > 0.0f ? v : RK_PQ_COL_LO; }
+void rk_cvbs_set_pq_col_hi(float v) { g_pq_col_hi = v > 0.0f ? v : RK_PQ_COL_HI; }
+/* Noise contribution of repaired FM clicks, per click and line (span^2 units). <ipc>/pq_click_w
+ * in thousandths; N3 has many clipped/impulse samples in active video, so the bench lowers it. */
+#ifdef RK_N3
+static float g_pq_click_w = 0.0f;    /* N3: sync-tip noise is the whole meter; declick repairs clicks */
+#else
+static float g_pq_click_w = 0.02f;
+#endif
+void rk_cvbs_set_pq_click_w(unsigned permille) { g_pq_click_w = (float)permille * 0.001f; }
+/* Black pedestal lift in the picture modes, as a fraction of the video span at the maximum level
+ * (<ipc>/black_lift in thousandths). Keeps noisy near-black from hard clipping to 16. */
+#ifdef RK_N3
+static float g_black_lift = 0.10f;
+#else
+static float g_black_lift = 0.0f;
+#endif
+void rk_cvbs_set_black_lift(unsigned permille) { g_black_lift = (float)permille * 0.001f; }
+/* Chroma noise coring in YUV codes at the maximum level (<ipc>/pq_core, 0..40). */
+#ifdef RK_N3
+static int g_pq_core = 2;
+#else
+static int g_pq_core = 0;
+#endif
+void rk_cvbs_set_pq_core(unsigned codes) { g_pq_core = (int)(codes > 40u ? 40u : codes); }
 #define RK_PQ_CLICK_W   0.02f        /* noise power one click per line adds (span^2 units) */
 #define RK_PQ_MIN_LINES 16u          /* lines a field needs for an estimate */
 static int g_pq_mode = 1, g_pq_force = -1;
@@ -187,6 +230,7 @@ static float rk_pq_db(float x)
  * band so it holds still on a steady signal. */
 static int rk_pq_step(int level, float snr, float hi, float lo)
 {
+    if (hi <= lo + 0.1f) hi = lo + 0.1f;
     int target = (int)((hi - snr) * (float)RK_PQ_ONE / (hi - lo));
     if (target < 0) target = 0;
     if (target > RK_PQ_ONE) target = RK_PQ_ONE;
@@ -204,11 +248,11 @@ static void rk_pq_field(uint32_t field)
     if (g_pq.seen && field == g_pq.field) return;
     if (g_pq.seen && g_pq.lines >= RK_PQ_MIN_LINES) {
         const float n = (float)g_pq.lines;
-        const float noise = g_pq.acc / n + RK_PQ_CLICK_W * (float)g_pq.clicks / n;
+        const float noise = g_pq.acc / n + g_pq_click_w * (float)g_pq.clicks / n;
         const float snr = noise > 1e-12f ? -rk_pq_db(noise) : 99.0f;
         __atomic_store_n(&g_pq.snr_cdb, (int)(snr * 100.0f), __ATOMIC_RELAXED);
         __atomic_store_n(&g_pq.level, rk_pq_step(g_pq.level, snr, RK_PQ_SNR_HI, RK_PQ_SNR_LO), __ATOMIC_RELAXED);
-        __atomic_store_n(&g_pq.colour, rk_pq_step(g_pq.colour, snr, RK_PQ_COL_HI, g_pq_col_lo), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_pq.colour, rk_pq_step(g_pq.colour, snr, g_pq_col_hi, g_pq_col_lo), __ATOMIC_RELAXED);
         __atomic_store_n(&g_pq.last_clicks, g_pq.clicks, __ATOMIC_RELAXED);
         const unsigned h = g_pq.nhist;
         __atomic_store_n(&g_pq.hist[h % 8u].level, g_pq.level, __ATOMIC_RELAXED);
@@ -310,7 +354,11 @@ static inline int rk_pq_sat(void)
 }
 
 /* Colour level in percent of the calibrated one (cvbs_acc=1 only): 100 by default */
+#ifdef RK_N3
+static float g_chroma = 1.00f;       /* N3: full chroma; <ipc>/chroma_pct can trim if wanted */
+#else
 static float g_chroma = 1.0f;
+#endif
 
 void rk_cvbs_set_chroma_pct(unsigned pct)
 {
@@ -1254,7 +1302,7 @@ static struct {
     uint32_t rate, field;
     int pal, invert, ready;
     unsigned count;
-    unsigned low_rows, low_fields;
+    unsigned low_rows, rows_seen, low_fields;
 } g_levels;
 
 static void rk_insert_level(float *values, unsigned n, float x)
@@ -1286,18 +1334,16 @@ static float rk_field_level(const struct rk_reference *s, unsigned groups, float
 
 static void rk_track_levels(const struct rk_line_rec *r, float *blank, float *inv)
 {
-    if (r->valid != g_levels.valid || r->sample_rate_hz != g_levels.rate ||
-        r->is_pal != g_levels.pal || r->invert != g_levels.invert ||
-        r->start <= g_levels.last || r->start - g_levels.last > r->sample_rate_hz / 50u) {
+    const int restart = r->sample_rate_hz != g_levels.rate || r->is_pal != g_levels.pal ||
+        r->invert != g_levels.invert || r->start <= g_levels.last ||
+        r->start - g_levels.last > r->sample_rate_hz / 2u;
+    if (restart || r->valid != g_levels.valid ||
+        r->start - g_levels.last > r->sample_rate_hz / 50u) {
         g_levels.ready = 0;
         g_levels.count = 0;
-        g_levels.low_rows = g_levels.low_fields = 0;
-    } else if (r->v.frames_completed != g_levels.field) {
-        /* Two fields with sustained active video near blanking indicate
-         * zero-setup NTSC. Keep that decision through bright scenes. */
-        if (g_levels.low_fields < 2)
-            g_levels.low_fields = g_levels.low_rows >= 60 ? g_levels.low_fields + 1 : 0;
-        g_levels.low_rows = 0;
+        if (restart) g_levels.low_rows = g_levels.rows_seen = g_levels.low_fields = 0;
+    }
+    if (r->v.frames_completed != g_levels.field) {
         unsigned groups = g_levels.count / 5;
         if (groups >= 5) {
             float limit = g_levels.span.held * 0.08f;
@@ -1324,20 +1370,30 @@ static void rk_track_levels(const struct rk_line_rec *r, float *blank, float *in
 
 static int rk_ntsc_setup(const int16_t *y, int32_t blank, unsigned row)
 {
-    if (g_pq_mode != 1) return 1;
+    if (g_setup_mode == 0) return 0;
+    if (g_setup_mode == 1) return 1;
+    if (g_setup_mode < 0 && g_pq_mode != 1) return 1;
     if (g_levels.low_fields == 2) return 0;
-    /* Ignore blanking at the edges. Average short patches so a single
-     * noise spike or chroma trough cannot count as a black region. */
+    /* Ignore blanking at the edges. Average 32-sample patches so the FM noise on N3
+     * does not turn a black level at 7.5 IRE into a false zero-setup hit. */
     if (g_levels.ready && row >= 16 && row < 224) {
-        const int limit = rk_fx_round(g_levels.span.held * (4096.0f * 8 * 0.035f));
+        const int pn = 32;
+        const int limit = rk_fx_round(g_levels.span.held * (4096.0f * (float)pn * 0.035f));
         int hits = 0;
-        for (int x = 32; x < CVBS_OUT_W - 32; x += 32) {
-            int sum = -8 * blank;
-            for (int i = 0; i < 8; i++) sum += y[x+i];
-            if (sum >= -limit && sum <= limit && ++hits == 2) {
+        for (int x = 32; x + pn <= CVBS_OUT_W - 32; x += 32) {
+            int sum = -pn * blank;
+            for (int i = 0; i < pn; i++) sum += y[x+i];
+            if (sum <= limit && ++hits == 2) {
                 g_levels.low_rows++;
                 break;
             }
+        }
+        if (++g_levels.rows_seen >= 416) {
+            if (g_levels.low_fields < 2)
+                g_levels.low_fields = g_levels.low_rows >= 40 ? g_levels.low_fields + 1 : 0;
+            g_levels.low_rows = 0;
+            g_levels.rows_seen = 0;
+            if (g_levels.low_fields >= 2) return 0;
         }
     }
     return 1;
@@ -2005,6 +2061,16 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
         blank = b2 > 32767 ? 32767 : b2;
         inv *= 1.0f / (1.0f - RK_ACC_SETUP);
     }
+    /* Noise-adaptive black pedestal (Auto/Rescue): on a noisy signal lift the black point by
+     * a fraction of the span and rescale the video span, so white stays put and near-black
+     * noise is compressed into dark grey instead of clipping to a flat Y=16 blotch. */
+    if (pq_on && g_black_lift > 0.0f && pq_level > 0) {
+        const float lift = g_black_lift * (float)pq_level * (1.0f / (float)RK_PQ_ONE);
+        if (lift > 0.0f) {
+            blank -= rk_fx_round(lift * 4096.0f / inv);
+            inv *= 1.0f / (1.0f + lift);
+        }
+    }
     rk_fx_unblank(f->ya, blank, ycol);
     /* picture: the colour the level leaves (grey: no chroma at all); its luma low-pass below,
      * after the luma detail is back */
@@ -2050,9 +2116,35 @@ static void rk_line_back(fm_cvbs_demod_t *d, const struct rk_line_rec *r, struct
     if (nv12) {
         if (fused_rot) rk_fx_rot_yuv_nv12(ycol, f->cp, f->cq, bc2_saved, bs2_saved, pal_vneg, &m, &o);
         else rk_fx_yuv_nv12(ycol, use_chroma ? ucol : 0, use_chroma ? vcol : 0, &m, &o);
+        if (pq_on && use_chroma && g_pq_core > 0 && pq_level > 0) {
+            const int thr = (g_pq_core * pq_level + RK_PQ_ONE / 2) / RK_PQ_ONE;
+            if (thr > 0) {
+                for (int x = 0; x + 1 < CVBS_OUT_W; x += 2) {
+                    int b = (int)o.uv[x] - 128, c = (int)o.uv[x + 1] - 128;
+                    int ab = b < 0 ? -b : b, ac = c < 0 ? -c : c;
+                    ab = ab > thr ? ab - thr : 0;
+                    ac = ac > thr ? ac - thr : 0;
+                    o.uv[x] = (uint8_t)(128 + (b < 0 ? -ab : ab));
+                    o.uv[x + 1] = (uint8_t)(128 + (c < 0 ? -ac : ac));
+                }
+            }
+        }
         rk_pq_vertical_y(o.y, r, pq_level);
     } else {
         rk_fx_yuv(ycol, use_chroma ? ucol : 0, use_chroma ? vcol : 0, &m, y8, cb8, cr8);
+        if (pq_on && use_chroma && g_pq_core > 0 && pq_level > 0) {
+            const int thr = (g_pq_core * pq_level + RK_PQ_ONE / 2) / RK_PQ_ONE;
+            if (thr > 0) {
+                for (int x = 0; x < CVBS_OUT_W; x++) {
+                    int b = (int)cb8[x] - 128, c = (int)cr8[x] - 128;
+                    int ab = b < 0 ? -b : b, ac = c < 0 ? -c : c;
+                    ab = ab > thr ? ab - thr : 0;
+                    ac = ac > thr ? ac - thr : 0;
+                    cb8[x] = (uint8_t)(128 + (b < 0 ? -ab : ab));
+                    cr8[x] = (uint8_t)(128 + (c < 0 ? -ac : ac));
+                }
+            }
+        }
         rk_pq_vertical_y(y8, r, pq_level);
         for (int x = 0; x < CVBS_OUT_W; x++)
             row[x] = (uint32_t)y8[x] | (uint32_t)cb8[x] << 8 | (uint32_t)cr8[x] << 16;

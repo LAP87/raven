@@ -277,6 +277,7 @@ int main(int argc, char **argv)
     unsigned ngaps = 0;
     int acc = 1;
     int pq = 0, pql = -1;   /* picture: 0 sharp (the goldens), 1 auto, 2 rescue; pql pins the level */
+    int setup_mode = -1, clickw = -1, lift = -1, core = -1, colhi = -1, collo = -1, chroma = -1;
     uint32_t lead = 0;   /* a known gap of N samples after the first block: a long-running stream */
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
@@ -304,6 +305,13 @@ int main(int argc, char **argv)
         else if (!strncmp(a, "acc=", 4)) acc = atoi(a + 4);   /* colour: 1 ACC + phase killer, 0 old */
         else if (!strncmp(a, "pq=", 3)) pq = atoi(a + 3);
         else if (!strncmp(a, "pql=", 4)) pql = atoi(a + 4);
+        else if (!strncmp(a, "setup=", 6)) setup_mode = atoi(a + 6);
+        else if (!strncmp(a, "clickw=", 7)) clickw = atoi(a + 7);
+        else if (!strncmp(a, "lift=", 5)) lift = atoi(a + 5);
+        else if (!strncmp(a, "core=", 5)) core = atoi(a + 5);
+        else if (!strncmp(a, "colhi=", 6)) colhi = atoi(a + 6);
+        else if (!strncmp(a, "collo=", 6)) collo = atoi(a + 6);
+        else if (!strncmp(a, "chroma=", 7)) chroma = atoi(a + 7);
         else if (!strncmp(a, "edges=", 6)) {
             g_edges = fopen(a + 6, "wb");  /* hash identical LF bytes on Windows and Linux */
             if (!g_edges) { perror(a + 6); return 1; }
@@ -361,6 +369,13 @@ int main(int argc, char **argv)
         rk_cvbs_set_acc(acc);
         rk_cvbs_set_picture(pq);
         rk_cvbs_force_level(pql);
+        if (setup_mode >= 0) rk_cvbs_set_setup_mode(setup_mode);
+        if (clickw >= 0) rk_cvbs_set_pq_click_w((unsigned)clickw);
+        if (lift >= 0) rk_cvbs_set_black_lift((unsigned)lift);
+        if (core >= 0) rk_cvbs_set_pq_core((unsigned)core);
+        if (colhi >= 0) rk_cvbs_set_pq_col_hi((float)colhi / 10.0f);
+        if (collo >= 0) rk_cvbs_set_pq_col_lo((float)collo / 10.0f);
+        if (chroma >= 0) rk_cvbs_set_chroma_pct((unsigned)chroma);
         if (!strcmp(std, "pal")) g_d.force_std = g_d.detected_std = CVBS_STD_PAL;
         else if (!strcmp(std, "ntsc")) g_d.force_std = g_d.detected_std = CVBS_STD_NTSC;
         if (g_d.detected_std == CVBS_STD_PAL) g_d.nom_line_samples = 983.04f;
