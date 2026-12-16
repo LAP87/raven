@@ -137,7 +137,8 @@ int main(void) {
 
 
 def test_raven_ui_prescaled_logo_matches_box_filter(tmp_path):
-    (tmp_path / "pthread.h").write_text("typedef int pthread_mutex_t;\n", encoding="utf-8")
+    if sys.platform == "win32":
+        (tmp_path / "pthread.h").write_text("typedef int pthread_mutex_t;\n", encoding="utf-8")
 
     # Create a small deterministic NC01 RGBA test logo asset
     lw, lh = 192, 96
