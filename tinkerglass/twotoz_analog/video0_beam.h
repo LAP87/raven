@@ -694,12 +694,13 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             beam->fallback_since = 0;
             beam->syncing_since = now;
             rk_beam_pacer_reset_signal(&beam->pacer);
-        } else {
-            return;
+        } else if (beam->front) {
+            v0_beam_release_front(beam);
         }
     }
 
-    if (beam->mode != 1 && !beam->front && !beam->pending_op && now - beam->syncing_since > 3000000u) {
+    if (beam->mode != 1 && !beam->pacer.fallback_whole &&
+        !beam->front && !beam->pending_op && now - beam->syncing_since > 3000000u) {
         uint32_t fns = __atomic_load_n(&ring->field_ns, __ATOMIC_RELAXED);
         v0_beam_disarm(beam, ring, 0, 0);
         if (!fns) v0_beam_request_restore(beam);
@@ -748,10 +749,12 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         uint16_t slot = s->slot;
         uint32_t sgen = s->slot_gen;
 
+        int genlock_stage = (beam->mode == 1) || beam->pacer.fallback_whole;
+
         if (!field || s->height != height || row >= end || (row & 1u) || (end & 1u) || end > height ||
             field == __atomic_load_n(&ring->invalid_field, __ATOMIC_ACQUIRE)) {
             rk_beam_consume(ring);
-            if (beam->mode == 1 && field == beam->field) v0_beam_release_stage(beam);
+            if (genlock_stage && field == beam->field) v0_beam_release_stage(beam);
             if (beam->target && field == beam->field) {
                 beam->aborted_field = field;
                 beam->target = 0;
@@ -773,9 +776,9 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         unsigned write_top = 0u, write_bot = 0u;
         int has_write = rk_beam_write_span(from_y, ready_y, from_uv, ready_uv, &write_top, &write_bot);
 
-        /* Safe Genlock mode: pre-scale incoming stripes into a staging buffer and flip whole
-         * fields cleanly on VSync with PLL clock lock (zero scanout tears or phase blinks). */
-        if (beam->mode == 1) {
+        /* Safe Genlock mode (and fallback-to-Genlock): pre-scale stripes into a staging buffer
+         * and flip whole fields cleanly on VSync without falling back to 100 Hz. */
+        if (genlock_stage) {
             if (!row) {
                 v0_beam_release_stage(beam);
                 beam->stage = v0_borrow_free_buf();
@@ -809,11 +812,13 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
                     beam->completed_us = beam->syncing_since = beam->last_progress = pushed_us;
                     beam->genlock_pushed_us = pushed_us;
                     __atomic_add_fetch(&ring->shown, 1u, __ATOMIC_RELAXED);
-                    beam->pacer.phase_aligned = 1u;
-                    rk_beam_pacer_begin_field(&beam->pacer);
-                    rk_beam_pacer_observe_row(&beam->pacer, &beam->clock, 0u, pushed_us);
-                    if (rk_beam_pacer_finish_field(&beam->pacer, beam->clock.period_us))
-                        v0_beam_handle_window_decision(beam, ring, height);
+                    if (!beam->pacer.fallback_whole) {
+                        beam->pacer.phase_aligned = 1u;
+                        rk_beam_pacer_begin_field(&beam->pacer);
+                        rk_beam_pacer_observe_row(&beam->pacer, &beam->clock, 0u, pushed_us);
+                        if (rk_beam_pacer_finish_field(&beam->pacer, beam->clock.period_us))
+                            v0_beam_handle_window_decision(beam, ring, height);
+                    }
                 }
             }
             continue;

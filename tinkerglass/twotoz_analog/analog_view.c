@@ -975,7 +975,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     int beam_fd = open(RK_ANALOG_IPC "/beam_racing", O_RDONLY | O_CLOEXEC);
     char beam_setting = '0';
     struct v0_aspect aspect = {0};
-    /* <ipc>/beam_racing (a test override: 0 off, 1 genlock, 2 beam) wins over the saved menu setting */
+    /* <ipc>/beam_racing (test override: 0 off, 1 genlock, 2 beam) wins over saved menu setting */
     int use_beam;
     if (beam_fd >= 0 && read(beam_fd, &beam_setting, 1) == 1 &&
         (beam_setting == '0' || beam_setting == '1' || beam_setting == '2')) {
@@ -983,7 +983,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     } else {
         rk_conf_t saved;
         (void)rk_conf_load(&saved);
-        use_beam = saved.low_latency;
+        use_beam = (saved.low_latency == 1) ? 1 : 2;
     }
     if (beam_fd >= 0) close(beam_fd);
     int threads_fd = open(RK_ANALOG_IPC "/scale_threads", O_RDONLY | O_CLOEXEC);
@@ -1077,12 +1077,15 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info, "off");
                 vm.diag.beam_ok = 1;
             } else if (state == RAVEN_FALLBACK) {
+                int gen_fb = (use_beam == 2 && beam.pacer.fallback_whole && beam.genlock_pushed_us &&
+                              loop_us - beam.genlock_pushed_us < 500000u);
                 const char *why = !shared_canvas ? "no_shm"
                     : beam.clock_fd < 0 ? (!V0.active ? "no_v0" : "no_clk")
                     : beam.fail_reason == 1 ? "eof"
                     : beam.fail_reason == 2 ? "tmo"
                     : beam.fail_reason == 3 ? "ack0"
                     : beam.fail_reason == 4 ? "hv"
+                    : gen_fb ? "genlock"
                     : (beam.fail_reason == 5 || beam.pacer.fallback_whole) ? "syncs"
                     : "err";
                 snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info, "fb:%s p%d s%u m%+d",
@@ -1198,7 +1201,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 v0_beam_update(&beam, &shared_canvas->beam, height);
             }
             int worker_owns_field = (beam.front != NULL) ||
-                (use_beam == 1 && beam.tracing && beam.genlock_pushed_us &&
+                ((use_beam == 1 || beam.pacer.fallback_whole) && beam.tracing && beam.genlock_pushed_us &&
                  v0_now_us() - beam.genlock_pushed_us < 25000u);
             if (worker_owns_field) {
                 if (beam.state_mu_init) pthread_mutex_unlock(&beam.state_mu);
