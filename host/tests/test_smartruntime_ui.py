@@ -39,8 +39,9 @@ def _compile_and_run(src_c: Path, exe: Path, include_dirs: list[Path], extra_fla
 
 
 def test_tg_ui_rect_span_matches_pixel_reference(tmp_path):
-    # Provide a minimal pthread.h stub so ui_internal.h compiles cleanly on Windows hosts too.
-    (tmp_path / "pthread.h").write_text("typedef int pthread_mutex_t;\n", encoding="utf-8")
+    # Provide a minimal pthread.h stub only on Windows hosts (Linux already has pthread.h).
+    if sys.platform == "win32":
+        (tmp_path / "pthread.h").write_text("typedef int pthread_mutex_t;\n", encoding="utf-8")
 
     src = tmp_path / "test_draw_span.c"
     exe = tmp_path / ("test_draw_span.exe" if sys.platform == "win32" else "test_draw_span")
