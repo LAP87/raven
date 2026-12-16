@@ -27,7 +27,9 @@
 #define VIEW_MENU_H
 
 #include <linux/input.h>
+#include <sched.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 
 #include "ui_internal.h"   /* the UI library's canvas struct, for an off-screen canvas */
 
@@ -156,17 +158,17 @@ static enum vm_key vm_map(int dev, unsigned code)
     return VM_NONE;
 }
 
-/* Read the buttons; video_up: a picture (or the waiting card) is on VIDEO0, the menu may open. */
-static void vm_poll_keys(struct view_menu *vm, int video_up)
+/* Read signaled button fds and optionally run housekeeping timers (event-driven key path). */
+static void vm_poll_events(struct view_menu *vm, int video_up, unsigned key_mask, int run_timers)
 {
     if (!vm->ready) return;
     /* No core.display updates ui_busy in standalone mode. video_up there
      * requires a current, affirmative report that the stock UI is stopped. */
-    int busy = V0.standalone ? !video_up : vm_busy(vm);
+    int busy = V0.standalone ? !video_up : ((key_mask || run_timers) ? vm_busy(vm) : 0);
     if (V0.standalone && busy && vm->open) vm_close(vm);
     uint64_t now = vm_ms();
     for (int i = 0; i < 2; i++) {
-        if (vm->key_fd[i] < 0) continue;
+        if (!(key_mask & (1u << i)) || vm->key_fd[i] < 0) continue;
         struct input_event ev[16];
         ssize_t r;
         while ((r = read(vm->key_fd[i], ev, sizeof ev)) > 0) {
@@ -182,6 +184,7 @@ static void vm_poll_keys(struct view_menu *vm, int video_up)
             }
         }
     }
+    if (!run_timers) return;
     vm_tick(vm, now);
     if (!vm->osd_seen && now - vm->last_refresh_ms >= VM_REFRESH_MS) {
         vm->last_refresh_ms = now;
@@ -189,6 +192,12 @@ static void vm_poll_keys(struct view_menu *vm, int video_up)
         vm_load_status(vm);
         if (locked != vm->m.locked) vm_lock_changed(vm, now);
     }
+}
+
+/* Read the buttons; video_up: a picture (or the waiting card) is on VIDEO0, the menu may open. */
+static void vm_poll_keys(struct view_menu *vm, int video_up)
+{
+    vm_poll_events(vm, video_up, 3u, 1);
 }
 
 /* OSD visibility under OSD Mode (Classic | Rapid | Auto | Off). */
@@ -284,13 +293,48 @@ static struct vm_scene vm_scene_now(const struct view_menu *vm)
     return sc;
 }
 
-/* The menu thread: draw the latest request into the overlay the present is not using, then
- * publish it (unless the menu was closed or asked again meanwhile). */
+static void vm_dirty_merge(unsigned *dt, unsigned *db, unsigned t, unsigned b)
+{
+    if (t >= b) return;
+    if (*dt >= *db) { *dt = t; *db = b; }
+    else {
+        if (t < *dt) *dt = t;
+        if (b > *db) *db = b;
+    }
+}
+
+static void vm_bar_rows(int osd_mode, int *top, int *bottom)
+{
+    if (osd_mode == RAVEN_TOPBAR_RAPID) raven_rapid_osd_rows(top, bottom);
+    else raven_topbar_rows(top, bottom);
+}
+
+static void vm_screen_rows(int screen, const raven_model *m, int *top, int *bottom, int *draw_top)
+{
+    if (screen == VM_SCR_SCAN) { raven_scan_rows(top, bottom); *draw_top = *top + 24; }
+    else if (screen == VM_SCR_RX || screen == VM_SCR_DIAG) { raven_receiver_rows(top, bottom); *draw_top = *top + 24; }
+    else if (screen == VM_SCR_ABOUT) { raven_about_rows(top, bottom); *draw_top = *top + 24; }
+    else if (screen == VM_SCR_GRID) { raven_grid_rows(m, top, bottom); *draw_top = *top + 24; }
+    else { raven_menu_rows(top, bottom); *draw_top = *top + 24; }
+}
+
+/* The menu thread: draw only changed dirty regions into the overlay the present is not using,
+ * then publish it at low scheduler priority so FPV video deadlines are never delayed. */
 static void *vm_thread(void *arg)
 {
     struct view_menu *vm = arg;
-    int front = -1, prev_rapid_only = 0;
-    unsigned bb_top = 0, bb_bottom = 0;
+    struct sched_param sp = { .sched_priority = 0 };
+    (void)pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
+    (void)setpriority(PRIO_PROCESS, 0, 10);
+
+    int front = -1, initialized = 0;
+    int bar_t = 0, bar_b = 0, nov_t = 0, nov_b = 0, mnu_t = 0, mnu_b = 0, mnu_dt = TG_UI_H;
+    struct vm_scene prev_sc = {0};
+    raven_model prev_m = {0};
+    raven_diag prev_d = {0};
+    int ovl_inited[2] = { 0, 0 };
+    unsigned dirty_t[2] = { 0, 0 }, dirty_b[2] = { 0, 0 };
+
     pthread_mutex_lock(&vm->mu);
     for (;;) {
         while (vm->req == vm->done) pthread_cond_wait(&vm->cv, &vm->mu);
@@ -300,47 +344,117 @@ static void *vm_thread(void *arg)
         raven_diag d = vm->snap_diag;
         pthread_mutex_unlock(&vm->mu);
 
+        int new_bt = 0, new_bb = 0, new_nt = 0, new_nb = 0, new_mt = 0, new_mb = 0, new_mdt = TG_UI_H;
+        if (sc.bar) vm_bar_rows(sc.osd_mode, &new_bt, &new_bb);
+        if (sc.novideo) raven_novideo_rows(&new_nt, &new_nb);
+        if (sc.menu) vm_screen_rows(sc.screen, &m, &new_mt, &new_mb, &new_mdt);
+
+        int bar_chg = !initialized || sc.bar != prev_sc.bar ||
+            (sc.bar && (sc.osd_mode != prev_sc.osd_mode || sc.band != prev_sc.band || sc.ch != prev_sc.ch ||
+                        sc.freq != prev_sc.freq || sc.level != prev_sc.level || sc.dbm != prev_sc.dbm ||
+                        sc.locked != prev_sc.locked || sc.std != prev_sc.std ||
+                        sc.fps_feed != prev_sc.fps_feed || sc.fps_out != prev_sc.fps_out ||
+                        sc.signal_pct != prev_sc.signal_pct || m.rec != prev_m.rec ||
+                        memcmp(sc.fusion_bar, prev_sc.fusion_bar, sizeof sc.fusion_bar) != 0));
+        int nov_chg = !initialized || sc.novideo != prev_sc.novideo ||
+            (sc.novideo && (sc.band != prev_sc.band || sc.ch != prev_sc.ch || sc.freq != prev_sc.freq));
+        int mnu_chg = !initialized || sc.menu != prev_sc.menu ||
+            (sc.menu && (sc.screen != prev_sc.screen || sc.sel != prev_sc.sel || sc.cur != prev_sc.cur ||
+                         sc.scan_seq != prev_sc.scan_seq || sc.osd_mode != prev_sc.osd_mode ||
+                         sc.band != prev_sc.band || sc.ch != prev_sc.ch || sc.freq != prev_sc.freq ||
+                         sc.locked != prev_sc.locked || sc.std != prev_sc.std || sc.dbm != prev_sc.dbm ||
+                         m.std_setting != prev_m.std_setting || m.picture != prev_m.picture ||
+                         m.aspect != prev_m.aspect || m.beam != prev_m.beam || m.beam_state != prev_m.beam_state ||
+                         m.scan_all != prev_m.scan_all || memcmp(&d, &prev_d, sizeof d) != 0));
+
         uint32_t *px = vm->ui->px;
-        if (prev_rapid_only) {
-            /* Clear only the two Rapid OSD X-spans (top-left pill + top-center bars) */
-            for (unsigned y = bb_top; y < bb_bottom; y++) {
-                uint32_t *row = px + (size_t)y * TG_UI_W;
-                memset(row + 24, 0, 320u * 4u);
-                memset(row + 800, 0, 320u * 4u);
-            }
-        } else {
-            for (unsigned y = bb_top; y < bb_bottom; y++) memset(px + (size_t)y * TG_UI_W, 0, TG_UI_W * 4u);
-        }
-        prev_rapid_only = sc.bar && !sc.menu && !sc.novideo && sc.osd_mode == RAVEN_TOPBAR_RAPID;
-        int top = TG_UI_H, bottom = 0, t, b;
-        if (sc.bar) {
-            if (sc.osd_mode == RAVEN_TOPBAR_RAPID) {
-                raven_draw_rapid_osd(vm->ui, &m);
-                raven_rapid_osd_rows(&t, &b);
+        unsigned upd_t = 0, upd_b = 0;
+        int only_bar = initialized && bar_chg && !nov_chg && !mnu_chg &&
+            (!sc.menu || new_bb <= mnu_dt) && (!sc.novideo || new_bb <= nov_t) &&
+            (!prev_sc.menu || bar_b <= mnu_dt) && (!prev_sc.novideo || bar_b <= nov_t);
+        int only_mnu = initialized && mnu_chg && !bar_chg && !nov_chg &&
+            !sc.novideo && !prev_sc.novideo &&
+            (!sc.bar || (new_mdt >= bar_b && (!prev_sc.menu || mnu_dt >= bar_b)));
+
+        if (only_bar) {
+            int ct = bar_b > bar_t ? bar_t : new_bt, cb = bar_b > new_bb ? bar_b : new_bb;
+            if (sc.bar && new_bt < ct) ct = new_bt;
+            int prev_rapid = prev_sc.bar && !prev_sc.menu && !prev_sc.novideo && prev_sc.osd_mode == RAVEN_TOPBAR_RAPID;
+            if (prev_rapid) {
+                for (int y = ct; y < cb; y++) {
+                    uint32_t *row = px + (size_t)y * TG_UI_W;
+                    memset(row + 24, 0, 320u * 4u);
+                    memset(row + 800, 0, 320u * 4u);
+                }
             } else {
-                raven_draw_topbar(vm->ui, &m);
-                raven_topbar_rows(&t, &b);
+                for (int y = ct; y < cb; y++) memset(px + (size_t)y * TG_UI_W, 0, TG_UI_W * 4u);
             }
-            if (t < top) top = t;
-            if (b > bottom) bottom = b;
+            if (sc.bar) {
+                if (sc.osd_mode == RAVEN_TOPBAR_RAPID) raven_draw_rapid_osd(vm->ui, &m);
+                else raven_draw_topbar(vm->ui, &m);
+            }
+            upd_t = (unsigned)(ct < 0 ? 0 : ct);
+            upd_b = (unsigned)(cb > TG_UI_H ? TG_UI_H : cb);
+        } else if (only_mnu) {
+            int low_guard = sc.bar ? bar_b : 0;
+            int ct = (mnu_b > mnu_t && (!sc.menu || mnu_t < new_mt)) ? mnu_t : new_mt;
+            int cb = mnu_b > new_mb ? mnu_b : new_mb;
+            if (!sc.menu) { ct = mnu_t; cb = mnu_b; }
+            if (ct < low_guard) ct = low_guard;
+            for (int y = ct; y < cb; y++) memset(px + (size_t)y * TG_UI_W, 0, TG_UI_W * 4u);
+            if (sc.menu) {
+                int dt = 0, db = 0;
+                vm_draw_screen(vm->ui, &m, sc.screen, sc.sel, sc.cur, &d, &dt, &db);
+                if (dt < ct && dt >= low_guard) ct = dt;
+                if (db > cb) cb = db;
+            }
+            upd_t = (unsigned)(ct < 0 ? 0 : ct);
+            upd_b = (unsigned)(cb > TG_UI_H ? TG_UI_H : cb);
+        } else {
+            int ct = TG_UI_H, cb = 0;
+            if (bar_b > bar_t) { if (bar_t < ct) ct = bar_t; if (bar_b > cb) cb = bar_b; }
+            if (nov_b > nov_t) { if (nov_t < ct) ct = nov_t; if (nov_b > cb) cb = nov_b; }
+            if (mnu_b > mnu_t) { if (mnu_t < ct) ct = mnu_t; if (mnu_b > cb) cb = mnu_b; }
+            if (new_bb > new_bt) { if (new_bt < ct) ct = new_bt; if (new_bb > cb) cb = new_bb; }
+            if (new_nb > new_nt) { if (new_nt < ct) ct = new_nt; if (new_nb > cb) cb = new_nb; }
+            if (new_mb > new_mt) { if (new_mt < ct) ct = new_mt; if (new_mb > cb) cb = new_mb; }
+            if (ct < 0) ct = 0;
+            if (cb > TG_UI_H) cb = TG_UI_H;
+            if (ct > cb) ct = cb = 0;
+            for (int y = ct; y < cb; y++) memset(px + (size_t)y * TG_UI_W, 0, TG_UI_W * 4u);
+            if (sc.bar) {
+                if (sc.osd_mode == RAVEN_TOPBAR_RAPID) raven_draw_rapid_osd(vm->ui, &m);
+                else raven_draw_topbar(vm->ui, &m);
+            }
+            if (sc.novideo) raven_draw_novideo(vm->ui, &m);
+            if (sc.menu) {
+                int dt = 0, db = 0;
+                vm_draw_screen(vm->ui, &m, sc.screen, sc.sel, sc.cur, &d, &dt, &db);
+                if (dt < ct) ct = dt;
+                if (db > cb) cb = db;
+            }
+            upd_t = (unsigned)(ct < 0 ? 0 : ct);
+            upd_b = (unsigned)(cb > TG_UI_H ? TG_UI_H : cb);
         }
-        if (sc.novideo) {
-            raven_draw_novideo(vm->ui, &m);
-            raven_novideo_rows(&t, &b);
-            if (t < top) top = t;
-            if (b > bottom) bottom = b;
-        }
-        if (sc.menu) {
-            vm_draw_screen(vm->ui, &m, sc.screen, sc.sel, sc.cur, &d, &t, &b);
-            if (t < top) top = t;
-            if (b > bottom) bottom = b;
-        }
-        if (top > bottom) top = bottom = 0;
-        bb_top = (unsigned)top;
-        bb_bottom = (unsigned)bottom;
+
+        initialized = 1;
+        prev_sc = sc; prev_m = m; prev_d = d;
+        bar_t = new_bt; bar_b = new_bb;
+        nov_t = new_nt; nov_b = new_nb;
+        mnu_t = new_mt; mnu_b = new_mb; mnu_dt = new_mdt;
+
+        vm_dirty_merge(&dirty_t[0], &dirty_b[0], upd_t, upd_b);
+        vm_dirty_merge(&dirty_t[1], &dirty_b[1], upd_t, upd_b);
+
         int back = front == 0 ? 1 : 0;
         while (__atomic_load_n(&v0_menu_reading, __ATOMIC_SEQ_CST) == vm->ovl[back]) usleep(500);
-        raven_ovl_build(vm->ovl[back], px, bb_top, bb_bottom);
+        if (!ovl_inited[back]) {
+            raven_ovl_build(vm->ovl[back], px, 0, TG_UI_H);
+            ovl_inited[back] = 1;
+        } else if (dirty_t[back] < dirty_b[back]) {
+            raven_ovl_update_rows(vm->ovl[back], px, dirty_t[back], dirty_b[back]);
+        }
+        dirty_t[back] = dirty_b[back] = 0;
 
         pthread_mutex_lock(&vm->mu);
         vm->done = gen;

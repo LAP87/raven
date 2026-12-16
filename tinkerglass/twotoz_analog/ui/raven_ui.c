@@ -9,7 +9,38 @@
 #include <string.h>
 
 /* ---- logo ---------------------------------------------------------------------------- */
+#define LOGO_CACHE_H 64
+#define LOGO_CACHE_MAX_W 512
+
 static struct { int w, h; uint8_t *rgba; } logo;
+static struct { int w, h; uint32_t px[LOGO_CACHE_MAX_W * LOGO_CACHE_H]; } logo64;
+
+/* Precompute scaled logo pixels at startup so menu redraws never run nested box filters in flight. */
+static void prescale_logo64(void)
+{
+    logo64.w = logo64.h = 0;
+    if (!logo.rgba || logo.h <= 0 || logo.w <= 0) return;
+    int w = logo.w * LOGO_CACHE_H / logo.h;
+    if (w <= 0 || w > LOGO_CACHE_MAX_W) return;
+    for (int oy = 0; oy < LOGO_CACHE_H; oy++) {
+        int y0 = oy * logo.h / LOGO_CACHE_H, y1 = (oy + 1) * logo.h / LOGO_CACHE_H;
+        if (y1 <= y0) y1 = y0 + 1;
+        for (int ox = 0; ox < w; ox++) {
+            int x0 = ox * logo.w / w, x1 = (ox + 1) * logo.w / w;
+            if (x1 <= x0) x1 = x0 + 1;
+            unsigned sr = 0, sg = 0, sb = 0, sa = 0, n = 0;
+            for (int sy = y0; sy < y1; sy++)
+                for (int sx = x0; sx < x1; sx++) {
+                    const uint8_t *q = logo.rgba + ((size_t)sy * (size_t)logo.w + (size_t)sx) * 4u;
+                    sr += q[0] * q[3]; sg += q[1] * q[3]; sb += q[2] * q[3]; sa += q[3]; n++;
+                }
+            logo64.px[(size_t)oy * (size_t)w + (size_t)ox] =
+                sa ? ((sa / n) << 24 | (sr / sa) << 16 | (sg / sa) << 8 | (sb / sa)) : 0u;
+        }
+    }
+    logo64.w = w;
+    logo64.h = LOGO_CACHE_H;
+}
 
 int raven_logo_load(const char *path)
 {
@@ -25,6 +56,7 @@ int raven_logo_load(const char *path)
             if (p && fread(p, 4, (size_t)w * (size_t)h, f) == (size_t)w * (size_t)h) {
                 free(logo.rgba);
                 logo.w = w; logo.h = h; logo.rgba = p; p = NULL;
+                prescale_logo64();
                 rc = 0;
             }
             free(p);
@@ -48,14 +80,28 @@ static void over(uint32_t *d, uint32_t argb)
     *d = oa << 24 | r << 16 | g << 8 | b;
 }
 
-/* draw the logo with its top-left at x, y, scaled to height h (box filter) */
+/* draw the logo with its top-left at x, y, scaled to height h (cached fast-path at h == 64) */
 static int draw_logo(tg_ui *ui, int x, int y, int h)
 {
+    uint32_t *px = tg_ui_pixels(ui);
+    if (h == LOGO_CACHE_H && logo64.h == LOGO_CACHE_H && logo64.w > 0) {
+        int w = logo64.w;
+        for (int oy = 0; oy < LOGO_CACHE_H; oy++) {
+            if (y + oy < 0 || y + oy >= TG_UI_H) continue;
+            uint32_t *dst = px + (size_t)(y + oy) * TG_UI_W;
+            const uint32_t *src = logo64.px + (size_t)oy * (size_t)w;
+            for (int ox = 0; ox < w; ox++) {
+                if (x + ox < 0 || x + ox >= TG_UI_W) continue;
+                uint32_t c = src[ox];
+                if (c >> 24) over(&dst[x + ox], c);
+            }
+        }
+        return w;
+    }
     if (!logo.rgba) {
         int w = tg_ui_text(ui, TG_FONT_TITLE, x, y, "RA", RV_RED);
         return w + tg_ui_text(ui, TG_FONT_TITLE, x + w, y, "VEN", RV_TEXT);
     }
-    uint32_t *px = tg_ui_pixels(ui);
     int w = logo.w * h / logo.h;
     for (int oy = 0; oy < h; oy++) {
         int y0 = oy * logo.h / h, y1 = (oy + 1) * logo.h / h;
