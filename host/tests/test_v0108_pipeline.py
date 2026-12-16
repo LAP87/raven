@@ -489,3 +489,67 @@ int main(void)
 '''
     out = _compile_and_run(tmp_path, "misc_pipeline_test", code)
     assert "OK" in out
+
+
+def test_field_mark_does_not_retain_stale_history(tmp_path: Path) -> None:
+    """Field-end markers must initialize start and not pin rk_feed_need() to stale sample positions."""
+    code = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "rk_cvbs_demod.c"
+
+static void dummy_wake(uint32_t *w) { (void)w; }
+static void dummy_wait(uint32_t *w, uint32_t v) { (void)w; (void)v; }
+static void dummy_fe(const struct rk_cvbs_field_end *fe) { (void)fe; }
+
+int main(void)
+{
+    fm_cvbs_demod_t d;
+    memset(&d, 0, sizeof d);
+    d.frames_completed = 7u;
+    d.out_h = 240u;
+
+    memset(&g_lq, 0, sizeof g_lq);
+    memset(&g_st, 0, sizeof g_st);
+    g_lq.mode = 2;
+    g_lq.wake = dummy_wake;
+    g_lq.wait = dummy_wait;
+    g_field_end = dummy_fe;
+    g_no_mark = 0;
+
+    /* Pre-seed slots with stale start = 100 and advance line_start far ahead. */
+    g_lq.rec[0].start = 100u;
+    g_lq.rec[1].start = 200u;
+    g_st.line_start = 500000u;
+    g_st.last_rendered = 1u;
+
+    rk_field_mark(&d);
+    assert(g_lq.w == 1u);
+    assert(g_lq.rec[0].marker == 1);
+    assert(g_lq.rec[0].start == 500000u);
+    /* Marker-only queue must not pin feed_need to stale 100u. */
+    assert(rk_feed_need() == 500000u - RK_FX_WARM);
+
+    /* Consecutive markers must also not pin feed_need to stale 200u. */
+    d.frames_completed = 8u;
+    rk_field_mark(&d);
+    assert(g_lq.w == 2u);
+    assert(g_lq.rec[1].marker == 1);
+    assert(g_lq.rec[1].start == 500000u);
+    assert(rk_feed_need() == 500000u - RK_FX_WARM);
+
+    /* Queue a real line behind consecutive markers; rk_feed_need() must skip markers and use that line's start. */
+    g_lq.rec[2].marker = 0;
+    g_lq.rec[2].start = 480000u;
+    g_lq.w = 3u;
+    assert(rk_feed_need() == 480000u - RK_FX_WARM);
+
+    printf("field_mark_feed_need: OK\n");
+    return 0;
+}
+'''
+    out = _compile_and_run(tmp_path, "field_mark_feed_need_test", code, extra_flags=["-DRK_NEON=0"])
+    assert "OK" in out

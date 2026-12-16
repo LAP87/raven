@@ -343,7 +343,7 @@ int main(void)
         if (b.clock_fd >= 0) close(b.clock_fd);
         close(fds[1]);
     }
-    /* A live clock with no usable stripes must also release panel timing. */
+    /* A live clock with no usable stripes must release panel timing without permanently killing beam racing. */
     int stuck[2];
     assert(pipe2(stuck, O_NONBLOCK) == 0);
     V0.timing_modified = 1;
@@ -353,7 +353,13 @@ int main(void)
     };
     ring.enabled = 1;
     v0_beam_update(&stalled, &ring, 240);
-    assert(stalled.failed && !ring.enabled && restored == 5);
+    assert(!stalled.failed && !ring.enabled && restored == 5);
+
+    /* Fallback whole-field mode must also auto-retry after RK_BEAM_FALLBACK_RETRY_US. */
+    stalled.pacer.fallback_whole = 1;
+    stalled.fallback_since = v0_now_us() - RK_BEAM_FALLBACK_RETRY_US - 1000u;
+    v0_beam_update(&stalled, &ring, 240);
+    assert(!stalled.failed && !stalled.pacer.fallback_whole && stalled.fallback_since == 0);
     close(stuck[1]);
     return 0;
 }

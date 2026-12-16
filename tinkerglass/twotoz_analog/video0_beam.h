@@ -484,6 +484,13 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         }
     }
 
+    if (!beam->front && now - beam->syncing_since > 3000000u) {
+        v0_beam_disarm(beam, ring, 0, 0);
+        v0_restore_panel_mode();
+        beam->syncing_since = now;
+        return;
+    }
+
     /* Switch panel from stock 100 Hz (or wrong standard) to matched 59.94 / 50.00 Hz rate! */
     if (!rk_beam_clock_matches(&beam->clock, height)) {
         v0_beam_release_front(beam);

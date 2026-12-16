@@ -2220,6 +2220,7 @@ static void rk_field_mark(fm_cvbs_demod_t *d)
     if (g_no_mark || !rk_cvbs_field_async()) return;
     struct rk_line_rec *r = rk_lq_slot();
     r->marker = 1;
+    r->start = g_st.line_start;
     r->fe.frames_completed = d->frames_completed;
     r->fe.out_h = (unsigned)d->out_h;
     r->fe.rendered = g_st.last_rendered;
@@ -3184,6 +3185,7 @@ static uint64_t rk_feed_need(void)
 {
     uint64_t need = g_st.line_start;
     uint32_t r = __atomic_load_n(&g_lq.r, __ATOMIC_SEQ_CST);
+    while (r != g_lq.w && g_lq.rec[r % RK_LQ_N].marker) r++;
     if (r != g_lq.w) {
         const struct rk_line_rec *o = &g_lq.rec[r % RK_LQ_N];
         if (o->start < need) need = o->start;
