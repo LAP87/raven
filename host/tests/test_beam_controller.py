@@ -1,0 +1,340 @@
+"""Regression tests for beam controller pacing, fast >5ms PLL resync, and late feedback."""
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+MOD = ROOT / "tinkerglass" / "twotoz_analog"
+S2_DIR = ROOT / "s2"
+
+
+def _write_stubs(stubs: Path) -> None:
+    (stubs / "sys").mkdir(parents=True, exist_ok=True)
+    (stubs / "pthread.h").write_text(
+        "#pragma once\n"
+        "typedef int pthread_t;\n"
+        "typedef int pthread_mutex_t;\n"
+        "typedef int pthread_attr_t;\n"
+        "struct sched_param { int sched_priority; };\n"
+        "#define PTHREAD_MUTEX_INITIALIZER 0\n"
+        "#define SCHED_FIFO 1\n"
+        "#define PTHREAD_CREATE_DETACHED 0\n"
+        "static inline int pthread_mutex_init(pthread_mutex_t *m, const void *a){(void)m;(void)a;return 0;}\n"
+        "static inline int pthread_mutex_destroy(pthread_mutex_t *m){(void)m;return 0;}\n"
+        "static inline int pthread_mutex_lock(pthread_mutex_t *m){(void)m;return 0;}\n"
+        "static inline int pthread_mutex_unlock(pthread_mutex_t *m){(void)m;return 0;}\n"
+        "static inline int pthread_create(pthread_t *t, const void *a, void *(*f)(void *), void *arg)"
+        "{(void)t;(void)a;(void)f;(void)arg;return -1;}\n"
+        "static inline int pthread_join(pthread_t t, void **r){(void)t;(void)r;return 0;}\n"
+        "static inline pthread_t pthread_self(void){return 0;}\n"
+        "static inline int pthread_setschedparam(pthread_t t, int p, const struct sched_param *s){(void)t;(void)p;(void)s;return 0;}\n"
+        "static inline int pthread_attr_init(pthread_attr_t *a){(void)a;return 0;}\n"
+        "static inline int pthread_attr_destroy(pthread_attr_t *a){(void)a;return 0;}\n"
+        "static inline int pthread_attr_setdetachstate(pthread_attr_t *a, int d){(void)a;(void)d;return 0;}\n",
+        encoding="utf-8",
+    )
+    (stubs / "poll.h").write_text(
+        "#pragma once\nstruct pollfd { int fd; short events; short revents; };\n#define POLLIN 1\n"
+        "static inline int poll(struct pollfd *p, unsigned long n, int t){(void)p;(void)n;(void)t;return 0;}\n",
+        encoding="utf-8",
+    )
+    (stubs / "sched.h").write_text("#pragma once\n", encoding="utf-8")
+    (stubs / "sys" / "eventfd.h").write_text(
+        "#pragma once\n#define EFD_NONBLOCK 0\n#define EFD_CLOEXEC 0\n"
+        "static inline int eventfd(unsigned int i, int f){(void)i;(void)f;return -1;}\n",
+        encoding="utf-8",
+    )
+    (stubs / "sys" / "resource.h").write_text(
+        "#pragma once\n#define PRIO_PROCESS 0\n"
+        "static inline int setpriority(int w, int who, int p){(void)w;(void)who;(void)p;return 0;}\n",
+        encoding="utf-8",
+    )
+    (stubs / "sys" / "system_properties.h").write_text(
+        "#pragma once\n#define PROP_VALUE_MAX 92\n"
+        "static inline int __system_property_get(const char *k, char *v){(void)k;v[0]=0;return 0;}\n",
+        encoding="utf-8",
+    )
+
+
+def test_beam_controller_fast_resync_and_consistent_late_feedback(tmp_path):
+    stubs = tmp_path / "stubs"
+    _write_stubs(stubs)
+
+    src = tmp_path / "test_ctrl.c"
+    exe = tmp_path / ("test_ctrl.exe" if sys.platform == "win32" else "test_ctrl")
+    src.write_text(
+        r"""
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <BaseTsd.h>
+typedef SSIZE_T ssize_t;
+static inline int mock_close(int fd) { (void)fd; return 0; }
+#ifdef close
+#undef close
+#endif
+#define close mock_close
+static inline int pipe(int fds[2]) { (void)fds; return -1; }
+static inline int usleep(unsigned u) { (void)u; return 0; }
+#define EFD_NONBLOCK 0
+#define EFD_CLOEXEC 0
+#define O_NONBLOCK 0
+#define F_SETFL 0
+#define F_SETFD 0
+#define FD_CLOEXEC 0
+static inline int fcntl(int f, int c, ...) { (void)f; (void)c; return 0; }
+#endif
+
+static uint8_t g_msg_buf[8 * 64];
+static size_t g_msg_len[8];
+static int g_msg_r, g_msg_w;
+static ssize_t mock_read(int fd, void *buf, size_t n) {
+    (void)fd;
+    if (g_msg_r >= g_msg_w) { errno = EAGAIN; return -1; }
+    size_t sz = g_msg_len[g_msg_r] < n ? g_msg_len[g_msg_r] : n;
+    memcpy(buf, g_msg_buf + g_msg_r * 64, sz);
+    g_msg_r++;
+    return (ssize_t)sz;
+}
+static ssize_t mock_write(int fd, const void *buf, size_t n) { (void)fd; (void)buf; return (ssize_t)n; }
+#ifdef read
+#undef read
+#endif
+#ifdef write
+#undef write
+#endif
+#define read mock_read
+#define write mock_write
+
+#define V0_PANEL_W 1920u
+#define V0_PANEL_H 1080u
+#define V0_T_WORDS 13
+#define V0_T_H 4
+#define V0_T_VSYNC 7
+#define V0_T_VSYNC_END 8
+#define V0_T_V 9
+typedef struct v0_buf { uint8_t *y, *uv; unsigned stride; } v0_buf_t;
+struct v0_row_cache { int valid; };
+static void v0_row_cache_reset(struct v0_row_cache *c) { if (c) c->valid = 0; }
+static int v0_vshift;
+static uint64_t g_now_us = 1000000u;
+static uint32_t g_scale_calls = 0;
+static uint32_t g_stage_pushes = 0;
+static int g_allow_stage = 0;
+static int g_mock_front_active = 1;
+static v0_buf_t g_stage_pool[2];
+static int g_stage_idx = 0;
+static v0_buf_t *v0_borrow_free_buf(void) {
+    if (!g_allow_stage) return NULL;
+    return &g_stage_pool[(g_stage_idx++) & 1];
+}
+static int v0_push_stage_ex(v0_buf_t *b, int as_front, v0_buf_t *old_front,
+                            uint64_t *out_push_us, uint32_t *out_ret) {
+    (void)as_front; (void)old_front;
+    if (!g_allow_stage || !b) return -1;
+    g_stage_pushes++;
+    if (out_push_us) *out_push_us = g_now_us;
+    if (out_ret) *out_ret = 0u;
+    return 0;
+}
+static int v0_push_stage_frame(v0_buf_t *b) { return v0_push_stage_ex(b, 0, NULL, NULL, NULL); }
+static int v0_beam_front_active(const v0_buf_t *front, uint64_t push_us,
+                                uint32_t push_ret, uint64_t edge_us) {
+    (void)front; (void)push_ret;
+    return g_mock_front_active && edge_us > push_us;
+}
+static struct { void *disp; int timing_ready, timing_modified; void *bench; } V0;
+static struct {
+    int (*wait_sync)(void *); int (*output_ctrl)(void *, uint8_t);
+    int (*timing_get)(void *, void *); int (*timing_set)(void *, void *);
+} V0H;
+static uint64_t v0_now_us(void) { return g_now_us; }
+static void v0_restore_panel_mode(void) {}
+static void v0_return_free_buf(v0_buf_t *b) { (void)b; }
+static void v0_retire_beam_front(v0_buf_t *b) { (void)b; }
+
+#include "rk_canvas.h"
+
+static void v0_scale_nv12_span_cached(const uint8_t *sy, const uint8_t *suv, unsigned h, unsigned end,
+                                      unsigned fy, unsigned ry, unsigned fuv, unsigned ruv,
+                                      uint8_t *dy, uint8_t *duv, unsigned stride,
+                                      struct v0_row_cache *cache, uint32_t field) {
+    (void)sy;(void)suv;(void)h;(void)end;(void)fy;(void)ry;(void)fuv;(void)ruv;
+    (void)dy;(void)duv;(void)stride;(void)cache;(void)field;
+    g_scale_calls++;
+}
+
+#include "video0_beam.h"
+
+static void push_clock_msg(uint64_t edge_us, uint32_t period_us) {
+    struct v0_beam_clock_msg msg = { .clock = { edge_us, period_us, 1144u, 16u } };
+    memcpy(g_msg_buf + g_msg_w * 64, &msg, sizeof msg);
+    g_msg_len[g_msg_w++] = sizeof msg;
+}
+static void push_stripe(struct rk_beam_ring *ring, uint32_t field, uint16_t row, uint16_t end,
+                        uint16_t height, uint16_t slot, uint32_t sgen) {
+    struct rk_beam_stripe *s = rk_beam_reserve(ring);
+    assert(s != NULL);
+    *s = (struct rk_beam_stripe){ .field = field, .slot_gen = sgen, .row = row, .end = end, .height = height, .slot = slot };
+    rk_beam_submit(ring);
+}
+
+int main(void) {
+    /* 1. Large +10ms PLL-locked offset triggers resync within 2 windows (~1.2s) instead of 80s slew,
+     *    while +3.5ms stays blink-free on PLL slew. */
+    struct rk_beam_pacer p;
+    rk_beam_pacer_init(&p);
+    rk_beam_pacer_set_pll(&p, 1);
+    p.phase_aligned = 1u;
+    struct rk_beam_clock clk = { .edge_us = 2000000u, .period_us = 20000u, .total_rows = 1280u, .blank_rows = 16u };
+    uint64_t r0 = rk_beam_row_time(&clk, 0u, 0u);
+
+    for (unsigned w = 0u; w < 5u; w++) {
+        for (unsigned f = 0u; f < RK_BEAM_WINDOW_FIELDS; f++) {
+            rk_beam_pacer_begin_field(&p);
+            uint64_t st = clk.edge_us + (uint64_t)(w * 30u + f + 1u) * clk.period_us + r0;
+            rk_beam_pacer_observe_row(&p, &clk, 0u, st - 3500u);
+            rk_beam_pacer_finish_field(&p, clk.period_us);
+        }
+        assert(!p.need_phase_sync && p.pll_trim_ppm > 0.0);
+    }
+
+    for (unsigned w = 0u; w < 2u; w++) {
+        for (unsigned f = 0u; f < RK_BEAM_WINDOW_FIELDS; f++) {
+            rk_beam_pacer_begin_field(&p);
+            uint64_t st = clk.edge_us + (uint64_t)(w * 30u + f + 1u) * clk.period_us + r0;
+            rk_beam_pacer_observe_row(&p, &clk, 0u, st - 10000u);
+            rk_beam_pacer_finish_field(&p, clk.period_us);
+        }
+    }
+    assert(p.need_phase_sync == 1u);
+
+    /* 2. Adaptive aim tightens every RK_BEAM_ADAPT_DOWN_WINDOWS (6, much faster than 20) and resets cleanly */
+    assert(RK_BEAM_ADAPT_DOWN_WINDOWS == 6u);
+    rk_beam_pacer_set_aim(&p, RK_BEAM_AIM_LEAD_US + 600);
+    rk_beam_pacer_reset_signal(&p);
+    assert(p.aim_lead_us == RK_BEAM_AIM_LEAD_US);
+
+    /* 3. Missed active write deadline feeds note_late_field (widens aim) WITHOUT aborting the field */
+    static struct rk_nv12_frame slots[RK_BEAM_CANVAS_SLOTS];
+    v0_buf_t front = {0};
+    struct rk_beam_ring ring = {0};
+    ring.slot_gen[0] = 1u;
+    struct v0_beam_state beam = {0};
+    v0_beam_start_mode(&beam, 0, 2);
+    beam.clock_fd = 10;
+    beam.frames = slots;
+    beam.front = &front;
+    beam.pacer.phase_aligned = 1u;
+
+    const uint32_t T = 16683u;
+    uint64_t edge = 1000000u;
+    int32_t init_aim = beam.pacer.aim_lead_us;
+    g_msg_r = 0; g_msg_w = 0;
+    push_clock_msg(edge, T);
+    edge += T;
+    /* Run one field of 30 stripes where stripe [8..16) misses active write lead (edge + 400us)
+     * while remaining stripes are timely: field still completes (`shown == 1`) AND pacer widens aim! */
+    for (uint16_t r = 0u; r < 240u; r += 8u) {
+        g_now_us = (r == 8u) ? (edge + 400u) : ((edge - 1800u) + (uint64_t)r * T / 240u);
+        push_stripe(&ring, 1u, r, r + 8u, 240u, 1u, 1u);
+        v0_beam_update(&beam, &ring, 240u);
+    }
+    assert(g_scale_calls == 30u);
+    assert(ring.shown == 1u);
+    assert(ring.late_stripes >= 1u);
+    assert(beam.pacer.window_lates == 1u);
+
+    /* Finish window cleanly -> window_lates triggers +RK_BEAM_ADAPT_UP_STEP */
+    for (uint32_t f = 2u; f <= RK_BEAM_WINDOW_FIELDS; f++) {
+        edge += T;
+        g_msg_r = 0; g_msg_w = 0;
+        push_clock_msg(edge - T, T);
+        for (uint16_t r = 0u; r < 240u; r += 8u) {
+            g_now_us = (edge - 1800u) + (uint64_t)r * T / 240u;
+            push_stripe(&ring, f, r, r + 8u, 240u, 1u, 1u);
+            v0_beam_update(&beam, &ring, 240u);
+        }
+    }
+    assert(beam.pacer.aim_lead_us == init_aim + RK_BEAM_ADAPT_UP_STEP);
+
+    /* 4. Seamless 3-state handover (Whole -> Arming -> Racing):
+     *    - While front is NOT yet confirmed on display, Arming stages full live fields instead of freezing.
+     *    - As soon as display confirms front (edge_us > arming_push_us), Racing begins immediately at row == 0
+     *      with zero 2*period_us stall.
+     *    - Sustained unconfirmed Arming (>250ms) cleanly releases back to Whole-field. */
+    struct rk_beam_ring hring = {0};
+    hring.slot_gen[0] = 1u;
+    struct v0_beam_state hbeam = {0};
+    v0_beam_start_mode(&hbeam, 0, 2);
+    hbeam.clock_fd = 10;
+    hbeam.frames = slots;
+    hbeam.pacer.phase_aligned = 1u;
+    hbeam.front = &front;
+    hbeam.handover = V0_BEAM_ARMING;
+    hbeam.arming_push_us = 2000000u;
+    g_allow_stage = 1;
+    g_stage_pushes = 0;
+    g_scale_calls = 0;
+
+    /* Field 1: VSync hasn't flipped past arming_push_us yet (edge == 2000000) -> stays in ARMING & stages live frame! */
+    g_mock_front_active = 0;
+    g_msg_r = 0; g_msg_w = 0;
+    push_clock_msg(2000000u, T);
+    for (uint16_t r = 0u; r < 240u; r += 8u) {
+        g_now_us = (2000000u + T - 1800u) + (uint64_t)r * T / 240u;
+        push_stripe(&hring, 1u, r, r + 8u, 240u, 1u, 1u);
+        v0_beam_update(&hbeam, &hring, 240u);
+    }
+    assert(hbeam.handover == V0_BEAM_ARMING);
+    assert(g_stage_pushes == 1u);
+    assert(hring.shown == 1u);
+
+    /* Field 2 (~2ms after push, well under old 2*T=33.4ms wait!): VSync confirms front -> enters RACING immediately at row==0! */
+    g_mock_front_active = 1;
+    uint64_t next_edge = hbeam.arming_push_us + 2000u;
+    g_msg_r = 0; g_msg_w = 0;
+    push_clock_msg(next_edge, T);
+    uint64_t race_edge = next_edge + T;
+    for (uint16_t r = 0u; r < 240u; r += 8u) {
+        g_now_us = (race_edge - 1800u) + (uint64_t)r * T / 240u;
+        push_stripe(&hring, 2u, r, r + 8u, 240u, 1u, 1u);
+        v0_beam_update(&hbeam, &hring, 240u);
+    }
+    assert(hbeam.handover == V0_BEAM_RACING);
+    assert(hring.shown == 2u);
+    assert(g_stage_pushes == 1u); /* Field 2 went directly to beam front, not stage! */
+
+    /* Stalled Arming (>250ms with unconfirmed display) releases back to Whole-field cleanly. */
+    hbeam.front = &front;
+    hbeam.handover = V0_BEAM_ARMING;
+    hbeam.arming_push_us = 3000000u;
+    hbeam.completed_us = 3000000u;
+    g_mock_front_active = 0;
+    g_msg_r = 0; g_msg_w = 0;
+    push_clock_msg(3000000u, T);
+    g_now_us = 3300000u;
+    v0_beam_update(&hbeam, &hring, 240u);
+    assert(hbeam.front == NULL && hbeam.handover == V0_BEAM_WHOLE);
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    cmd = [
+        sys.executable, "-m", "ziglang", "cc",
+        "-O2", "-UNDEBUG", "-Wall", "-Wextra",
+        f"-I{stubs}", f"-I{MOD}", f"-I{S2_DIR}",
+        str(src), "-o", str(exe),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    assert res.returncode == 0, f"compile failed:\n{res.stdout}\n{res.stderr}"
+    run = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert run.returncode == 0, f"binary failed ({run.returncode}):\n{run.stdout}\n{run.stderr}"

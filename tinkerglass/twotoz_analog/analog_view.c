@@ -1220,8 +1220,13 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 last_push = now.tv_sec;
                 continue;
             }
-            v0_buf_t **beam_target = (use_beam == 2 && beam.seed && rk_beam_clock_matches(&beam.clock, height))
-                ? &beam.front : NULL;
+            v0_buf_t *seeded_front = NULL;
+            uint32_t seed_ret_before = 0u;
+            v0_buf_t **beam_target = NULL;
+            if (use_beam == 2 && beam.seed && rk_beam_clock_matches(&beam.clock, height)) {
+                seed_ret_before = v0_returned_count();
+                beam_target = &seeded_front;
+            }
             if (beam.state_mu_init) pthread_mutex_unlock(&beam.state_mu);
             if (native_frame && !beam_target && shared_canvas) {
                 /* Re-pin at most once if a newer live field landed before scaling, and drop stale live video. */
@@ -1313,10 +1318,15 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 vstats.busy_skipped++;
                 continue;
             }
-            if (beam_target && beam.front) {
+            if (seeded_front) {
                 if (beam.state_mu_init) pthread_mutex_lock(&beam.state_mu);
-                beam.last_progress = v0_now_us();
-                beam.ready_after = beam.last_progress + 2u * beam.clock.period_us;
+                uint64_t pushed_us = v0_now_us();
+                beam.front = seeded_front;
+                beam.handover = V0_BEAM_ARMING;
+                beam.arming_push_us = pushed_us;
+                beam.arming_push_ret = seed_ret_before;
+                beam.last_progress = pushed_us;
+                beam.completed_us = pushed_us;
                 beam.period = beam.clock.period_us;
                 beam.height = height;
                 beam.seed = 0;
