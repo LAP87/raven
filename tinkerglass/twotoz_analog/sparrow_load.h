@@ -487,6 +487,71 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
         }
     }
 
+#ifdef RK_N3
+    /* N3 01.00.0900: enable all four RXDFE chains for RAVEN quad reception.
+     * Every stock word is verified first; the 4-chain counter sync replaces the
+     * stock 2-chain copy helper, and the diagnostic record queue send is made a
+     * non-blocking no-op so a full log ring cannot stall task10. */
+    {
+        static const struct { uint32_t addr, stock, ours; const char *what; } p[] = {
+            { 0x7302ecb4u, 0x7b9618c4u, 0x260418c4u, "L1C2 receiver count 4" },
+            { 0x7102d50cu, 0x7b8d1884u, 0x25041884u, "BLLK receiver count 4" },
+            { 0x7302a7e0u, 0x46084602u, 0x47704608u, "L1C2 count clamp bypass" },
+            { 0x7301c210u, 0x70a84308u, 0x70a8200fu, "L1C2 c106 mask #1" },
+            { 0x7301c230u, 0x4320408cu, 0x200f408cu, "L1C2 c106 mask #2" },
+            { 0x7301c86cu, 0xf88d4408u, 0xf88d200fu, "L1C2 c714 mask #1" },
+            { 0x7301c8bcu, 0xf88d4440u, 0xf88d200fu, "L1C2 c714 mask #2" },
+            { 0x7301d278u, 0x40e08930u, 0x40e0200fu, "L1C2 four-chain init" },
+            { 0x7301aeb0u, 0x0108f895u, 0x0004f04fu, "L1C2 RF calibration 4 chains" },
+            { 0x71035138u, 0x0419f890u, 0x000ff04fu, "BLLK entry mask 0x0f" },
+            { 0x7100d208u, 0x7009f810u, 0xbf00464fu, "BLLK source chain index" },
+            { 0x71045200u, 0x07ca8901u, 0x47702000u, "trace record queue non-blocking" },
+        };
+        static const uint32_t cfgsync[22] = {
+            0x4602b430u, 0x2000b673u, 0x6310f640u, 0x0301f2c2u,
+            0x3020f853u, 0x3020f842u, 0x1454f240u, 0x0400f2c2u,
+            0x4020f854u, 0x40bcf8d4u, 0x4020f841u, 0xbf381ae5u,
+            0xb2ad3d01u, 0xd9072d10u, 0x6310f640u, 0x0301f2c2u,
+            0x4020f843u, 0x4020f842u, 0xb2c03001u, 0xdbdb2804u,
+            0xbc30b663u, 0x00004770u,
+        };
+        const uint32_t cave = 0x7104c5e8u;
+        int ok = 1;
+        for (size_t i = 0; ok && i < sizeof p / sizeof *p; i++) {
+            ok = sp_word_is(logf, tty, p[i].addr, p[i].stock);
+            if (!ok) sp_log(logf, "N3 4-chain: stock mismatch (%s)", p[i].what);
+        }
+        for (unsigned i = 0; ok && i < 22u; i++) {
+            ok = sp_word_is(logf, tty, cave + i * 4u, 0u);
+            if (!ok) sp_log(logf, "N3 4-chain: sync cave not zero at %u", i);
+        }
+        if (ok) {
+            ok = sp_word_is(logf, tty, 0x7102e0d8u, 0xb6734602u);
+            if (!ok) sp_log(logf, "N3 4-chain: sync entry stock mismatch");
+        }
+        if (!ok) goto out;
+        for (size_t i = 0; i < sizeof p / sizeof *p; i++) {
+            if (sp_set_word(logf, tty, p[i].addr, p[i].ours) < 0 ||
+                !sp_word_is(logf, tty, p[i].addr, p[i].ours)) {
+                sp_log(logf, "N3 4-chain: write failed (%s)", p[i].what);
+                goto out;
+            }
+        }
+        for (unsigned i = 0; i < 22u; i++) {
+            if (sp_set_word(logf, tty, cave + i * 4u, cfgsync[i]) < 0 ||
+                !sp_word_is(logf, tty, cave + i * 4u, cfgsync[i])) {
+                sp_log(logf, "N3 4-chain: sync cave write failed at %u", i);
+                goto out;
+            }
+        }
+        if (sp_set_word(logf, tty, 0x7102e0d8u, 0xba86f01eu) < 0 ||
+            !sp_word_is(logf, tty, 0x7102e0d8u, 0xba86f01eu)) {
+            sp_log(logf, "N3 4-chain: sync entry patch failed");
+            goto out;
+        }
+        sp_log(logf, "N3 4-chain: all four RXDFE chains enabled");
+    }
+#endif
     for (size_t i = 0; i < SP_BAND4_N; i++) {
         if (sp_set_word(logf, tty, SP_BAND4[i].addr, SP_BAND4[i].ours) < 0) goto out;
     }
