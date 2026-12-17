@@ -164,15 +164,31 @@ static uint32_t quad_weights_probes(struct quad_state *state, uint32_t probes[QU
         return level;
     }
 
-    int32_t re[4] = {0, 0, 0, 0};
-    int32_t im[4] = {0, 0, 0, 0};
+    /* Reference lane correlation is overwritten below with signal[ref] and 0;
+     * accumulate only the three non-reference lanes with no inner-loop branch. */
+    static const uint8_t others[4][3] = {
+        {1, 2, 3}, {0, 2, 3}, {0, 1, 3}, {0, 1, 2},
+    };
+    const unsigned a0 = others[ref][0], a1 = others[ref][1], a2 = others[ref][2];
+    int32_t r0 = 0, i0 = 0, r1 = 0, i1 = 0, r2 = 0, i2 = 0;
     for (unsigned k = 0; k < POINTS; ++k) {
         uint32_t anchor = probes[k][ref];
-        for (unsigned a = 0; a < 4; ++a) {
-            re[a] += dot(probes[k][a], anchor);
-            im[a] += cross(probes[k][a], anchor);
-        }
+        uint32_t p0 = probes[k][a0];
+        uint32_t p1 = probes[k][a1];
+        uint32_t p2 = probes[k][a2];
+        r0 += dot(p0, anchor);
+        i0 += cross(p0, anchor);
+        r1 += dot(p1, anchor);
+        i1 += cross(p1, anchor);
+        r2 += dot(p2, anchor);
+        i2 += cross(p2, anchor);
     }
+
+    int32_t re[4];
+    int32_t im[4];
+    re[a0] = r0; im[a0] = i0;
+    re[a1] = r1; im[a1] = i1;
+    re[a2] = r2; im[a2] = i2;
 
     // Scale correlation by inverse noise and downweight near-zero envelope SNR.
     // Products stay signed-32: correlations are reduced to at most 16384 first.

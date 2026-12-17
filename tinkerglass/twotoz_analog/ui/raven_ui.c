@@ -9,7 +9,38 @@
 #include <string.h>
 
 /* ---- logo ---------------------------------------------------------------------------- */
+#define LOGO_CACHE_H 64
+#define LOGO_CACHE_MAX_W 512
+
 static struct { int w, h; uint8_t *rgba; } logo;
+static struct { int w, h; uint32_t px[LOGO_CACHE_MAX_W * LOGO_CACHE_H]; } logo64;
+
+/* Precompute scaled logo pixels at startup so menu redraws never run nested box filters in flight. */
+static void prescale_logo64(void)
+{
+    logo64.w = logo64.h = 0;
+    if (!logo.rgba || logo.h <= 0 || logo.w <= 0) return;
+    int w = logo.w * LOGO_CACHE_H / logo.h;
+    if (w <= 0 || w > LOGO_CACHE_MAX_W) return;
+    for (int oy = 0; oy < LOGO_CACHE_H; oy++) {
+        int y0 = oy * logo.h / LOGO_CACHE_H, y1 = (oy + 1) * logo.h / LOGO_CACHE_H;
+        if (y1 <= y0) y1 = y0 + 1;
+        for (int ox = 0; ox < w; ox++) {
+            int x0 = ox * logo.w / w, x1 = (ox + 1) * logo.w / w;
+            if (x1 <= x0) x1 = x0 + 1;
+            unsigned sr = 0, sg = 0, sb = 0, sa = 0, n = 0;
+            for (int sy = y0; sy < y1; sy++)
+                for (int sx = x0; sx < x1; sx++) {
+                    const uint8_t *q = logo.rgba + ((size_t)sy * (size_t)logo.w + (size_t)sx) * 4u;
+                    sr += q[0] * q[3]; sg += q[1] * q[3]; sb += q[2] * q[3]; sa += q[3]; n++;
+                }
+            logo64.px[(size_t)oy * (size_t)w + (size_t)ox] =
+                sa ? ((sa / n) << 24 | (sr / sa) << 16 | (sg / sa) << 8 | (sb / sa)) : 0u;
+        }
+    }
+    logo64.w = w;
+    logo64.h = LOGO_CACHE_H;
+}
 
 int raven_logo_load(const char *path)
 {
@@ -25,6 +56,7 @@ int raven_logo_load(const char *path)
             if (p && fread(p, 4, (size_t)w * (size_t)h, f) == (size_t)w * (size_t)h) {
                 free(logo.rgba);
                 logo.w = w; logo.h = h; logo.rgba = p; p = NULL;
+                prescale_logo64();
                 rc = 0;
             }
             free(p);
@@ -48,14 +80,28 @@ static void over(uint32_t *d, uint32_t argb)
     *d = oa << 24 | r << 16 | g << 8 | b;
 }
 
-/* draw the logo with its top-left at x, y, scaled to height h (box filter) */
+/* draw the logo with its top-left at x, y, scaled to height h (cached fast-path at h == 64) */
 static int draw_logo(tg_ui *ui, int x, int y, int h)
 {
+    uint32_t *px = tg_ui_pixels(ui);
+    if (h == LOGO_CACHE_H && logo64.h == LOGO_CACHE_H && logo64.w > 0) {
+        int w = logo64.w;
+        for (int oy = 0; oy < LOGO_CACHE_H; oy++) {
+            if (y + oy < 0 || y + oy >= TG_UI_H) continue;
+            uint32_t *dst = px + (size_t)(y + oy) * TG_UI_W;
+            const uint32_t *src = logo64.px + (size_t)oy * (size_t)w;
+            for (int ox = 0; ox < w; ox++) {
+                if (x + ox < 0 || x + ox >= TG_UI_W) continue;
+                uint32_t c = src[ox];
+                if (c >> 24) over(&dst[x + ox], c);
+            }
+        }
+        return w;
+    }
     if (!logo.rgba) {
         int w = tg_ui_text(ui, TG_FONT_TITLE, x, y, "RA", RV_RED);
         return w + tg_ui_text(ui, TG_FONT_TITLE, x + w, y, "VEN", RV_TEXT);
     }
-    uint32_t *px = tg_ui_pixels(ui);
     int w = logo.w * h / logo.h;
     for (int oy = 0; oy < h; oy++) {
         int y0 = oy * logo.h / h, y1 = (oy + 1) * logo.h / h;
@@ -211,7 +257,12 @@ static int best_entry(const raven_model *m)
 
 static const char *topbar_name(int t)
 {
-    return t == RAVEN_TOPBAR_ON ? "On" : t == RAVEN_TOPBAR_AUTO ? "Auto" : "Off";
+    switch (t) {
+    case RAVEN_TOPBAR_OFF:     return "Off";
+    case RAVEN_TOPBAR_AUTO:    return "Auto";
+    case RAVEN_TOPBAR_RAPID:   return "Rapid";
+    default:                   return "Classic";
+    }
 }
 
 #define MENU_H (132 + RAVEN_ROW_COUNT * ROW_H + 24 + 80)
@@ -233,7 +284,7 @@ void raven_draw_menu(tg_ui *ui, const raven_model *m, int sel)
     tg_ui_rect(ui, MENU_X + 32, y - 2, MENU_W - 64, 2, 0, RV_LINE);
     char v[48], name[4];
     static const char *const names[RAVEN_ROW_COUNT] = {
-        "Channel", "Band", "Scan", "Best signal", "Top bar", "Receiver", "Exit to digital",
+        "Channel", "Band", "Scan", "Best signal", "OSD Mode", "Receiver", "Exit to digital",
     };
     for (int r = 0; r < RAVEN_ROW_COUNT; r++, y += ROW_H) {
         int s = r == sel;
@@ -271,7 +322,7 @@ void raven_draw_menu(tg_ui *ui, const raven_model *m, int sel)
             break;
         }
         case RAVEN_ROW_TOPBAR:
-            row(ui, MENU_X, y, MENU_W, ROW_H, "Top bar", topbar_name(m->topbar), ROW_CHOICE, s, RV_TEXT);
+            row(ui, MENU_X, y, MENU_W, ROW_H, "OSD Mode", topbar_name(m->topbar), ROW_CHOICE, s, RV_TEXT);
             break;
         case RAVEN_ROW_RECEIVER:
             row(ui, MENU_X, y, MENU_W, ROW_H, "Receiver", NULL, ROW_LINK, s, RV_MUTED);
@@ -285,7 +336,7 @@ void raven_draw_menu(tg_ui *ui, const raven_model *m, int sel)
 }
 
 #define RX_H (132 + RAVEN_RX_COUNT * ROW_H + 24 + 80)
-#define DIAG_H (132 + 10 * 64 + 24 + 80)
+#define DIAG_H (132 + 11 * 64 + 24 + 80)
 
 void raven_receiver_rows(int *top, int *bottom)
 {
@@ -307,9 +358,14 @@ void raven_draw_receiver(tg_ui *ui, const raven_model *m, int sel)
     row(ui, MENU_X, y, MENU_W, ROW_H, "Picture",
         m->picture == 1 ? "Sharp" : m->picture == 2 ? "Rescue" : "Auto",
         ROW_CHOICE, sel == RAVEN_RX_PICTURE, RV_TEXT); y += ROW_H;
-    row(ui, MENU_X, y, MENU_W, ROW_H, "Low latency (beta)",
-        !m->beam ? "Off" : m->beam_state == RAVEN_ACTIVE ? "Active" :
-        m->beam_state == RAVEN_FALLBACK ? "Fallback" : m->beam_state == RAVEN_CROPPED ? "Cropped" : "Syncing",
+    const char *lat_val = (m->beam == 2)
+        ? (m->beam_state == RAVEN_ACTIVE ? "Beam · Active"
+         : m->beam_state == RAVEN_FALLBACK ? "Beam · Genlock"
+         : m->beam_state == RAVEN_CROPPED ? "Beam · Cropped" : "Beam · Syncing")
+        : (m->beam_state == RAVEN_CROPPED ? "Genlock · Crop"
+         : m->beam_state == RAVEN_FALLBACK ? "Genlock · Wait"
+         : m->beam_state == RAVEN_ACTIVE ? "Genlock" : "Genlock · Sync");
+    row(ui, MENU_X, y, MENU_W, ROW_H, "Low latency", lat_val,
         ROW_CHOICE, sel == RAVEN_RX_LATENCY, RV_TEXT); y += ROW_H;
     row(ui, MENU_X, y, MENU_W, ROW_H, "Aspect ratio",
         m->aspect == 1 ? "4:3" : m->aspect == 2 ? "16:9" : "Auto",
@@ -371,6 +427,8 @@ void raven_draw_diag(tg_ui *ui, const raven_model *m, const raven_diag *d)
         diag_row(ui, y, "Stream", v, d->req_err || d->drops ? RV_WARN : RV_TEXT); y += 64;
         snprintf(v, sizeof v, "%d:%02d", d->uptime_s / 60, d->uptime_s % 60);
         diag_row(ui, y, "Receiver up", v, d->s2_usb ? RV_TEXT : RV_WARN); y += 64;
+        diag_row(ui, y, "Beam", d->beam_info[0] ? d->beam_info : "--",
+                 d->beam_ok ? RV_LOCK : RV_WARN); y += 64;
     }
     hint(ui, MENU_X, MENU_Y + DIAG_H - 80, MENU_W, "Updates every second   BACK receiver");
 }
@@ -466,9 +524,81 @@ void raven_draw_toast(tg_ui *ui, const raven_model *m)
 #define NOVIDEO_H 150
 #define NOVIDEO_Y (TG_UI_H - NOVIDEO_H - 150)
 #define TOPBAR_H 84
+#define RAPID_OSD_TOP 10
+#define RAPID_OSD_H 78
 
 void raven_topbar_rows(int *top, int *bottom) { *top = 0; *bottom = TOPBAR_H; }
+void raven_rapid_osd_rows(int *top, int *bottom) { *top = RAPID_OSD_TOP; *bottom = RAPID_OSD_H; }
 void raven_novideo_rows(int *top, int *bottom) { *top = NOVIDEO_Y; *bottom = NOVIDEO_Y + NOVIDEO_H; }
+
+void raven_rapid_bar_lengths(const int weights[4], int lanes, int signal_pct, int max_w, int out_w[4], int *out_count)
+{
+    int count = (lanes == 2) ? 2 : 4;
+    /* N3 uses RXDFE2/RXDFE3 (indices 2 and 3); G3 uses all four chains (0..3). Never sort. */
+    int start = (count == 2) ? 2 : 0;
+    int wmax = 0;
+    for (int i = 0; i < 4; i++) out_w[i] = 0;
+    if (out_count) *out_count = count;
+    if (!weights || max_w <= 0) return;
+    if (signal_pct < 0) signal_pct = 0;
+    if (signal_pct > 100) signal_pct = 100;
+    int eff_max = (max_w * signal_pct + 50) / 100;
+    if (eff_max <= 0) return;
+    for (int i = 0; i < count; i++) {
+        int w = weights[start + i];
+        if (w > wmax) wmax = w;
+    }
+    if (wmax <= 0) return;
+    for (int i = 0; i < count; i++) {
+        int w = weights[start + i];
+        if (w <= 0) continue;
+        int len = (w * eff_max + wmax / 2) / wmax;
+        if (len > max_w) len = max_w;
+        out_w[i] = len;
+    }
+}
+
+void raven_draw_rapid_osd(tg_ui *ui, const raven_model *m)
+{
+    const uint32_t pill_bg  = 0x780a0d10u;   /* subtle dark translucent backdrop */
+    const uint32_t track_bg = 0x580a0d10u;   /* subtle bar track for bright-sky contrast */
+    const uint32_t fg       = 0xf2ffffffu;   /* monochromatic white */
+    const int cy = 44;
+
+    /* 1. Top left: band + channel + frequency, e.g. "A1 5865" */
+    char name[4], chan_txt[20];
+    raven_channel_name(m, m->band, m->ch, name);
+    snprintf(chan_txt, sizeof chan_txt, "%s %d", name, m->freq);
+    int cw = tg_ui_text_width(ui, TG_FONT_STRONG, chan_txt);
+    int ch_h = lh(ui, TG_FONT_STRONG);
+    int px = 32, pill_h = ch_h + 12, pill_y = cy - pill_h / 2;
+    tg_ui_rect(ui, px, pill_y, cw + 28, pill_h, 10, pill_bg);
+    text_c(ui, TG_FONT_STRONG, px + 14, cy, chan_txt, fg);
+
+    /* 2. Top center: stacked QuadFusion antenna weight bars (4 on G3, 2 on N3),
+     * scaled by overall signal quality so all bars shorten as signal drops. */
+    int bar_w[4], nbars = 4;
+    raven_rapid_bar_lengths(m->fusion_w, m->fusion_lanes, m->signal_pct, RAVEN_RAPID_BAR_MAX_W, bar_w, &nbars);
+
+    const int bar_h = 8;
+    const int bar_gap = 6;
+    const int bar_r = 4;
+    int bar_x = (TG_UI_W - RAVEN_RAPID_BAR_MAX_W) / 2;
+    int stack_h = nbars * bar_h + (nbars - 1) * bar_gap;
+    int bar_y0 = cy - stack_h / 2;
+
+    int pad_x = 16, pad_y = 8;
+    tg_ui_rect(ui, bar_x - pad_x, bar_y0 - pad_y, RAVEN_RAPID_BAR_MAX_W + pad_x * 2, stack_h + pad_y * 2, 10, pill_bg);
+
+    for (int i = 0; i < nbars; i++) {
+        int by = bar_y0 + i * (bar_h + bar_gap);
+        tg_ui_rect(ui, bar_x, by, RAVEN_RAPID_BAR_MAX_W, bar_h, bar_r, track_bg);
+        if (bar_w[i] > 0) {
+            int r = bar_w[i] < bar_h ? bar_w[i] / 2 : bar_r;
+            tg_ui_rect(ui, bar_x, by, bar_w[i], bar_h, r, fg);
+        }
+    }
+}
 
 void raven_draw_novideo(tg_ui *ui, const raven_model *m)
 {

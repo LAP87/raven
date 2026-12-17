@@ -54,7 +54,10 @@ struct view_menu {
     pthread_cond_t cv;
     unsigned req, done;     /* redraw requests (under mu) */
     raven_model snap;       /* what to draw (under mu) */
-    struct vm_scene { int bar, menu, novideo, sel, band, ch, freq, level, dbm, locked, std, fps_feed, fps_out, screen, cur, scan_seq; } want, snap_scene;
+    struct vm_scene {
+        int bar, osd_mode, menu, novideo, sel, band, ch, freq, level, dbm, locked, std;
+        int fps_feed, fps_out, signal_pct, fusion_bar[4], screen, cur, scan_seq;
+    } want, snap_scene;
     int screen;             /* VM_SCR_*: what the open menu shows */
     int scan_sel;           /* scan result row */
     int grid_b, grid_c;     /* channel grid cursor */
@@ -76,16 +79,22 @@ struct view_menu {
     uint64_t last_key_ms, last_refresh_ms;
     int want_exit;
     int want_close;         /* a tune from the grid or scan result: close after this key */
-    uint64_t show_until;             /* top bar Auto: shown until then (and while not locked) */
+    uint64_t show_until;             /* Auto mode: minimum visibility hold timer */
+    int auto_poor;                   /* Auto mode: hysteresis latch for poor signal quality */
+    int fusion_smooth_init;          /* Rapid mode: IIR smoothing state initialized */
+    int fusion_w_q8[4];              /* Rapid mode: Q8 smoothed QuadFusion weights */
     uint64_t last_status_ms;
     char busy_path[256];
 };
 
 enum { VM_SCR_MENU, VM_SCR_SCAN, VM_SCR_GRID, VM_SCR_RX, VM_SCR_DIAG, VM_SCR_ABOUT };
 #define VM_SCAN_POLL_MS    200
-#define VM_AUTO_SHOW_MS 3000
-#define VM_NOVIDEO_MS   1000
-#define VM_SIGNAL_MS    500     /* signal-only changes redraw at most this often */
+#define VM_AUTO_SHOW_MS    4000    /* Auto mode: minimum visibility duration (ms) */
+#define VM_AUTO_POOR_ENTER 45      /* Auto mode: show when signal_pct <= this */
+#define VM_AUTO_POOR_EXIT  58      /* Auto mode: hide (after hold) when signal_pct >= this */
+#define VM_NOVIDEO_MS      1000
+#define VM_SIGNAL_MS       500     /* Classic/Auto signal-only changes redraw at most this often */
+#define VM_RAPID_MS        250     /* Rapid OSD overlay rebuilds at most 4 Hz (telemetry stays 10 Hz) */
 
 static uint64_t vm_ms(void)
 {
@@ -142,7 +151,45 @@ static void vm_load_scan(struct view_menu *vm)
 static __attribute__((unused)) void vm_lock_changed(struct view_menu *vm, uint64_t now)
 {
     vm->show_until = now + VM_AUTO_SHOW_MS;
-    if (!vm->m.locked) vm->nolock_since = now;
+    if (!vm->m.locked) {
+        vm->nolock_since = now;
+        vm->auto_poor = 0;
+    }
+}
+
+static __attribute__((unused)) void vm_auto_update(struct view_menu *vm, uint64_t now)
+{
+    if (!vm->m.locked) {
+        vm->auto_poor = 0;
+        return;
+    }
+    if (vm->m.signal_pct <= VM_AUTO_POOR_ENTER) {
+        vm->auto_poor = 1;
+    } else if (vm->auto_poor && vm->m.signal_pct >= VM_AUTO_POOR_EXIT) {
+        vm->auto_poor = 0;
+        vm->show_until = now + VM_AUTO_SHOW_MS;
+    }
+}
+
+static int vm_osd_step(int cur, int dir)
+{
+    static const int order[4] = {
+        RAVEN_TOPBAR_CLASSIC, RAVEN_TOPBAR_RAPID, RAVEN_TOPBAR_AUTO, RAVEN_TOPBAR_OFF
+    };
+    int idx = 0;
+    for (int i = 0; i < 4; i++) {
+        if (order[i] == cur) { idx = i; break; }
+    }
+    return order[(idx + dir + 4) % 4];
+}
+
+static int vm_dbm_to_pct(int dbm, int locked)
+{
+    if (!locked) return 0;
+    int pct = (dbm + 95) * 100 / 50;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    return pct;
 }
 
 static void vm_load_status(struct view_menu *vm)
@@ -154,7 +201,9 @@ static void vm_load_status(struct view_menu *vm)
     int std = rk_kv_int(buf, "standard", 0);
     vm->m.dbm = dbm;
     vm->m.locked = locked;
+    vm->m.signal_pct = vm_dbm_to_pct(dbm, locked);
     vm->m.std = std == 2 ? RAVEN_STD_PAL : std == 1 ? RAVEN_STD_NTSC : RAVEN_STD_NONE;
+    vm_auto_update(vm, vm_ms());
 }
 
 static void vm_sync_conf(struct view_menu *vm)
@@ -445,6 +494,8 @@ static void vm_load_diag(struct view_menu *vm)
     d->shown = rk_kv_int(buf, "st_video0", 0);
     d->blocks = rk_kv_int(buf, "st_blocks", 0);
     d->gain_db = rk_kv_int(buf, "gain_db", 0);
+    const char *fgm = rk_kv_find(buf, "fast_gain");
+    if (fgm && !strncmp(fgm, "active", 6)) d->gain_db = rk_kv_int(buf, "fast_gain_db", d->gain_db);
     const char *gm = rk_kv_find(buf, "gain_mode");
     d->gain_auto = gm && !strncmp(gm, "auto", 4);
     d->demod_pct = rk_kv_int(buf, "st_demod_pct", 0);
@@ -482,8 +533,9 @@ static void vm_rx_change(struct view_menu *vm, int dir)
     char cmd[64];
     switch (vm->rx_sel) {
     case RAVEN_RX_LATENCY:
-        vm->m.beam = !vm->m.beam;
-        vm->conf.low_latency = vm->m.beam;   /* kept in analog.conf for the next start */
+        (void)dir;
+        vm->conf.low_latency = (vm->conf.low_latency == 2) ? 1 : 2;
+        vm->m.beam = vm->conf.low_latency;   /* 1 genlock, 2 beam racing */
         break;
     case RAVEN_RX_ASPECT:
         vm->m.aspect = vm->conf.aspect = (vm->conf.aspect + 3 + dir) % 3;
@@ -588,12 +640,14 @@ static void vm_key(struct view_menu *vm, enum vm_key k)
         int dir = k == VM_RIGHT ? 1 : -1;
         if (vm->sel == RAVEN_ROW_CHANNEL) vm_step_channel(vm, dir);
         else if (vm->sel == RAVEN_ROW_BAND) vm_step_band(vm, dir);
-        else if (vm->sel == RAVEN_ROW_TOPBAR) vm_set_topbar(vm, (vm->m.topbar + dir + 3) % 3);
+        else if (vm->sel == RAVEN_ROW_TOPBAR) vm_set_topbar(vm, vm_osd_step(vm->m.topbar, dir));
         break;
     }
     case VM_OK:
         if (vm->sel == RAVEN_ROW_SCAN) {
             vm_scan_start(vm);
+        } else if (vm->sel == RAVEN_ROW_TOPBAR) {
+            vm_set_topbar(vm, vm_osd_step(vm->m.topbar, 1));
         } else if (vm->sel == RAVEN_ROW_RECEIVER) {
             vm->screen = VM_SCR_RX;
             vm->rx_sel = RAVEN_RX_STD;
@@ -624,7 +678,14 @@ static void vm_brain_init(struct view_menu *vm, unsigned disabled)
     vm->key_fd[0] = vm->key_fd[1] = -1;
     vm_sync_conf(vm);
     vm->m.dbm = -115;
-    vm->nolock_since = vm_ms();
+    uint64_t now = vm_ms();
+    vm->nolock_since = now;
+    vm->show_until = now + VM_AUTO_SHOW_MS;   /* Auto mode: show briefly on entering analog */
+#ifdef RK_N3
+    vm->m.fusion_lanes = 2;
+#else
+    vm->m.fusion_lanes = 4;
+#endif
     vm->m.nbands = RK_NUM_BANDS;
     vm->m.band_letters = RK_BAND_LETTERS;
     vm->m.band_freq = RK_BAND_FREQ;

@@ -467,6 +467,10 @@ RK_COLD static uint32_t search_hold(uint32_t settle)
 }
 
 #include "rk_fast_gain.h"
+#include "rk_smart_gain.h"
+#ifndef RK_SMARTGAIN_ENABLE
+#define RK_SMARTGAIN_ENABLE 1
+#endif
 /* ---- Fast gain: the hook follows the signal level itself (rk_fast_gain.h) ----
  * Port of upstream tinkerglass-org/tinkerglass mods/analog/hook/hook.c (PR #125, 8ec048e; SPDX
  * MIT, Copyright (c) 2026 LAP87 and contributors; NOTICE), same firmware (G3 01.00.1600). The two radio chips hang on
@@ -498,16 +502,20 @@ RK_COLD static uint32_t search_hold(uint32_t settle)
 #define L1C_GAIN_WORD(i) (RK_GAIN_WORD + 4u * (i))
 #define L1C_GAIN_TABLE   RK_GAIN_TABLE_PTR   /* the band's table in shared memory, a word a step */
 #define FG_DB0           45             /* the highest step's gain in dB, with the external amplifier */
-#define FG_DB_MAX        36             /* more only amplifies noise */
+#define FG_DB_MAX        44             /* allow full weak-signal gain above 8-bit quantization noise */
 #define FG_GAIN_ZERO     64             /* reported: gain dB + this, 7 bits */
 
 static struct {
+#if RK_SMARTGAIN_ENABLE
+    struct rk_smartgain g;
+#else
     struct rk_fastgain g;
+#endif
     uint32_t on, failed;        /* failed: a bus did not answer; off until the next fresh stream */
     uint32_t word[4];           /* L1C_GAIN_WORD at the start: another value means another window */
     uint8_t  table[RK_FG_STEPS], at[4];
     int32_t  db;                /* the window's gain */
-    int32_t  in;                /* the gain of the samples being read */
+    int32_t  in;                /* the confirmed applied gain of the samples being read */
     int32_t  left;              /* input samples still in the ring from before the last change */
 } g_fg;
 
@@ -522,19 +530,33 @@ static int rf_write(uint32_t i, uint32_t word)
     return 0;
 }
 
-/* All four to g_fg.g.d steps down. The chip's page 0 first, as in the L1 core's own lists. */
-RK_COLD static void rf_gain_set(void)
+/* All four to g_fg.g.d steps down. The chip's page 0 first, as in the L1 core's own lists.
+ * Returns 1 when every RFIC bus write acknowledged, 0 on timeout (disables fast gain cleanly). */
+RK_COLD static int rf_gain_set(void)
 {
     uint32_t ok = 1u;
     for (uint32_t i = 0; i < RK_GAIN_CHAINS; i++) {
         if (!(i & 1u)) ok &= (uint32_t)rf_write(i, 0x7c00u);
         ok &= (uint32_t)rf_write(i, RF_GAIN_REG(i) | g_fg.table[(int32_t)g_fg.at[i] + g_fg.g.d]);
     }
-    if (!ok) { g_fg.failed = 1u; g_fg.on = 0u; }
+    if (!ok) { g_fg.failed = 1u; g_fg.on = 0u; return 0; }
+    return 1;
+}
+
+/* Compute how many DMA samples currently sit unread in the IQ ring after a gain write. */
+static inline uint32_t fg_ring_behind(uint32_t base, uint32_t ring_base, uint32_t ring_len,
+                                      uint32_t rd_byte, uint32_t sb)
+{
+    uint32_t wr = REG32(base + 0x5cu) - ring_base;
+    if (wr >= ring_len) return ring_len / (sb * 4u);
+    uint32_t behind = (wr >= rd_byte) ? (wr - rd_byte) : (wr + ring_len - rd_byte);
+    uint32_t max_behind = ring_len / 2u;
+    if (behind > max_behind) behind = max_behind;
+    return behind / sb + 128u;
 }
 
 /* At each request: is the window one this can work in, and still the one it began with? */
-RK_COLD static void fg_look(uint32_t ring_n)
+RK_COLD static void fg_look(uint32_t settle_samples)
 {
     if (RK_SEARCH_BR == 0u || RK_GAIN_CHAINS == 0u) { g_fg.on = 0u; return; }
     uint32_t w[4], same = 1u, ok = REG32(RK_SEARCH_BR) == RK_SEARCH_HOLD;
@@ -543,6 +565,7 @@ RK_COLD static void fg_look(uint32_t ring_n)
         same &= w[i] == g_fg.word[i];
         ok &= (w[i] >> 6) & 1u & (((w[i] ^ w[0]) & 0x1f80u) == 0u);
     }
+    if (!same) g_fg.failed = 0u;  /* new window: allow fast-gain recovery after a transient bus timeout */
     if (g_fg.failed || (g_fg.on && same && ok)) return;
     g_fg.on = 0u;
     const uint32_t t = REG32(L1C_GAIN_TABLE);
@@ -560,11 +583,15 @@ RK_COLD static void fg_look(uint32_t ring_n)
     }
     g_fg.db = FG_DB0 - RK_FG_STEP_DB * (int32_t)((w[0] >> 7) & 63u);
     const int32_t up = (FG_DB_MAX - g_fg.db) / RK_FG_STEP_DB;
+#if RK_SMARTGAIN_ENABLE
+    rk_smartgain_init(&g_fg.g, -(up < hi ? up : hi), (int32_t)RK_FG_STEPS - 1 - lo);
+#else
     rk_fastgain_init(&g_fg.g, -(up < hi ? up : hi), (int32_t)RK_FG_STEPS - 1 - lo);
+#endif
     g_fg.in = g_fg.db;
-    g_fg.left = (int32_t)ring_n;    /* whatever is in the ring already */
+    g_fg.left = (int32_t)settle_samples;    /* only unread ring samples, never whole ring_n (17 ms) */
     g_fg.on = 1u;
-    rf_gain_set();              /* an earlier stream may have left the window at another gain */
+    (void)rf_gain_set();            /* an earlier stream may have left the window at another gain */
 }
 
 /* A block of n input samples at level code lv was read up to byte rd_byte of the ring. Returns
@@ -572,18 +599,24 @@ RK_COLD static void fg_look(uint32_t ring_n)
  * bits 0-6 the samples' gain in dB + FG_GAIN_ZERO. */
 __attribute__((noinline))
 static uint32_t fg_block(uint32_t base, uint32_t ring_base, uint32_t ring_len, uint32_t rd_byte,
-                         uint32_t sb, uint32_t lv, uint32_t n)
+                         uint32_t sb, uint32_t lv, uint32_t n, uint32_t clip_cnt, uint32_t peak_mag)
 {
     if (!g_fg.on) return 0u;
     const uint32_t report = 0x80u | (uint32_t)((g_fg.in + FG_GAIN_ZERO) & 0x7f);
     if (g_fg.left > 0) { g_fg.left -= (int32_t)n; return report; }
     g_fg.in = g_fg.db - RK_FG_STEP_DB * g_fg.g.d;
-    if (rk_fastgain_block(&g_fg.g, n, lv) != 0) {
-        rf_gain_set();
+#if RK_SMARTGAIN_ENABLE
+    const int32_t step = rk_smartgain_block_ex(&g_fg.g, n, lv, clip_cnt, peak_mag);
+#else
+    const int32_t step = rk_fastgain_block_ex(&g_fg.g, n, lv, clip_cnt, peak_mag);
+#endif
+    if (step != 0) {
+        if (!rf_gain_set()) {
+            g_fg.g.d -= step;       /* bus write failed: do not infer applied gain */
+            return 0u;
+        }
         /* the samples between the read and the write pointer were taken at the old gain */
-        uint32_t wr = REG32(base + 0x5cu) - ring_base;
-        uint32_t behind = wr >= ring_len ? ring_len : (wr >= rd_byte ? wr - rd_byte : wr + ring_len - rd_byte);
-        g_fg.left = (int32_t)(behind / sb) + 1024;
+        g_fg.left = (int32_t)fg_ring_behind(base, ring_base, ring_len, rd_byte, sb);
     }
     return 0x80u | (uint32_t)((g_fg.in + FG_GAIN_ZERO) & 0x7f);
 }
@@ -1118,7 +1151,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
                               uint32_t decim, int continuous)
 {
     const uint32_t requested_modes = decim & (RK_FM_ASYNC_USB_FLAG | RK_FM_DMA_HALVES_FLAG | RK_FM_BENCH_FLAG |
-                                              RK_FM_IQ8X4_FLAG | RK_FM_SHORT_BLOCK_FLAG);
+                                              RK_FM_IQ8X4_FLAG | RK_FM_SHORT_BLOCK_FLAG | RK_FM_TINY_BLOCK_FLAG);
     /* one gain for all four receivers, as upstream tinkerglass does for IQ8X4 (hook.c fg_frame) */
     const uint32_t fast = (decim & RK_FM_FAST_GAIN_FLAG) != 0;
     if (ant_sel != 3u || fmt != RK_FMT_FM_S8 || !(decim & RK_FM_IQ8X4_FLAG) || !cfg_ok()) {
@@ -1231,7 +1264,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
 
     if (fast) {
         if (!resume) g_fg.on = g_fg.failed = 0u;
-        fg_look(ring_n);
+        fg_look(fg_ring_behind(base, ring_base, ring_len, rd_pos * sb, sb));
     } else {
         g_fg.on = 0u;
     }
@@ -1331,14 +1364,20 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
             rd_pos = pos;
             blk_in_done += want;
         }
-        /* the block's last chunk: its FM and level before the block goes out */
+        /* the block's last chunk: its FM, level and packed QuadFusion weights before the block goes out */
         if (!rk_cp_drain(&pw)) goto dma_failed;
         {
             uint32_t lp = rk_log2q3(pw), ln = rk_log2q3(nin / 4u);
             uint32_t lv = lp > ln ? lp - ln : 0u;
             h->info |= (lv > 255u ? 255u : lv) << 16;
-            if (fast) h->cvr = (h->cvr & 0x00ffffffu) |
-                               fg_block(base, ring_base, ring_len, rd_pos * sb, sb, lv, nin) << 24;
+            RK_CP_INV((uintptr_t)(RK_CP_DIAG + RK_CP_D_WEIGHTS * 4u), 8u);
+            h->tick = *(const volatile uint32_t *)(uintptr_t)(RK_CP_DIAG + RK_CP_D_WEIGHTS * 4u);
+            uint32_t clip_w = *(const volatile uint32_t *)(uintptr_t)(RK_CP_DIAG + RK_CP_D_CLIP * 4u);
+            uint32_t clip_cnt = clip_w >> 16, peak_mag = clip_w & 0xffffu;
+            uint32_t clip_byte = clip_cnt > 255u ? 255u : clip_cnt;
+            uint32_t fg_byte = fast ? fg_block(base, ring_base, ring_len, rd_pos * sb, sb, lv, nin,
+                                               clip_cnt, peak_mag) : 0u;
+            h->cvr = (h->cvr & 0x0000ffffu) | (clip_byte << 16) | (fg_byte << 24);
         }
 
         uint32_t tcl0 = rk_dwt_cycles();
@@ -1507,7 +1546,7 @@ RK_COLD static void rk_sdr_task(void *arg)
              * G3-only (the N3 gain table is not mapped and its stock bw is already 20 MHz). */
             if (g_cfg.layout == LAYOUT_G3 || g_cfg.layout == LAYOUT_N3)
                 info[2] |= (RK_FM_CAP_QUAD | RK_FM_CAP_CACHE | RK_FM_CAP_CP_FUSION |
-                            RK_FM_CAP_SHORT_BLOCK) << 8;
+                            RK_FM_CAP_SHORT_BLOCK | RK_FM_CAP_TINY_BLOCK) << 8;
             /* the profile's search-hold site is present and guarded by its stock word */
             if (RK_SEARCH_BR != 0u) info[2] |= RK_FM_CAP_SEARCH_HOLD << 8;
             /* fast gain needs the held window and the profile's gain words + table */

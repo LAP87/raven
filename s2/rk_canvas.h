@@ -11,8 +11,8 @@
 #define RK_CANVAS_HEIGHT 360u
 #define RK_CANVAS_MAGIC 0x5244534fu
 #define RK_NV12_MAGIC 0x3231564eu
-/* decoder working field + ready field + published front + an older field the viewer still pins */
-#define RK_CANVAS_SLOTS 4u
+/* decoder working field + prev hold + published front + whole-field pin + beam zero-copy pin */
+#define RK_CANVAS_SLOTS RK_BEAM_CANVAS_SLOTS
 #define RK_CANVAS_FIELD_TAG 0x31444c46u /* FLD1 */
 #define RK_CANVAS_FIELD_SEQ 0u
 #define RK_CANVAS_FIELD_META 1u
@@ -56,6 +56,31 @@ static inline unsigned rk_canvas_valid_height(unsigned height)
 static inline unsigned rk_scale_row_start(unsigned row, unsigned source_height, unsigned dest_height)
 {
     return (row * dest_height + source_height - 1u) / source_height;
+}
+
+/* Highest destination row whose 4-tap bicubic vertical support lies strictly within
+ * [0, avail_rows), clamping only at the true image boundary when avail_rows >= source_height. */
+static inline unsigned rk_scale_ready_bottom(unsigned avail_rows, unsigned source_height,
+                                             unsigned dest_height, int vshift)
+{
+    if (!avail_rows || !source_height || !dest_height) return 0u;
+    if (avail_rows >= source_height) return dest_height;
+    const int shift = vshift < -3 ? -3 : vshift > 3 ? 3 : vshift;
+    unsigned bot = rk_scale_row_start(avail_rows, source_height, dest_height);
+    if (bot > dest_height) bot = dest_height;
+    while (bot > 0u) {
+        unsigned y = bot - 1u;
+        int q = (int)(((2u * y + 1u) * source_height * 2u + dest_height / 2u) / dest_height) - 2 - shift;
+        if (q < 0) q = 0;
+        if (q > (int)(source_height - 1u) * 4) q = (int)(source_height - 1u) * 4;
+        unsigned a = (unsigned)q / 4u;
+        /* Monotonic 4-tap support bound: guarantees every row <= y needs no source row >= avail_rows. */
+        unsigned need = a + 2u;
+        if (need >= source_height) need = source_height - 1u;
+        if (need < avail_rows) break;
+        bot--;
+    }
+    return bot;
 }
 
 struct rk_canvas_header {
@@ -175,9 +200,11 @@ static inline uint32_t rk_canvas_writable(const struct rk_canvas_shared *shared)
 }
 
 /* With independent decode and overlay producers, a slot is also reserved before
- * writing. Recheck the front and pin after winning the reservation. While held,
- * no other producer can publish that slot and create a new reader pin. */
-static inline unsigned rk_canvas_reserve(const struct rk_canvas_shared *shared, uint32_t *reserved)
+ * writing. Recheck front, whole-field pin, and zero-copy beam pin after winning the
+ * reservation. Uses Dekker SEQ_CST ordering against video0_beam.h (which stores
+ * beam.reader_slot then loads beam.slot_gen[i]): we bump beam.slot_gen[i] BEFORE
+ * re-checking beam.reader_slot so neither side can miss the other's update. */
+static inline unsigned rk_canvas_reserve(struct rk_canvas_shared *shared, uint32_t *reserved)
 {
     for (unsigned i = 0; i < RK_CANVAS_SLOTS; i++) {
         unsigned slot = i + 1u;
@@ -187,7 +214,13 @@ static inline unsigned rk_canvas_reserve(const struct rk_canvas_shared *shared, 
             continue;
         unsigned front = __atomic_load_n(&shared->front, __ATOMIC_SEQ_CST);
         unsigned reader = __atomic_load_n(&shared->reader, __ATOMIC_SEQ_CST);
-        if (slot != front && slot != reader) return slot;
+        unsigned beam_reader = __atomic_load_n(&shared->beam.reader_slot, __ATOMIC_SEQ_CST);
+        if (slot != front && slot != reader && slot != beam_reader) {
+            /* Publish a fresh generation BEFORE re-checking beam.reader_slot (Dekker fence). */
+            __atomic_fetch_add(&shared->beam.slot_gen[i], 1u, __ATOMIC_SEQ_CST);
+            beam_reader = __atomic_load_n(&shared->beam.reader_slot, __ATOMIC_SEQ_CST);
+            if (slot != beam_reader) return slot;
+        }
         __atomic_store_n(&reserved[i], 0u, __ATOMIC_SEQ_CST);
     }
     return 0u;
@@ -216,6 +249,64 @@ static inline void rk_canvas_drop_hold(uint32_t *reserved, unsigned slot)
 static inline void rk_canvas_publish(struct rk_canvas_shared *shared, uint32_t slot)
 {
     __atomic_store_n(&shared->front, slot, __ATOMIC_SEQ_CST);
+}
+
+/* Live video fields (MODE_ANALOG with valid field seq) require tight freshness;
+ * intentional no-signal / scanning placeholders keep the longer hold budget. */
+static inline int rk_canvas_hdr_fresh(const struct rk_canvas_header *hdr, uint64_t now_ms,
+                                      uint64_t live_max_ms, uint64_t hold_max_ms)
+{
+    if (!hdr || now_ms < hdr->published_ms) return 0;
+    uint32_t field = (hdr->reserved[RK_CANVAS_FIELD_META] == RK_CANVAS_FIELD_TAG)
+                         ? hdr->reserved[RK_CANVAS_FIELD_SEQ] : 0u;
+    uint64_t limit = (field != 0u && hdr->mode == 1u) ? live_max_ms : hold_max_ms;
+    return (now_ms - hdr->published_ms) <= limit;
+}
+
+/* Monotonic source publication gate for multi-writer canvas producers (direct field_done
+ * vs main-thread render_canvas/scan_keepalive). Prevents older fields, stale epochs, or
+ * obsolete blank/placeholder frames from overwriting newer live fields. */
+struct rk_canvas_pub_state {
+    uint32_t lock;
+    uint32_t epoch;
+    uint32_t seq;
+    uint32_t have_live;
+};
+
+static inline int rk_canvas_seq_newer(uint32_t seq, uint32_t cur_seq)
+{
+    return seq != 0u && (int32_t)(seq - cur_seq) > 0;
+}
+
+static inline int rk_canvas_can_publish(const struct rk_canvas_pub_state *pub,
+                                        uint32_t epoch, uint32_t seq,
+                                        int expected_seq_valid, uint32_t expected_seq)
+{
+    if (epoch < pub->epoch) return 0;
+    if (epoch > pub->epoch) return 1;
+    if (seq == 0u) {
+        if (!pub->have_live) return 1;
+        return expected_seq_valid && expected_seq == pub->seq;
+    }
+    if (!pub->have_live) return 1;
+    return rk_canvas_seq_newer(seq, pub->seq);
+}
+
+static inline void rk_canvas_pub_commit(struct rk_canvas_pub_state *pub,
+                                        uint32_t epoch, uint32_t seq)
+{
+    if (epoch != pub->epoch) {
+        pub->epoch = epoch;
+        pub->have_live = 0u;
+        pub->seq = 0u;
+    }
+    if (seq != 0u) {
+        pub->seq = seq;
+        pub->have_live = 1u;
+    } else {
+        pub->have_live = 0u;
+        pub->seq = 0u;
+    }
 }
 
 static inline void rk_canvas_unpin(struct rk_canvas_shared *shared)

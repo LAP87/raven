@@ -36,7 +36,13 @@
 #define RV_WARN       0xffffb020u
 #define RV_CELL       0xff1b2027u
 
-enum raven_topbar { RAVEN_TOPBAR_OFF, RAVEN_TOPBAR_AUTO, RAVEN_TOPBAR_ON };
+enum raven_topbar {
+    RAVEN_TOPBAR_OFF = 0,
+    RAVEN_TOPBAR_AUTO = 1,
+    RAVEN_TOPBAR_ON = 2,
+    RAVEN_TOPBAR_CLASSIC = 2,
+    RAVEN_TOPBAR_RAPID = 3
+};
 enum raven_std { RAVEN_STD_NONE, RAVEN_STD_NTSC, RAVEN_STD_PAL };
 
 #define RAVEN_SCAN_MAX 64
@@ -52,6 +58,10 @@ typedef struct {
     int band, ch, freq, dbm, locked, std, rec;
     /* frames per second: fields in from the receiver, frames on the panel (0 = no reading) */
     int fps_feed, fps_out;
+    /* Rapid OSD telemetry: independent signal quality (0..100%) and QuadFusion antenna weights */
+    int signal_pct;
+    int fusion_lanes;                         /* active chains: 4 on G3, 2 on N3 (RXDFE2/3) */
+    int fusion_w[4];                          /* smoothed fusion weights 0..255 in fixed chain order */
     /* settings (analog.conf) */
     int aspect, topbar, scan_all, std_setting; /* std_setting 0 auto */
     int beam, beam_state;                     /* session only, see raven_beam_state */
@@ -77,6 +87,8 @@ typedef struct {
     int req_err, drops, shed, uptime_s, std, s2_usb;
     char demod[16];
     int workers, worker_pct[4];                     /* per decode worker, 100 = one core full */
+    char beam_info[48];
+    int beam_ok;
 } raven_diag;
 
 enum raven_row {
@@ -100,11 +112,18 @@ const char *raven_band_name(char letter);
 /* Clear the canvas to transparent (nothing over the video). */
 void raven_clear(tg_ui *ui);
 
+/* Rapid OSD bar geometry and normalization (fixed antenna order, normalized to max weight
+ * and scaled by overall signal quality so bar length shows both fusion share and signal). */
+#define RAVEN_RAPID_BAR_MAX_W 240
+void raven_rapid_bar_lengths(const int weights[4], int lanes, int signal_pct, int max_w, int out_w[4], int *out_count);
+
 /* Screens. Each draws on top of what is on the canvas; call raven_clear first for a frame. */
 void raven_draw_topbar(tg_ui *ui, const raven_model *m);
+void raven_draw_rapid_osd(tg_ui *ui, const raven_model *m);
 void raven_draw_menu(tg_ui *ui, const raven_model *m, int sel);
 void raven_menu_rows(int *top, int *bottom);              /* canvas rows the menu card covers */
 void raven_topbar_rows(int *top, int *bottom);
+void raven_rapid_osd_rows(int *top, int *bottom);
 void raven_novideo_rows(int *top, int *bottom);
 void raven_scan_rows(int *top, int *bottom);
 void raven_grid_rows(const raven_model *m, int *top, int *bottom);

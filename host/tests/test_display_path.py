@@ -339,11 +339,11 @@ int main(void)
         } else {
             assert(b.failed && !b.pacer.phase_aligned);
         }
-        assert(restored == test + 1 && !ring.enabled);
+        assert(restored == test && !ring.enabled);
         if (b.clock_fd >= 0) close(b.clock_fd);
         close(fds[1]);
     }
-    /* A live clock with no usable stripes must also release panel timing. */
+    /* A live clock with no usable stripes must release panel timing without permanently killing beam racing. */
     int stuck[2];
     assert(pipe2(stuck, O_NONBLOCK) == 0);
     V0.timing_modified = 1;
@@ -353,7 +353,32 @@ int main(void)
     };
     ring.enabled = 1;
     v0_beam_update(&stalled, &ring, 240);
-    assert(stalled.failed && !ring.enabled && restored == 5);
+    assert(!stalled.failed && !ring.enabled && restored == 4);
+    assert(stalled.cooldown_until > v0_now_us());
+
+    /* Holdover: unlocked panel (!field_ns) or active cooldown must NOT send CMD_RATE blinks. */
+    V0.timing_ready = 1;
+    int cmd_fds[2];
+    assert(pipe2(cmd_fds, O_NONBLOCK) == 0);
+    stalled.cmd_fd = cmd_fds[1];
+    stalled.panel_sync_allowed = 1;
+    stalled.clock.period_us = 10000u; /* stock 100 Hz */
+    ring.field_ns = 0u;
+    v0_beam_update(&stalled, &ring, 240);
+    assert(!stalled.pending_op && !ring.panel_syncs);
+    ring.field_ns = 16683333u; /* signal returns, still in cooldown */
+    v0_beam_update(&stalled, &ring, 240);
+    assert(!stalled.pending_op && !ring.panel_syncs);
+    stalled.cooldown_until = 0u;
+    close(cmd_fds[0]);
+    close(cmd_fds[1]);
+    stalled.cmd_fd = -1;
+
+    /* Fallback whole-field mode must also auto-retry after RK_BEAM_FALLBACK_RETRY_US. */
+    stalled.pacer.fallback_whole = 1;
+    stalled.fallback_since = v0_now_us() - RK_BEAM_FALLBACK_RETRY_US - 1000u;
+    v0_beam_update(&stalled, &ring, 240);
+    assert(!stalled.failed && !stalled.pacer.fallback_whole && stalled.fallback_since == 0);
     close(stuck[1]);
     return 0;
 }

@@ -544,23 +544,56 @@ static int g_beam_enabled;
 static int g_canvas_viewer;   /* the shared canvas came from analog_view (--canvas-fd) */
 static u32 g_gateb_cfg;        /* <ipc>/gateb: 1 = arm gate B after a tune (stop the RX steal) */
 
-/* Reserve space for legacy firmware. Each URB requests one negotiated FM block. */
+/* Reserve space for legacy firmware. Each URB requests one negotiated FM block directly
+ * into a slot from the unified 80-slot USB + FM ring pool (32 USB URBs + 48 FM-ring slots =
+ * same 2.5 MB RAM as separate buffers, zero-copy when a full block lands in one URB). */
 #define CAP_CHUNK  RK_FM_BLOCK_MAX
 #define CAP_URBS   32u
 #define SB_BYTES   RK_FM_BLOCK_MAX
+#define SB_N       48u                    /* ~51 ms at 16 KiB, ~102 ms at 32 KiB */
+#define SB_POOL    (CAP_URBS + SB_N)      /* 80 shared slots: 32 in USB + up to 48 in FM ring */
 static u32 g_stream_modes;
 static inline u32 ld_acq(const u32 *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
-static int g_short_blocks = 1;
+static int g_short_blocks = 2; /* 2 = 8 KiB (~0.53 ms), 1 = 16 KiB (~1.07 ms), 0 = 32 KiB */
 #define SB_HDR     32u
 #define SB_MAGIC   0x31424b52u   /* RKB1 */
 static struct usbdevfs_urb g_urb[CAP_URBS];
-static u8  g_bounce[CAP_URBS][CAP_CHUNK];
+static u8  g_urb_slot[CAP_URBS];          /* pool slot currently owned by each USB URB */
+static u8  g_free_stack[SB_POOL];         /* reader-thread-only free slot stack */
+static u32 g_free_n;
+static u32 g_reclaimed;                   /* mirrors g_sr as reader reclaims released FM-ring slots */
+static int g_pool_inited;
+static u8  g_sring[SB_POOL][SB_BYTES] __attribute__((aligned(8)));
+static u8  g_sring_idx[SB_N];             /* pool slot index for each FM-ring entry */
+static u32 g_sreq[SB_N];
+static u64 g_sring_rx_us[SB_N];
+static u8  g_sscratch[SB_BYTES] __attribute__((aligned(8)));
+static u32 g_sw, g_sr;
 static u64 g_usb_copy_bytes;
 static u32 g_cap_inflight;   /* URBs on the wire (shared by cap_submit / cap_reap_one) */
 static struct usbdevfs_urb g_cap_out;
 static struct odji_req g_cap_request;
 static int g_cap_out_busy;
 static u32 g_usb_windows, g_usb_prefetches; /* written only by the reader thread */
+
+static void cap_pool_init(void)
+{
+    if (g_pool_inited) return;
+    for (u32 i = 0; i < CAP_URBS; i++) g_urb_slot[i] = (u8)i;
+    g_free_n = 0u;
+    for (u32 i = CAP_URBS; i < SB_POOL; i++) g_free_stack[g_free_n++] = (u8)i;
+    g_reclaimed = ld_acq(&g_sr);
+    g_pool_inited = 1;
+}
+
+static void cap_reclaim(void)
+{
+    u32 sr = ld_acq(&g_sr);
+    while (g_reclaimed != sr) {
+        g_free_stack[g_free_n++] = g_sring_idx[g_reclaimed % SB_N];
+        g_reclaimed++;
+    }
+}
 
 static void cap_log(const char *what, s64 v)
 {
@@ -579,7 +612,7 @@ static int cap_submit(u32 i)
     memset(u, 0, sizeof(*u));
     u->type = USBDEVFS_URB_TYPE_BULK;
     u->endpoint = (u8)EP_IN;
-    u->buffer = g_bounce[i];
+    u->buffer = g_sring[g_urb_slot[i]];
     u->buffer_length = (s32)rk_fm_block_bytes(ld_acq(&g_stream_modes));
     s64 r = sys_ioctl(g_usb, USBDEVFS_SUBMITURB, u);
     if (r < 0) { cap_log("submit errno", r); return -1; }
@@ -621,7 +654,6 @@ static void cap_cancel_all(void)
     g_cap_out_busy = 0;
 }
 
-#define SB_N          48u                    /* ~51 ms at 16 KiB, ~102 ms at 32 KiB */
 #define SB_DEFAULT_BLOCKS 64u                 /* ~68 ms at 16 KiB, one request queued ahead */
 static u32 g_usb_window_blocks = SB_DEFAULT_BLOCKS;
 static u64 g_usb_last_block_us;
@@ -635,13 +667,24 @@ static struct {
  * <ipc>/backlog_skip = 2..40 blocks sets it for A/B tests (6 tried 2026-12-13). */
 #define SB_SKIP_DEFAULT 24u                  /* ~26 ms at 16 KiB */
 #define SB_KEEP_DEFAULT 8u                   /* ~8.5 ms */
+#define SB_SKIP_US_DEFAULT 12000u            /* coherent source-age budget before overload skip (~23 @ 8 KiB, ~12 @ 16 KiB) */
+#define SB_KEEP_US_DEFAULT  4500u            /* retained window after an overload skip (~9 @ 8 KiB, ~5 @ 16 KiB) */
+#define SB_SHED_US_DEFAULT  8500u            /* unread input budget before shedding next field (~16 @ 8 KiB, ~8 @ 16 KiB) */
 static u32 g_sb_skip = SB_SKIP_DEFAULT, g_sb_keep = SB_KEEP_DEFAULT;
+static u32 g_sb_skip_us = SB_SKIP_US_DEFAULT, g_sb_keep_us = SB_KEEP_US_DEFAULT;
+static u32 g_sb_shed_us = SB_SHED_US_DEFAULT;
+static int g_sb_skip_override;
 /* Queue delay on the goggles: how long a block waited in g_sring before the sync stage took it,
  * and how many blocks were waiting then. Max and sum per status second (demod thread writes,
  * write_status swaps them to 0). */
 static u32 g_q_age_max_us, g_q_blocks_max, g_q_age_n;
 static u64 g_q_age_sum_us;
 static u64 g_q_total_n, g_q_total_sum_us, g_q_total_max_us;   /* since start, for bench.status */
+/* Bounded per-stage latency histograms (250 us bins, swapped to 0 each status second):
+ * separates USB input queue age from CVBS decode backlog and demod iteration cost. */
+static u32 g_q_age_hist[RK_STAGE_HIST_BINS];
+static u32 g_dec_backlog_hist[RK_STAGE_HIST_BINS];
+static u32 g_demod_it_hist[RK_STAGE_HIST_BINS];
 /* Why the decoder skips (per status second, swapped to 0 by write_status):
  * skip events, how many of them came after a burst (the waiting blocks arrived within half
  * their real-time span), the longest arrival span of a skipped run; decoder iterations over
@@ -652,11 +695,6 @@ static void max_u32(u32 *v, u64 x) { if (x > 0xffffffffu) x = 0xffffffffu;
     if ((u32)x > __atomic_load_n(v, __ATOMIC_RELAXED)) __atomic_store_n(v, (u32)x, __ATOMIC_RELAXED); }
 #define SB_SHED       16u                    /* ~17 ms backlog before shedding a field */
 
-static u8  g_sring[SB_N][SB_BYTES] __attribute__((aligned(8)));
-static u32 g_sreq[SB_N];
-static u64 g_sring_rx_us[SB_N];
-static u8  g_sscratch[SB_BYTES] __attribute__((aligned(8)));
-static u32 g_sw, g_sr;
 static int g_stream_want;
 static int g_reader_busy;
 static int g_stream_ok = 1;
@@ -695,7 +733,7 @@ static int g_fast_gain_cfg = 1;
 static int g_fast_gain_cap;           /* the hook has RK_FM_CAP_FAST_GAIN */
 static int g_search_hold_cap;         /* the hook has RK_FM_CAP_SEARCH_HOLD (profile site) */
 static int g_fg_active, g_fg_db;      /* from the last block (reader thread) */
-static u32 g_fg_blocks;
+static u32 g_fg_blocks, g_fg_handoffs, g_fg_watchdog;
 /* Each count is advanced by one worker and sampled by the main task. */
 static u32 st_blocks, st_drops, st_fields, st_resync, st_req_err, st_skipped;
 static u32 st_gap_overrun, st_gap_away, st_gap_other;
@@ -798,6 +836,7 @@ static int g_disp_slot_vshift[RK_CANVAS_SLOTS], g_field_vshift;   /* field parit
 static u64 g_disp_rx_us[RK_CANVAS_SLOTS];
 
 static int g_field_work = -1;
+static u32 g_field_source_id;
 static int g_field_height;
 static int g_field_prev = -1;          /* the previous finished field (held), or -1 */
 static u32 g_canvas_reserved[RK_CANVAS_SLOTS], g_canvas_ready, g_canvas_no_slot;
@@ -805,12 +844,13 @@ static u8 g_field_written[288];
 static u64 g_canvas_frame_copy_bytes;
 static u32 g_rows_from_prev, g_rows_black;
 
-static int begin_direct_field(void)
+static int begin_direct_field(u32 source_id)
 {
     if (g_field_work < 0) {
         unsigned shared = rk_canvas_reserve(g_shared_canvas, g_canvas_reserved);
         if (!shared) return -1;
         g_field_work = (int)shared - 1;
+        g_field_source_id = source_id;
         memset(g_field_written, 0, sizeof(g_field_written));
     }
     return g_field_work;
@@ -826,6 +866,7 @@ static void discard_work_field(void)
     if (g_field_work >= 0)
         rk_canvas_release_slot(g_canvas_reserved, (unsigned)g_field_work + 1u);
     g_field_work = -1;
+    g_field_source_id = 0u;
 }
 
 static void drop_prev_field(void)
@@ -842,14 +883,20 @@ static void reset_scaled_field(int out_h)
     g_field_height = out_h;
 }
 
+static void beam_break_field(void);
+
 /* The NV12 target: runs where the line is decoded (the decode thread with
  * rk_cvbs_decode_async 2). It reads only the line's own view l, never g_demod. */
 static int nv12_line_target(const struct rk_cvbs_line *l, u8 **y, u8 **uv)
 {
     unsigned row = l->row;
     if ((int)l->out_h != g_field_height) reset_scaled_field((int)l->out_h);
+    if (g_field_work >= 0 && l->frames_completed != g_field_source_id) {
+        discard_work_field();
+        beam_break_field();
+    }
     if (row >= l->out_h || row >= sizeof(g_field_written)) return 0;
-    int slot = begin_direct_field();
+    int slot = begin_direct_field(l->frames_completed);
     if (slot < 0) return 0;
     struct rk_nv12_pixels *pixels = direct_field_pixels((unsigned)slot);
     *y = pixels->y + row * RK_CANVAS_WIDTH;
@@ -890,15 +937,19 @@ static void beam_update_camera_rate(const struct rk_cvbs_line *l, unsigned row, 
     }
 }
 
-/* The chroma row is complete after its second luma row. Publish native-height
- * stripes from the decode slot while that slot belongs exclusively to us. */
-static void beam_offer_row(const struct rk_cvbs_line *l, const struct rk_nv12_pixels *pixels,
+/* The chroma row is complete after its second luma row. Publish a zero-copy
+ * ready-row watermark descriptor referencing the growing NV12 decode slot directly. */
+static void beam_offer_row(const struct rk_cvbs_line *l, unsigned slot_idx,
                            unsigned row, unsigned height, u32 field)
 {
-    if (g_beam_enabled && (height == 240u || height == 288u))
+    int locked = l->hsync_locked && ldi(&g_stream_synced);
+    int enabled = ld_acq(&g_shared_canvas->beam.enabled) != 0u;
+    if (g_beam_enabled && locked && (height == 240u || height == 288u))
         beam_update_camera_rate(l, row, height);
-    if (!g_beam_enabled || !ld_acq(&g_shared_canvas->beam.enabled)) {
-        g_beam_growing = 0;
+    /* Wait for clean camera lock before starting; once enabled, keep streaming through
+     * transient static/noise (tinkerglass philosophy: never tear down the display pipeline). */
+    if (!g_beam_enabled || !enabled || (!locked && !g_beam_growing && !g_beam_field)) {
+        beam_break_field();
         return;
     }
     if (!row) {
@@ -922,16 +973,23 @@ static void beam_offer_row(const struct rk_cvbs_line *l, const struct rk_nv12_pi
     }
     unsigned first = g_beam_row - RK_BEAM_ROWS;
     stripe->field = g_beam_field;
+    stripe->slot = (u16)(slot_idx + 1u);
+    stripe->slot_gen = __atomic_load_n(&g_shared_canvas->beam.slot_gen[slot_idx], __ATOMIC_RELAXED);
     stripe->row = (u16)first;
+    stripe->end = (u16)g_beam_row;
     stripe->height = (u16)height;
     stripe->vshift = l->vshift;
     stripe->ready_us = now_us();
-    memcpy(stripe->y, pixels->y + first * RK_CANVAS_WIDTH, sizeof(stripe->y));
-    memcpy(stripe->uv, pixels->uv + first / 2u * RK_CANVAS_WIDTH, sizeof(stripe->uv));
+    uint32_t prev_write = g_shared_canvas->beam.write;
     rk_beam_submit(&g_shared_canvas->beam);
-    if (g_beam_row == height) g_beam_growing = 0;
-    u64 wake = 1u;
-    (void)sys_write(g_canvas_event, &wake, sizeof(wake));
+    int field_end = (g_beam_row == height);
+    if (field_end) g_beam_growing = 0;
+    /* Coalesce eventfd wakeups when the consumer already has unread stripes queued;
+     * always signal when transitioning from empty or at field completion. */
+    if (prev_write == __atomic_load_n(&g_shared_canvas->beam.read, __ATOMIC_SEQ_CST) || field_end) {
+        u64 wake = 1u;
+        (void)sys_write(g_canvas_event, &wake, sizeof(wake));
+    }
 }
 
 /* The line sink, after the decoder wrote the row (same thread as nv12_line_target). */
@@ -941,13 +999,13 @@ static void scale_decoded_line(const struct rk_cvbs_line *l)
     g_field_vshift = l->vshift;
     if (g_field_work < 0 || row >= l->out_h || row >= sizeof(g_field_written) || !g_field_written[row])
         return;
-    beam_offer_row(l, direct_field_pixels((unsigned)g_field_work), row, l->out_h, l->frames_completed);
+    beam_offer_row(l, (unsigned)g_field_work, row, l->out_h, l->frames_completed);
 }
 
 /* Fill the rows this field missed (see above), hold the field as the next one's source. */
-static int finish_direct_field(unsigned out_h)
+static int finish_direct_field(unsigned out_h, u32 source_id)
 {
-    int slot = begin_direct_field();
+    int slot = begin_direct_field(source_id);
     if (slot < 0) return -1;
     struct rk_nv12_pixels *pixels = direct_field_pixels((unsigned)slot);
     const struct rk_nv12_pixels *prev = g_field_prev >= 0 ? direct_field_pixels((unsigned)g_field_prev) : 0;
@@ -1048,11 +1106,23 @@ static void wait_worker(u32 *published, u32 seen)
     if (result == -38 || result == -1) nap_us(250); /* ENOSYS or EPERM */
 }
 
+static u32 g_demod_signal;
+static u32 g_demod_wait_rel;
+static u32 g_disp_epoch = 1u;
+
+static void wake_demod(void)
+{
+    __atomic_add_fetch(&g_demod_signal, 1u, __ATOMIC_SEQ_CST);
+    notify_worker(&g_demod_signal);
+}
+
 /* main thread: stop the reader (it finishes the request on the wire: a cut-off transfer wedges
  * the hook) and wait until it has let go of the USB */
 static int stream_pause(void)
 {
     sti(&g_stream_want, 0);
+    __atomic_add_fetch(&g_disp_epoch, 1u, __ATOMIC_SEQ_CST);
+    wake_demod();
     u64 end = now_ms() + 3500u;
     while (ldi(&g_reader_busy) && now_ms() < end) nap_us(1000);
     return ldi(&g_reader_busy) ? -1 : 0;
@@ -1074,20 +1144,20 @@ static int stream_pause(void)
  * under the clip: a change tears a field, and a quad moving close by swings 40 dB. */
 #define GAIN_NONE      0x7fff
 #define GAIN_MIN       (-40)
-#define GAIN_MAX       20
+#define GAIN_MAX       30
 #define GAIN_TABLES    5u
 #define GAIN_STATE_G3  0x71248f40u    /* G3 1600 held search's state: 2; 1 opens a new window */
 #define GAIN_STATE_N3  0u             /* N3 0900: direct state poke trips L1C assert 0x232/0x2123; re-hold instead */
-#define GAIN_LOOK      (SAMPLE_RATE / 40u)   /* 25 ms between decisions */
-#define GAIN_SETTLE    (SAMPLE_RATE / 8u)    /* the change on its way: not counted */
+#define GAIN_LOOK      (SAMPLE_RATE / 80u)   /* 12.5 ms between decisions */
+#define GAIN_SETTLE    (SAMPLE_RATE / 25u)   /* 40 ms: the change on its way: not counted */
 #define GAIN_FAST_SETTLE (SAMPLE_RATE / 64u)
-#define GAIN_HOLD      (SAMPLE_RATE / 4u)    /* no turning up this long after a clip */
+#define GAIN_HOLD      (SAMPLE_RATE / 16u)   /* 62.5 ms hold after a clip */
 #define GAIN_FAST      (SAMPLE_RATE / 1000u) /* clipped samples in a look: turn down now */
 #define GAIN_FAST_DB   9
 #define GAIN_CLIP_CODE 169u           /* ~63.5 dB: the level of a clipped carrier (171 seen) */
 #define GAIN_HIGH_DB   64             /* clipping starts above */
 #define GAIN_ROOM_DB   8              /* aim: the strongest levels this far under it */
-#define GAIN_FINE_DB   36             /* a level above this gains nothing from more gain */
+#define GAIN_FINE_DB   48             /* keep weak signals well above 8-bit quantization noise */
 #define GAIN_BINS      160
 #define GAIN_BIN0      (-60)          /* bins: dB at a gain of 0 */
 static const u32 k_gain_addr_g3[GAIN_TABLES] = { 0x71277468u, 0x712775a4u, 0x712776e0u, 0x7127781cu, 0x71277958u };
@@ -1147,18 +1217,20 @@ static u32 gain_msg_fill(struct gain_msg *m, int db, int open)
 
 static int gain_clamp(int db) { return db < GAIN_MIN ? GAIN_MIN : db > GAIN_MAX ? GAIN_MAX : db; }
 
-/* One block's level (code) for ns samples received at gain `now`: the gain to want next. */
-static int gain_frame(u32 code, u32 ns, int now)
+/* One block's level (code) and real ADC clip probe count (clip_cnt) for ns samples received
+ * at gain `now`: the gain to want next. */
+static int gain_frame(u32 code, u32 ns, int now, u32 clip_cnt)
 {
     if (now == GAIN_NONE || !ns) return now;
     if (G.hold) G.hold = G.hold > ns ? G.hold - ns : 0u;
     if (G.settle) { G.settle = G.settle > ns ? G.settle - ns : 0u; return now; }
+    int is_clip = (code >= GAIN_CLIP_CODE) || (clip_cnt >= 2u);
     int db = (int)((code * 376u + 500u) / 1000u);            /* the carrier's level, dB */
-    int b = db - now - GAIN_BIN0 + (code >= GAIN_CLIP_CODE ? 12 : 0);  /* clipped: over by an unknown amount */
+    int b = db - now - GAIN_BIN0 + (is_clip ? 12 : 0);       /* clipped: over by an unknown amount */
     b = b < 0 ? 0 : b >= GAIN_BINS ? GAIN_BINS - 1 : b;
     G.ms[b] += ns >> 4;
-    if (code >= GAIN_CLIP_CODE || code < 8u) G.out += ns;
-    if (code >= GAIN_CLIP_CODE && (G.clipped += ns) >= GAIN_FAST && now > GAIN_MIN) {
+    if (is_clip) G.out += ns;
+    if (is_clip && (G.clipped += ns) >= GAIN_FAST && now > GAIN_MIN) {
         for (u32 i = 0; i < GAIN_BINS; i++) G.ms[i] >>= 1;
         G.seen = G.out = G.clipped = 0;
         G.settle = GAIN_FAST_SETTLE;
@@ -1168,7 +1240,7 @@ static int gain_frame(u32 code, u32 ns, int now)
     }
     if ((G.seen += ns) < GAIN_LOOK) return now;
     G.clipped = 0;
-    /* nothing usable for 0.2 s: a quad switched on, or gone; what was before says nothing */
+    /* sustained clipping for 0.2 s: drop stale low-level history (weak code < 8 must keep climbing) */
     G.lost = G.out * 10u > G.seen * 9u ? G.lost + 1u : 0u;
     if (G.lost == 8u) for (u32 i = 0; i < GAIN_BINS; i++) G.ms[i] = 0;
     G.seen = G.out = 0;
@@ -1179,7 +1251,7 @@ static int gain_frame(u32 code, u32 ns, int now)
     if (total) {
         int top_db = top + GAIN_BIN0;                         /* at a gain of 0 */
         int aim = gain_clamp(GAIN_HIGH_DB - GAIN_ROOM_DB - top_db);
-        int fine_db = g_gain_state ? GAIN_FINE_DB : 48;       /* N3 (stock two-chain capture): +3..4 dB SNR up to ~56 dB */
+        int fine_db = GAIN_FINE_DB;
         if (aim <= now - 4) to = aim;                          /* too close to the clip */
         else if (aim >= now + 6 && !G.hold && top_db + now < fine_db) to = aim;  /* weak */
     }
@@ -1263,21 +1335,30 @@ static int cap_send_stream_request(void)
  * cursor until all bytes have been consumed, then immediately return its buffer to USB. */
 struct cap_reader { struct usbdevfs_urb *in; u32 offset; };
 
+static struct usbdevfs_urb *cap_reap_in(u64 deadline)
+{
+    for (;;) {
+        struct usbdevfs_urb *u;
+        if (cap_reap_one(deadline, &u) != 1) return NULL;
+        if (u == &g_cap_out) {
+            if (u->status || u->actual_length != u->buffer_length) return NULL;
+            continue;
+        }
+        if (u->status || u->actual_length < 0 || u->actual_length > u->buffer_length) {
+            cap_log("stream: IN completion", u->status);
+            return NULL;
+        }
+        return u;
+    }
+}
+
 static int cap_read_exact(struct cap_reader *reader, void *buffer, u32 left, u64 deadline)
 {
     u8 *dst = buffer;
     while (left) {
         if (!reader->in) {
-            struct usbdevfs_urb *u;
-            if (cap_reap_one(deadline, &u) != 1) return -1;
-            if (u == &g_cap_out) {
-                if (u->status || u->actual_length != u->buffer_length) return -1;
-                continue;
-            }
-            if (u->status || u->actual_length < 0 || u->actual_length > u->buffer_length) {
-                cap_log("stream: IN completion", u->status);
-                return -1;
-            }
+            struct usbdevfs_urb *u = cap_reap_in(deadline);
+            if (!u) return -1;
             reader->in = u;
             reader->offset = 0;
         }
@@ -1336,22 +1417,78 @@ static int stream_request(struct cap_reader *reader, u32 req_no, int *next)
             *next = 1;
             st_rel(&g_usb_prefetches, ld_acq(&g_usb_prefetches) + 1u);
         }
+        cap_reclaim();
         u32 w = g_sw;
-        int save = !wrong_format && w - ld_acq(&g_sr) < SB_N;
-        u8 *slot = save ? g_sring[w % SB_N] : g_sscratch;
-        if (cap_read_exact(reader, slot, bytes, deadline) < 0) {
-            cap_log("stream: incomplete payload at", at);
-            return -1;
+        int save = !wrong_format && w - ld_acq(&g_sr) < SB_N && g_free_n > 0u;
+        u8 *slot = NULL;
+        u8 slot_idx = 0;
+        int zero_copy = 0;
+        /* Zero-copy fast path: when no partial URB is buffered and the next IN URB delivers
+         * one complete FM block, either swap its slot straight into the FM ring (save) or
+         * inspect and re-submit its own slot on drop (!save) with zero memcpy. */
+        if (!reader->in) {
+            struct usbdevfs_urb *u = cap_reap_in(deadline);
+            if (!u) {
+                cap_log("stream: incomplete payload at", at);
+                return -1;
+            }
+            if (u->actual_length == (s32)bytes) {
+                u32 ui = (u32)(u - g_urb);
+                if (save) {
+                    slot_idx = g_urb_slot[ui];
+                    slot = g_sring[slot_idx];
+                    g_urb_slot[ui] = g_free_stack[--g_free_n];
+                    if (cap_submit(ui) != 0) {
+                        g_free_stack[g_free_n++] = slot_idx;
+                        return -1;
+                    }
+                    zero_copy = 1;
+                } else {
+                    const u32 *dh = (const u32 *)(const void *)g_sring[g_urb_slot[ui]];
+                    int bad = dh[0] != SB_MAGIC || dh[6] > bytes - SB_HDR;
+                    int wf = (dh[7] & 0xffu) != RK_FMT_FM_S8;
+                    u32 dns = dh[6];
+                    if (cap_submit(ui) != 0) return -1;
+                    if (bad) return -1;
+                    count_work(&g_rx_blocks, 1u);
+                    if (!dns) count_work(&g_rx_empty, 1u);
+                    if (wf) wrong_format = 1;
+                    if (!wrong_format) count_work(&st_drops, 1u);
+                    continue;
+                }
+            } else {
+                reader->in = u;
+                reader->offset = 0;
+            }
         }
-        if (g_bench) bench_count_copy(&g_usb_copy_bytes, bytes);
+        if (!zero_copy) {
+            if (save) {
+                slot_idx = g_free_stack[--g_free_n];
+                slot = g_sring[slot_idx];
+            } else {
+                slot = g_sscratch;
+            }
+            if (cap_read_exact(reader, slot, bytes, deadline) < 0) {
+                if (save) g_free_stack[g_free_n++] = slot_idx;
+                cap_log("stream: incomplete payload at", at);
+                return -1;
+            }
+            if (g_bench) bench_count_copy(&g_usb_copy_bytes, bytes);
+        }
         const u32 *h = (const u32 *)(const void *)slot;
         int valid_magic = h[0] == SB_MAGIC;
         u32 ns = h[6], info = h[7];
-        if (!valid_magic || ns > bytes - SB_HDR) return -1;
+        if (!valid_magic || ns > bytes - SB_HDR) {
+            if (save) g_free_stack[g_free_n++] = slot_idx;
+            return -1;
+        }
         count_work(&g_rx_blocks, 1u);
         if (!ns) count_work(&g_rx_empty, 1u);
         if ((info & 0xffu) != RK_FMT_FM_S8) wrong_format = 1;
-        if (wrong_format) continue;
+        if (wrong_format) {
+            if (save) g_free_stack[g_free_n++] = slot_idx;
+            continue;
+        }
         if (g_bench && ns && ((info >> 8) & 0xffu) == 1u) {
             u64 samples = __atomic_load_n(&g_bench_usb_samples, __ATOMIC_RELAXED);
             __atomic_store_n(&g_bench_usb_samples, samples + ns, __ATOMIC_RELAXED);
@@ -1378,10 +1515,11 @@ static int stream_request(struct cap_reader *reader, u32 req_no, int *next)
             g_rx_last_us = received;
         }
         if (save) {
+            g_sring_idx[w % SB_N] = slot_idx;
             g_sreq[w % SB_N] = req_no;
             g_sring_rx_us[w % SB_N] = received;
             st_rel(&g_sw, w + 1u);
-            notify_worker(&g_sw);
+            wake_demod();
         } else {
             count_work(&st_drops, 1u);
         }
@@ -1399,6 +1537,8 @@ static void reader_main(void)
         sti(&g_reader_busy, 1);
         if (!ldi(&g_stream_want)) { sti(&g_reader_busy, 0); continue; }
         int r = 0, next = 0;
+        cap_pool_init();
+        cap_reclaim();
         for (u32 i = 0; i < CAP_URBS; i++) {
             if (cap_submit(i) == 0) continue;
             r = -1;
@@ -1516,23 +1656,47 @@ static void reader_main(void)
     sti(&g_reader_busy, 0);
 }
 
+static u32 g_fusion_weights;
+
 static void agc_block(const u32 *h)
 {
-    static u32 seq;
+    static u32 seq, fg_absent;
+    static int was_fg, fg_seen_ever;
     u32 info = h[7];
+    st_rel(&g_fusion_weights, h[4]);
     u32 lv = (info >> 16) & 0xffu, gn = info >> 25;
     st_rel(&g_lvl, lv | (gn << 8) | ((++seq & 0xffffu) << 16));
     g_gain_level_cdb = (lv * 3760u + 500u) / 1000u;
+    u32 clip_cnt = (h[5] >> 16) & 0xffu;
     u32 fg = h[5] >> 24;
-    sti(&g_fg_active, (fg & 0x80u) != 0u);
-    if (fg & 0x80u) {             /* the hook has the gain: leave the tables alone */
+    int fg_on = (fg & 0x80u) != 0u;
+    sti(&g_fg_active, fg_on);
+    if (fg_on != was_fg) {
+        /* Clean handoff between hook SmartGain and host software-AGC: discard stale histogram bins. */
+        gain_reset_loop();
+        was_fg = fg_on;
+        g_fg_handoffs++;
+        fg_absent = 0u;
+    }
+    if (fg_on) {                  /* the hook owns the gain: cancel stale auto SW writes, keep manual/stock */
+        fg_seen_ever = 1;
+        fg_absent = 0u;
+        int now = ldi(&g_gain_now);
+        if (g_gain_mode == 1 && now != GAIN_NONE && ldi(&g_gain_want) != now) sti(&g_gain_want, now);
         sti(&g_fg_db, (int)(fg & 0x7fu) - 64);
         g_fg_blocks++;
         return;
     }
+    if (fg_seen_ever && g_gain_mode == 1 && fg_absent < 32u) {
+        if (++fg_absent == 32u) {
+            /* Bounded watchdog: fast-gain telemetry stayed absent on valid capture -> clean host AGC takeover. */
+            gain_reset_loop();
+            g_fg_watchdog++;
+        }
+    }
     int now = ldi(&g_gain_now);
     if (g_gain_mode == 1 && now != GAIN_NONE && ldi(&g_gain_want) == now) {
-        int to = gain_frame(lv, h[6], now);
+        int to = gain_frame(lv, h[6], now, clip_cnt);
         if (to != now) sti(&g_gain_want, to);
     }
 }
@@ -1547,19 +1711,80 @@ static void wake_main_loop(void)
     }
 }
 
+static u32 g_canvas_seq;
+static u32 g_disp_direct_seq;
+static struct rk_canvas_pub_state g_canvas_pub = { .epoch = 1u };
+
+static void canvas_pub_lock(void)
+{
+    u32 expected = 0u;
+    if (__atomic_compare_exchange_n(&g_canvas_pub.lock, &expected, 1u, 0,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return;
+    do {
+        if (expected == 2u ||
+            __atomic_compare_exchange_n(&g_canvas_pub.lock, &expected, 2u, 0,
+                                          __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            struct timespec ts = { 0, 50000000 };
+            s64 r = sc6(SYS_futex, (u64)&g_canvas_pub.lock, 128 /* WAIT_PRIVATE */, 2u, (u64)&ts, 0, 0);
+            if (r == -38 || r == -1) nap_us(50);
+        }
+        expected = 0u;
+    } while (!__atomic_compare_exchange_n(&g_canvas_pub.lock, &expected, 2u, 0,
+                                          __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+}
+
+static void canvas_pub_unlock(void)
+{
+    if (__atomic_exchange_n(&g_canvas_pub.lock, 0u, __ATOMIC_RELEASE) != 1u)
+        sc6(SYS_futex, (u64)&g_canvas_pub.lock, 129 /* WAKE_PRIVATE */, 1, 0, 0, 0);
+}
+
+static void canvas_pub_snapshot(u32 *epoch_out, u32 *seq_out)
+{
+    canvas_pub_lock();
+    *epoch_out = __atomic_load_n(&g_disp_epoch, __ATOMIC_SEQ_CST);
+    *seq_out = g_canvas_pub.have_live ? g_canvas_pub.seq : 0u;
+    canvas_pub_unlock();
+}
+
+static int canvas_publish_monotonic(u32 slot, u32 epoch, u32 seq,
+                                    int expected_seq_valid, u32 expected_seq)
+{
+    int ok = 0;
+    canvas_pub_lock();
+    if (rk_canvas_can_publish(&g_canvas_pub, epoch, seq, expected_seq_valid, expected_seq)) {
+        rk_canvas_pub_commit(&g_canvas_pub, epoch, seq);
+        rk_canvas_publish(g_shared_canvas, slot);
+        ok = 1;
+    }
+    canvas_pub_unlock();
+    return ok;
+}
+
 /* A field is complete and every one of its lines decoded: hand it to the display. Runs where
  * the sink runs (the decode thread with async field ends, else the sync thread after the drain).
- * The counters it writes (st_fields, st_shed, g_canvas_no_slot) have this one writer. */
+ * In shared-canvas viewer mode, publishes directly to shared->front and signals g_canvas_event
+ * without an extra pipe wakeup + nice-0 main-thread hop. */
 static void field_done(u32 frames_completed, unsigned out_h, int rendered, u64 rx_us)
 {
-    if (g_beam_growing && frames_completed != g_beam_source_frame) beam_break_field();
+    u32 line_field_id = frames_completed - 1u;
+    if (g_beam_growing && line_field_id != g_beam_source_frame) beam_break_field();
     if (!rendered) {
+        if (g_field_work >= 0 && g_field_source_id == line_field_id) {
+            discard_work_field();
+            beam_break_field();
+        }
         count_work(&st_shed, 1u);   /* field completed but was not decoded: keep the last full field */
         return;
     }
     count_work(&st_fields, 1u);
     if (g_field_height != (int)out_h) reset_scaled_field((int)out_h);
-    int nx = finish_direct_field(out_h);
+    if (g_field_work >= 0 && g_field_source_id != line_field_id) {
+        discard_work_field();
+        beam_break_field();
+    }
+    int nx = finish_direct_field(out_h, line_field_id);
     if (nx >= 0) {
         u32 seq = ld_acq(&g_disp_seq) + 1u;
         if (!seq) seq = 1u;
@@ -1567,6 +1792,36 @@ static void field_done(u32 frames_completed, unsigned out_h, int rendered, u64 r
         g_disp_slot_height[nx] = out_h;
         g_disp_slot_vshift[nx] = g_field_vshift;
         g_disp_rx_us[nx] = rx_us;
+        u32 epoch = __atomic_load_n(&g_disp_epoch, __ATOMIC_SEQ_CST);
+        int synced = ldi(&g_stream_synced);
+        if (g_canvas_viewer && g_shared_canvas && __atomic_load_n(&S.live, __ATOMIC_RELAXED) &&
+            __atomic_load_n(&S.mode, __ATOMIC_RELAXED) == MODE_ANALOG) {
+            u32 slot = (u32)nx + 1u;
+            u32 source = synced ? seq : 0u;
+            struct rk_canvas_header *header = &g_shared_canvas->frames[nx].hdr;
+            header->magic = RK_NV12_MAGIC;
+            header->w = RK_CANVAS_WIDTH;
+            header->h = out_h;
+            header->seq = __atomic_add_fetch(&g_canvas_seq, 1u, __ATOMIC_RELAXED);
+            header->mode = MODE_ANALOG;
+            header->freq_mhz = __atomic_load_n(&S.freq_mhz, __ATOMIC_RELAXED);
+            header->signal_db = __atomic_load_n(&S.dbm, __ATOMIC_RELAXED);
+            header->ant_sel = __atomic_load_n(&S.ant, __ATOMIC_RELAXED) + 1u;
+            header->hsync_score = synced ? 100u : 0u;
+            header->published_ms = now_ms();
+            header->reserved[RK_CANVAS_FIELD_SEQ] = source;
+            header->reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
+            header->reserved[RK_CANVAS_PQ] = rk_canvas_pq(rk_cvbs_picture(), rk_cvbs_pq_level(), g_field_vshift);
+            rk_canvas_set_rx_us(header, (g_bench && synced) ? rx_us : 0u);
+            if (canvas_publish_monotonic(slot, epoch, seq, 0, 0u)) {
+                u64 wake = 1u;
+                (void)sys_write(g_canvas_event, &wake, sizeof(wake));
+                st_rel(&g_disp_direct_seq, seq);
+            }
+            rk_canvas_release_slot(g_canvas_reserved, slot);
+            st_rel(&g_disp_seq, seq);
+            return;
+        }
         unsigned old = __atomic_exchange_n(&g_canvas_ready, (unsigned)nx + 1u, __ATOMIC_SEQ_CST);
         rk_canvas_release_slot(g_canvas_reserved, old);
         st_rel(&g_disp_seq, seq);
@@ -1592,7 +1847,8 @@ static void demod_publish(int f, u32 blocks, u64 rx_us)
         else
             field_done(g_demod.frames_completed, (unsigned)g_demod.out_h, 1, rx_us);
     }
-    sti(&g_stream_synced, rk_cvbs_stream_synced());
+    int synced = rk_cvbs_stream_synced();
+    sti(&g_stream_synced, synced);
 }
 
 /* demod thread (Phase C3, the only path since C4): no prep thread and no job queue. It reads
@@ -1616,23 +1872,43 @@ static void direct_release(u32 fed, u32 rd)
 /* `record <MB>` (1..64): the next MB of the FM_S8 stream as the demod thread takes it, for
  * replaying it through the decoder on a PC (python -m raven_analog.fmrec). The file
  * <ipc>/rec.fmrec holds records [u64 abs sample index][u32 n][u32 info] + n FM_S8 bytes, in the
- * order the decoder was fed, also the blocks it skipped as "away". Written once, when full. */
+ * order the decoder was fed, also the blocks it skipped as "away".
+ * Allocation (mmap) and file finalization (write_file_atomic + munmap) stay off demod_main:
+ * main thread arms a preallocated bounded buffer, demod_main only copies into it and hands it back. */
 #define REC_MAX_MB 64u
-static int g_rec_want;           /* main thread: bytes asked for; demod thread: 0 when done */
+enum { REC_IDLE = 0, REC_ARMED = 1, REC_DONE = 2 };
+static u32 g_rec_state;
 static u8 *g_rec_buf;
 static u32 g_rec_len, g_rec_cap;
+
+static void rec_arm(u32 want)
+{
+    if (!want || ld_acq(&g_rec_state) != REC_IDLE) return;
+    s64 a = sc6(SYS_mmap, 0, want, 3, 0x22, (u64)-1, 0);
+    if (a <= 0) return;
+    g_rec_buf = (u8 *)(uintptr_t)a;
+    g_rec_cap = want;
+    g_rec_len = 0;
+    st_rel(&g_rec_state, REC_ARMED);
+}
+
+static void rec_service(void)
+{
+    if (ld_acq(&g_rec_state) != REC_DONE) return;
+    if (g_rec_buf && g_rec_len) {
+        char path[200]; scpy(path, g_ipc_dir); scat(path, "/rec.fmrec");
+        (void)write_file_atomic(path, g_rec_buf, g_rec_len);
+        out_str("record: written\n");
+    }
+    if (g_rec_buf) (void)sc6(SYS_munmap, (u64)(uintptr_t)g_rec_buf, g_rec_cap, 0, 0, 0, 0);
+    g_rec_buf = 0;
+    g_rec_cap = g_rec_len = 0;
+    st_rel(&g_rec_state, REC_IDLE);
+}
+
 static void rec_block(const u32 *h, const u8 *data, u32 ns)
 {
-    u32 want = ldi(&g_rec_want);
-    if (!want) return;
-    if (!g_rec_buf || g_rec_cap != want) {
-        if (g_rec_buf) (void)sc6(SYS_munmap, (u64)(uintptr_t)g_rec_buf, g_rec_cap, 0, 0, 0, 0);
-        s64 a = sc6(SYS_mmap, 0, want, 3, 0x22, (u64)-1, 0);
-        if (a <= 0) { g_rec_buf = 0; sti(&g_rec_want, 0); return; }
-        g_rec_buf = (u8 *)(uintptr_t)a;
-        g_rec_cap = want;
-        g_rec_len = 0;
-    }
+    if (ld_acq(&g_rec_state) != REC_ARMED) return;
     if (g_rec_len + 16u + ns <= g_rec_cap) {
         u8 *o = g_rec_buf + g_rec_len;
         __builtin_memcpy(o, &h[2], 8);           /* abs index, little endian */
@@ -1642,13 +1918,8 @@ static void rec_block(const u32 *h, const u8 *data, u32 ns)
         g_rec_len += 16u + ns;
         return;
     }
-    char path[200]; scpy(path, g_ipc_dir); scat(path, "/rec.fmrec");
-    (void)write_file_atomic(path, g_rec_buf, g_rec_len);
-    out_str("record: written\n");
-    (void)sc6(SYS_munmap, (u64)(uintptr_t)g_rec_buf, g_rec_cap, 0, 0, 0, 0);
-    g_rec_buf = 0;
-    g_rec_cap = g_rec_len = 0;
-    sti(&g_rec_want, 0);
+    st_rel(&g_rec_state, REC_DONE);
+    wake_main_loop();
 }
 
 static void demod_main(void)
@@ -1661,48 +1932,78 @@ static void demod_main(void)
     rt_self();
     rk_beam_skew_init(&g_beam_skew, 0);
     while (!g_quit) {
+        u32 sig = __atomic_load_n(&g_demod_signal, __ATOMIC_SEQ_CST);
         direct_release(fed, rd);
+        u32 rel0 = rk_cvbs_feed_released();
         u32 w = ld_acq(&g_sw);
         if (w == rd) {
-            if (!ldi(&g_stream_want) && rk_cvbs_feed_released() != fed) {
+            if (!ldi(&g_stream_want) && rel0 != fed) {
                 rk_cvbs_feed_flush(&g_demod);   /* stopped: give every slot back */
                 direct_release(fed, rd);
+                rel0 = rk_cvbs_feed_released();
             }
-            wait_worker(&g_sw, w);
+            if (rel0 != fed && rk_cvbs_decode_pending() > 0u) {
+                __atomic_store_n(&g_demod_wait_rel, 1u, __ATOMIC_SEQ_CST);
+                if (ld_acq(&g_sw) != w || rk_cvbs_feed_released() != rel0 ||
+                    rk_cvbs_decode_pending() == 0u || g_quit || !ldi(&g_stream_want)) {
+                    __atomic_store_n(&g_demod_wait_rel, 0u, __ATOMIC_RELEASE);
+                    continue;
+                }
+            }
+            wait_worker(&g_demod_signal, sig);
+            __atomic_store_n(&g_demod_wait_rel, 0u, __ATOMIC_RELEASE);
             continue;
         }
-        if (w - rd > g_sb_skip) {                 /* behind: on to the newest few (a known gap) */
+        const u32 block_bytes = rk_fm_block_bytes(ld_acq(&g_stream_modes));
+        const u32 sb_skip = g_sb_skip_override
+            ? g_sb_skip
+            : rk_fm_budget_blocks(g_sb_skip_us, block_bytes, SAMPLE_RATE, 2u, SB_N / 2u);
+        const u32 sb_keep = g_sb_skip_override
+            ? g_sb_keep
+            : rk_fm_budget_blocks(g_sb_keep_us, block_bytes, SAMPLE_RATE, 2u, sb_skip / 2u ? sb_skip / 2u : 1u);
+        const u32 sb_shed = rk_fm_budget_blocks(g_sb_shed_us, block_bytes, SAMPLE_RATE, 4u, SB_N / 2u);
+        g_sb_skip = sb_skip;
+        g_sb_keep = sb_keep;
+
+        u64 pre_rx = g_sring_rx_us[rd % SB_N];
+        u64 pre_age = pre_rx ? now_us() - pre_rx : 0u;
+        if (pre_age > 1000000u) pre_age = 1000000u;
+        {
+            u32 waiting = w - rd;
+            if ((u32)pre_age > __atomic_load_n(&g_q_age_max_us, __ATOMIC_RELAXED))
+                __atomic_store_n(&g_q_age_max_us, (u32)pre_age, __ATOMIC_RELAXED);
+            if (waiting > __atomic_load_n(&g_q_blocks_max, __ATOMIC_RELAXED))
+                __atomic_store_n(&g_q_blocks_max, waiting, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_q_age_sum_us, pre_age, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_q_age_n, 1u, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_q_age_hist[rk_stage_hist_bin(pre_age)], 1u, __ATOMIC_RELAXED);
+            if (g_bench) {
+                __atomic_store_n(&g_q_total_n, g_q_total_n + 1u, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_q_total_sum_us, g_q_total_sum_us + pre_age, __ATOMIC_RELAXED);
+                if (pre_age > g_q_total_max_us) __atomic_store_n(&g_q_total_max_us, pre_age, __ATOMIC_RELAXED);
+            }
+        }
+        int overload_skip = 0;
+        if (w - rd > sb_skip || (!g_sb_skip_override && pre_age > g_sb_skip_us * 2u && w - rd > sb_keep)) {
+            /* behind: on to the newest few (a known gap) */
             u64 first_rx = g_sring_rx_us[rd % SB_N], last_rx = g_sring_rx_us[(w - 1u) % SB_N];
             u64 span = first_rx && last_rx >= first_rx ? last_rx - first_rx : 0u;
             __atomic_add_fetch(&g_sk_events, 1u, __ATOMIC_RELAXED);
             if (span * 2u < (u64)(w - rd - 1u) * 1064u) __atomic_add_fetch(&g_sk_burst, 1u, __ATOMIC_RELAXED);
             max_u32(&g_sk_span_max_us, span);
-            count_work(&st_skipped, w - g_sb_keep - rd);
-            rd = w - g_sb_keep;
-        }
-        {
-            u32 waiting = w - rd;
-            u64 rx = g_sring_rx_us[rd % SB_N];
-            u64 age = rx ? now_us() - rx : 0u;
-            if (age > 1000000u) age = 1000000u;
-            if ((u32)age > __atomic_load_n(&g_q_age_max_us, __ATOMIC_RELAXED))
-                __atomic_store_n(&g_q_age_max_us, (u32)age, __ATOMIC_RELAXED);
-            if (waiting > __atomic_load_n(&g_q_blocks_max, __ATOMIC_RELAXED))
-                __atomic_store_n(&g_q_blocks_max, waiting, __ATOMIC_RELAXED);
-            __atomic_add_fetch(&g_q_age_sum_us, age, __ATOMIC_RELAXED);
-            __atomic_add_fetch(&g_q_age_n, 1u, __ATOMIC_RELAXED);
-            if (g_bench) {
-                __atomic_store_n(&g_q_total_n, g_q_total_n + 1u, __ATOMIC_RELAXED);
-                __atomic_store_n(&g_q_total_sum_us, g_q_total_sum_us + age, __ATOMIC_RELAXED);
-                if (age > g_q_total_max_us) __atomic_store_n(&g_q_total_max_us, age, __ATOMIC_RELAXED);
-            }
+            count_work(&st_skipped, w - sb_keep - rd);
+            rd = w - sb_keep;
+            overload_skip = 1;
         }
         u64 t0 = now_us();
-        u8 *b = g_sring[rd % SB_N];
+        u8 *b = g_sring[g_sring_idx[rd % SB_N]];
         const u32 *h = (const u32 *)(const void *)b;
         u64 ab = (u64)h[2] | ((u64)h[3] << 32);
         u32 req = g_sreq[rd % SB_N], ns = h[6];
         u32 slot = rd++;
+        /* Run gain & RF telemetry on every valid radio block header, independent of video lock,
+         * IQ layout acceptance, or RX-away fencing. */
+        if (h[0] == SB_MAGIC && ns && ns <= SB_BYTES - SB_HDR) agc_block(h);
         if (h[0] != SB_MAGIC || (h[7] & 0xffu) != RK_FMT_FM_S8 || !ns || ns > SB_BYTES - SB_HDR ||
             ((h[7] >> 8) & 0xffu) != 1u) {
             /* not ours (an empty block: the hook lost its window, a gap anyway): the line in
@@ -1746,7 +2047,6 @@ static void demod_main(void)
             continue;
         }
         if (g_sig_seen < 64u) g_sig_seen++;
-        agc_block(h);
         next_abs = ab + ns;
         u64 rx_us = g_sring_rx_us[slot % SB_N];
         if (g_beam_enabled && rx_us &&
@@ -1757,7 +2057,11 @@ static void demod_main(void)
         }
         int begin = pend_begin;
         u32 gap = begin ? 0u : pend_gap;
-        if (begin || gap) rk_cvbs_decode_drain();   /* the sink's beam state is ours again */
+        if (begin || gap) {
+            /* Latency-driven skip: cancel obsolete queued pixel work instead of draining it. */
+            if (overload_skip && !begin) rk_cvbs_decode_cancel();
+            else rk_cvbs_decode_drain();            /* the sink's beam state is ours again */
+        }
         if (begin) rk_beam_rate_reset(&g_beam_rate);
         if (begin || gap) beam_break_field();
         g_demod.enable_color = (int)S.color;
@@ -1767,9 +2071,10 @@ static void demod_main(void)
         {
             const unsigned backlog = rk_cvbs_decode_backlog_us();
             if (backlog > g_backlog_max_us) g_backlog_max_us = backlog;
+            __atomic_add_fetch(&g_dec_backlog_hist[rk_stage_hist_bin(backlog)], 1u, __ATOMIC_RELAXED);
             const int lines_behind = g_shed_lines ? rk_cvbs_decode_pending() > g_shed_lines
                                                   : g_shed_us && backlog > g_shed_us;
-            rk_cvbs_set_load(ld_acq(&g_sw) - rd > SB_SHED || lines_behind);
+            rk_cvbs_set_load(ld_acq(&g_sw) - rd > sb_shed || lines_behind);
         }
         count_work(&g_prep_blocks, 1u);
         g_feed_slot[fed % FEED_FIFO] = slot;
@@ -1783,6 +2088,7 @@ static void demod_main(void)
             u64 it = now_us() - t0;
             if (it > 2000u) __atomic_add_fetch(&g_it_slow, 1u, __ATOMIC_RELAXED);
             max_u32(&g_it_max_us, it);
+            __atomic_add_fetch(&g_demod_it_hist[rk_stage_hist_bin(it)], 1u, __ATOMIC_RELAXED);
         }
         st_demod_us += now_us() - t0;
         if (g_bench && (fed & 31u) == 0u) bench_update_cpu(&g_bench_demod_cpu_us);
@@ -1800,6 +2106,11 @@ static void lq_wake(uint32_t *word)
 {
     sc6(SYS_futex, (u64)word, 129 /* WAKE_PRIVATE */, 1, 0, 0, 0);
 }
+static void lq_rel_wake(void)
+{
+    if (__atomic_load_n(&g_demod_wait_rel, __ATOMIC_SEQ_CST))
+        wake_demod();
+}
 static uint64_t decoder_clock_us(void) { return (uint64_t)now_us(); }   /* u64 is not uint64_t */
 static void decode_main(void)
 {
@@ -1814,7 +2125,9 @@ static void stream_threads_start(void)
     g_threads_up = 1;
     thread_spawn(reader_main, g_reader_stack + sizeof(g_reader_stack));
     rk_cvbs_set_clock(decoder_clock_us);
+    rk_cvbs_set_release_wake(lq_rel_wake);
     if (g_decode_thread && rk_cvbs_decode_async(2, lq_wait, lq_wake) == 0) {
+        rk_cvbs_set_nonblocking(1);
         for (int k = 0; k < g_decode_thread; k++)
             thread_spawn(decode_main, g_decode_stack[k] + sizeof(g_decode_stack[k]));
     } else {
@@ -1840,10 +2153,6 @@ static void apply_std(u32 std) /* 0 auto (demod decides), 1 NTSC, 2 PAL */
     }
 }
 
-#define LOCK_HOLD_MS  1000u   /* the canvas keeps the last locked picture this long */
-static u64 g_last_lock_ms;
-static u32 g_last_std;
-
 static int pause_video(void)
 {
     if (stream_pause() != 0) return -1;
@@ -1859,15 +2168,16 @@ static void reset_video(void)
 {
     beam_break_field();
     rk_beam_rate_reset(&g_beam_rate);
-    if (g_beam_enabled)
+    if (g_beam_enabled && g_shared_canvas) {
+        __atomic_store_n(&g_shared_canvas->beam.field_ns, 0u, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g_shared_canvas->beam.reset, 1u, __ATOMIC_RELEASE);
+    }
     discard_work_field();
     drop_prev_field();
     unsigned ready = __atomic_exchange_n(&g_canvas_ready, 0u, __ATOMIC_SEQ_CST);
     rk_canvas_release_slot(g_canvas_reserved, ready);
     g_demod_init = 0;
     g_field_height = 0;
-    g_last_lock_ms = 0;
     S.locked = 0;
     S.hsync = 0;
     sti(&g_stream_synced, 0);
@@ -1980,6 +2290,7 @@ static int go_digital(void)
     S.mode = MODE_DIGITAL;
     S.live = 0;
     S.locked = 0;
+    __atomic_add_fetch(&g_disp_epoch, 1u, __ATOMIC_SEQ_CST);
     render_canvas();          /* mode digital in the canvas */
     return r;
 }
@@ -2309,6 +2620,28 @@ static void osd_state(struct rk_osd_state *o, u32 show_lock, u32 show_std)
     freq_label(S.freq_mhz, lab);
     copy_str(o->band, sizeof(o->band), lab);
     copy_str(o->ant, sizeof(o->ant), osd_antenna());
+    {
+        u32 fw = ld_acq(&g_fusion_weights);
+        o->fusion_weights[0] = (u8)(fw & 0xffu);
+        o->fusion_weights[1] = (u8)((fw >> 8) & 0xffu);
+        o->fusion_weights[2] = (u8)((fw >> 16) & 0xffu);
+        o->fusion_weights[3] = (u8)((fw >> 24) & 0xffu);
+#ifdef RK_N3
+        o->fusion_lanes = 2u;
+#else
+        o->fusion_lanes = 4u;
+#endif
+        if (!show_lock) {
+            o->signal_pct = 0u;
+        } else {
+            /* Overall signal quality percentage (0..100) derived from dBm,
+             * independent of relative fusion weights. */
+            s32 q = ((S.dbm + 95) * 100) / 45;
+            if (q < 0) q = 0;
+            if (q > 100) q = 100;
+            o->signal_pct = (u8)q;
+        }
+    }
     o->scan_n = 0;
     if (g_scan_n && now_ms() < g_scan_shown_until) {
         u32 n = g_scan_n < RK_OSD_SCAN_MAX ? g_scan_n : RK_OSD_SCAN_MAX;
@@ -2338,6 +2671,8 @@ static void scan_keepalive(void)
     u64 t = now_ms();
     if (last && t - last < 50u) return;
     last = t;
+    u32 obs_epoch = 0u, obs_seq = 0u;
+    canvas_pub_snapshot(&obs_epoch, &obs_seq);
     u32 front = __atomic_load_n(&g_shared_canvas->front, __ATOMIC_SEQ_CST);
     u32 slot = rk_canvas_reserve(g_shared_canvas, g_canvas_reserved);
     if (!slot) return;
@@ -2358,7 +2693,7 @@ static void scan_keepalive(void)
     header->magic = RK_NV12_MAGIC;
     header->w = CW;
     header->h = h;
-    header->seq = ++g_canvas_seq;
+    header->seq = __atomic_add_fetch(&g_canvas_seq, 1u, __ATOMIC_RELAXED);
     header->mode = MODE_SCANNING;
     header->freq_mhz = S.freq_mhz;
     header->signal_db = S.dbm;
@@ -2369,36 +2704,34 @@ static void scan_keepalive(void)
     header->reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
     header->reserved[RK_CANVAS_PQ] = 0;
     rk_canvas_set_rx_us(header, 0u);
-    rk_canvas_publish(g_shared_canvas, slot);
+    if (canvas_publish_monotonic(slot, obs_epoch, 0u, 1, obs_seq)) {
+        u64 wake = 1u;
+        (void)sys_write(g_canvas_event, &wake, sizeof(wake));
+    }
     rk_canvas_release_slot(g_canvas_reserved, slot);
-    u64 wake = 1u;
-    (void)sys_write(g_canvas_event, &wake, sizeof(wake));
 }
 
-/* Publish the newest decoded field (or a dark NO VIDEO field) as it is, plus the OSD values.
- * The field's rows are never written after the decoder finished them. */
+/* Publish the newest decoded field as received (locked or raw unlocked receiver output)
+ * instead of blanking or freezing the last frame on sync loss. */
 static void render_canvas(void)
 {
     static int video_slot = -1;
-    u32 hold = g_last_lock_ms && now_ms() - g_last_lock_ms < LOCK_HOLD_MS;
+    u32 obs_epoch = 0u, obs_seq = 0u;
+    canvas_pub_snapshot(&obs_epoch, &obs_seq);
     u32 slot = __atomic_exchange_n(&g_canvas_ready, 0u, __ATOMIC_SEQ_CST);
-    if (!S.locked) {
-        rk_canvas_release_slot(g_canvas_reserved, slot);
-        slot = 0;
-    }
     if (slot) {
         video_slot = (int)slot - 1;
     } else {
-        if (hold) return; /* Keep the already published picture during a brief gap. */
         slot = rk_canvas_reserve(g_shared_canvas, g_canvas_reserved);
         if (!slot) return;
         video_slot = -1;
         blank_slot(&g_shared_canvas->frames[slot - 1u].pixels);
     }
     struct rk_nv12_frame *frame = &g_shared_canvas->frames[slot - 1u];
-    u32 show_lock = video_slot >= 0;
-    u32 show_std = S.locked ? S.std : g_last_std;
-    u32 height = show_lock ? g_disp_slot_height[video_slot] : RK_CANVAS_HEIGHT;
+    u32 has_video = video_slot >= 0;
+    u32 show_lock = has_video && S.locked;
+    u32 show_std = S.locked ? S.std : 0u;
+    u32 height = has_video ? g_disp_slot_height[video_slot] : RK_CANVAS_HEIGHT;
 
     struct rk_osd_state *osd = &g_shared_canvas->osd;
     rk_osd_write_begin(osd);
@@ -2409,7 +2742,7 @@ static void render_canvas(void)
     header->magic = RK_NV12_MAGIC;
     header->w = CW;
     header->h = height;
-    header->seq = ++g_canvas_seq;
+    header->seq = __atomic_add_fetch(&g_canvas_seq, 1u, __ATOMIC_RELAXED);
     header->mode = S.mode;
     header->freq_mhz = S.freq_mhz;
     header->signal_db = S.dbm;
@@ -2417,39 +2750,41 @@ static void render_canvas(void)
     header->hsync_score = S.hsync;
     header->published_ms = now_ms();
     u32 source = show_lock ? g_disp_slot_seq[video_slot] : 0u;
+    u32 pub_seq = has_video ? g_disp_slot_seq[video_slot] : 0u;
     header->reserved[RK_CANVAS_FIELD_SEQ] = source;
     header->reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
     header->reserved[RK_CANVAS_PQ] = rk_canvas_pq(rk_cvbs_picture(), rk_cvbs_pq_level(),
-                                                  show_lock ? g_disp_slot_vshift[video_slot] : 0);
+                                                  has_video ? g_disp_slot_vshift[video_slot] : 0);
     rk_canvas_set_rx_us(header, g_bench && source ? g_disp_rx_us[video_slot] : 0u);
-    rk_canvas_publish(g_shared_canvas, slot);
-    if (g_canvas_viewer) {
-        u64 wake = 1u;
-        (void)sys_write(g_canvas_event, &wake, sizeof(wake));
-    } else {
-        static u64 last_file_ms;
-        u64 t = now_ms();
-        if (!last_file_ms || t - last_file_ms >= FILE_CANVAS_MIN_MS) {
-            last_file_ms = t;
-            slot_to_argb(&frame->pixels, height);
-            struct rk_osd_ops ops = { 0, file_fill, file_shade };
-            rk_osd_draw(osd, &ops);
-            g_file_canvas.hdr = *header;
-            g_file_canvas.hdr.magic = RK_CANVAS_MAGIC;
-            g_file_canvas.hdr.h = CH;
-            if (g_bench) bench_count_copy(&g_canvas_frame_copy_bytes, sizeof(g_file_canvas.argb));
-            (void)write_file_atomic(g_canvas_path, &g_file_canvas, sizeof(g_file_canvas));
+    if (canvas_publish_monotonic(slot, obs_epoch, pub_seq, pub_seq == 0u, obs_seq)) {
+        if (g_canvas_viewer) {
+            u64 wake = 1u;
+            (void)sys_write(g_canvas_event, &wake, sizeof(wake));
+        } else {
+            static u64 last_file_ms;
+            u64 t = now_ms();
+            if (!last_file_ms || t - last_file_ms >= FILE_CANVAS_MIN_MS) {
+                last_file_ms = t;
+                slot_to_argb(&frame->pixels, height);
+                struct rk_osd_ops ops = { 0, file_fill, file_shade };
+                rk_osd_draw(osd, &ops);
+                g_file_canvas.hdr = *header;
+                g_file_canvas.hdr.magic = RK_CANVAS_MAGIC;
+                g_file_canvas.hdr.h = CH;
+                if (g_bench) bench_count_copy(&g_canvas_frame_copy_bytes, sizeof(g_file_canvas.argb));
+                (void)write_file_atomic(g_canvas_path, &g_file_canvas, sizeof(g_file_canvas));
+            }
         }
-    }
-    if (source && source != g_published_field_seq) {
-        g_published_field_seq = source;
-        g_canvas_published++;
-        u64 received = g_disp_rx_us[video_slot];
-        g_rx_to_publish_us = received ? now_us() - received : 0u;
-        if (g_bench && received) {
-            g_bench_latency[rk_bench_latency_bin(g_rx_to_publish_us)]++;
-            if (g_rx_to_publish_us > g_bench_latency_max_us)
-                g_bench_latency_max_us = g_rx_to_publish_us;
+        if (source && source != g_published_field_seq) {
+            g_published_field_seq = source;
+            g_canvas_published++;
+            u64 received = g_disp_rx_us[video_slot];
+            g_rx_to_publish_us = received ? now_us() - received : 0u;
+            if (g_bench && received) {
+                g_bench_latency[rk_bench_latency_bin(g_rx_to_publish_us)]++;
+                if (g_rx_to_publish_us > g_bench_latency_max_us)
+                    g_bench_latency_max_us = g_rx_to_publish_us;
+            }
         }
     }
     rk_canvas_release_slot(g_canvas_reserved, slot);
@@ -2636,7 +2971,7 @@ static void write_status(void)
     static u32 last_blocks, last_fields, last_drops, last_resync, last_rx_away, last_gap_overrun;
     static u32 last_gap_away, last_gap_other, last_shed, last_req_err, last_skipped;
     /* Each scan entry can use five frequency digits, a signed 16-bit level and separators. */
-    char buf[3072 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
+    char buf[4096 + MAX_SCAN * sizeof("65535:-32768,")], *p = buf;
     p = p_str(p, "mode="); p = p_str(p, S.mode == MODE_ANALOG ? "analog" : (S.mode == MODE_SCANNING ? "scanning" : "digital"));
     p = p_str(p, "\ndemod=");
     p = p_str(p, ldi(&g_quad_failed) ? "unavailable" : "quadversity");
@@ -2715,6 +3050,8 @@ static void write_status(void)
                                             ldi(&g_fg_active) ? "active" : "standby");
     p = p_str(p, "\nfast_gain_db="); p = p_s64(p, ldi(&g_fg_db));
     p = p_str(p, "\nfast_gain_blocks="); p = p_u64(p, g_fg_blocks);
+    p = p_str(p, "\nfast_gain_handoffs="); p = p_u64(p, g_fg_handoffs);
+    p = p_str(p, "\nfast_gain_watchdog="); p = p_u64(p, g_fg_watchdog);
     p = p_str(p, "\ndc_slow="); p = p_u64(p, (u64)g_dc_slow_cfg);
     p = p_str(p, "\nst_shed="); p = p_u64(p, work_delta(&st_shed, &last_shed));
     p = p_str(p, "\nst_backlog_max_us="); p = p_u64(p, __atomic_exchange_n(&g_backlog_max_us, 0u, __ATOMIC_RELAXED));
@@ -2739,6 +3076,30 @@ static void write_status(void)
         p = p_str(p, "\nst_iter_max_us="); p = p_u64(p, __atomic_exchange_n(&g_it_max_us, 0u, __ATOMIC_RELAXED));
         p = p_str(p, "\nst_rx_gap3="); p = p_u64(p, __atomic_exchange_n(&g_rx_gap3, 0u, __ATOMIC_RELAXED));
         p = p_str(p, "\nst_rx_gap_max_us="); p = p_u64(p, __atomic_exchange_n(&g_rx_gap_max_us, 0u, __ATOMIC_RELAXED));
+        {
+            u32 qh[RK_STAGE_HIST_BINS], bh[RK_STAGE_HIST_BINS], ih[RK_STAGE_HIST_BINS];
+            for (unsigned i = 0; i < RK_STAGE_HIST_BINS; i++) {
+                qh[i] = __atomic_exchange_n(&g_q_age_hist[i], 0u, __ATOMIC_RELAXED);
+                bh[i] = __atomic_exchange_n(&g_dec_backlog_hist[i], 0u, __ATOMIC_RELAXED);
+                ih[i] = __atomic_exchange_n(&g_demod_it_hist[i], 0u, __ATOMIC_RELAXED);
+            }
+            p = p_str(p, "\nst_q_age_p50_us="); p = p_u64(p, rk_stage_hist_pct_us(qh, RK_STAGE_HIST_BINS, RK_STAGE_HIST_STEP_US, 50u));
+            p = p_str(p, "\nst_q_age_p95_us="); p = p_u64(p, rk_stage_hist_pct_us(qh, RK_STAGE_HIST_BINS, RK_STAGE_HIST_STEP_US, 95u));
+            p = p_str(p, "\nst_q_age_p99_us="); p = p_u64(p, rk_stage_hist_pct_us(qh, RK_STAGE_HIST_BINS, RK_STAGE_HIST_STEP_US, 99u));
+            p = p_str(p, "\nst_dec_backlog_p50_us="); p = p_u64(p, rk_stage_hist_pct_us(bh, RK_STAGE_HIST_BINS, RK_STAGE_HIST_STEP_US, 50u));
+            p = p_str(p, "\nst_dec_backlog_p95_us="); p = p_u64(p, rk_stage_hist_pct_us(bh, RK_STAGE_HIST_BINS, RK_STAGE_HIST_STEP_US, 95u));
+            p = p_str(p, "\nst_dec_backlog_p99_us="); p = p_u64(p, rk_stage_hist_pct_us(bh, RK_STAGE_HIST_BINS, RK_STAGE_HIST_STEP_US, 99u));
+            p = p_str(p, "\nst_iter_p95_us="); p = p_u64(p, rk_stage_hist_pct_us(ih, RK_STAGE_HIST_BINS, RK_STAGE_HIST_STEP_US, 95u));
+            p = p_str(p, "\nst_iter_p99_us="); p = p_u64(p, rk_stage_hist_pct_us(ih, RK_STAGE_HIST_BINS, RK_STAGE_HIST_STEP_US, 99u));
+            p = p_str(p, "\nst_dec_cancelled="); p = p_u64(p, rk_cvbs_decode_cancelled());
+        }
+        if (g_shared_canvas) {
+            p = p_str(p, "\nbeam_shown="); p = p_u64(p, __atomic_load_n(&g_shared_canvas->beam.shown, __ATOMIC_RELAXED));
+            p = p_str(p, "\nbeam_misses="); p = p_u64(p, __atomic_load_n(&g_shared_canvas->beam.misses, __ATOMIC_RELAXED));
+            p = p_str(p, "\nbeam_late="); p = p_u64(p, __atomic_load_n(&g_shared_canvas->beam.late_stripes, __ATOMIC_RELAXED));
+            p = p_str(p, "\nbeam_syncs="); p = p_u64(p, __atomic_load_n(&g_shared_canvas->beam.panel_syncs, __ATOMIC_RELAXED));
+            p = p_str(p, "\nbeam_lead_us="); p = p_s64(p, (s64)__atomic_load_n(&g_shared_canvas->beam.lead_us, __ATOMIC_RELAXED));
+        }
     }
     p = p_str(p, "\nagc_state="); p = p_u64(p, S.agc ? S.agc - 1u : 0u);
     p = p_str(p, "\nagc_level="); p = p_u64(p, S.level);
@@ -2899,7 +3260,7 @@ static void handle_line_cmd(const char *line)
         g_s2prof_on = parse_u32(line + 7, NULL) != 0u;
     } else if (starts_with(line, "record ")) {
         u32 mb = parse_u32(line + 7, NULL);
-        if (mb >= 1u && mb <= REC_MAX_MB && !ldi(&g_rec_want)) sti(&g_rec_want, (int)(mb << 20));
+        if (mb >= 1u && mb <= REC_MAX_MB) rec_arm(mb << 20);
     } else if (starts_with(line, "set-mode analog")) {
         const char *f = line;
         u32 mhz = 0;
@@ -3058,11 +3419,19 @@ static void load_config_files(void)
         if (blocks >= 2u && blocks <= 40u) {
             g_sb_skip = blocks;
             g_sb_keep = blocks / 3u ? blocks / 3u : 1u;
+            g_sb_skip_override = 1;
         }
+    }
+    scpy(path, g_ipc_dir); scat(path, "/backlog_skip_us");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) {
+        t[n] = 0;
+        u32 us = parse_u32(t, NULL);
+        if (us >= 2000u && us <= 100000u) g_sb_skip_us = us;
     }
     scpy(path, g_ipc_dir); scat(path, "/short_blocks");
     n = read_file(path, t, sizeof(t) - 1);
-    if (n > 0) { t[n] = 0; g_short_blocks = parse_u32(t, NULL) != 0; }
+    if (n > 0) { t[n] = 0; g_short_blocks = (int)parse_u32(t, NULL); }
     scpy(path, g_ipc_dir); scat(path, "/usb_window_blocks");
     n = read_file(path, t, sizeof(t) - 1);
     if (n > 0) {
@@ -3112,6 +3481,26 @@ static void load_config_files(void)
     scpy(path, g_ipc_dir); scat(path, "/pq_col_lo");
     n = read_file(path, t, sizeof(t) - 1);
     if (n > 0) { t[n] = 0; rk_cvbs_set_pq_col_lo((float)parse_u32(t, NULL) / 10.0f); }
+    scpy(path, g_ipc_dir); scat(path, "/pq_col_hi");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; rk_cvbs_set_pq_col_hi((float)parse_u32(t, NULL) / 10.0f); }
+    scpy(path, g_ipc_dir); scat(path, "/pq_click_w");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; rk_cvbs_set_pq_click_w(parse_u32(t, NULL)); }
+    scpy(path, g_ipc_dir); scat(path, "/black_lift");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; rk_cvbs_set_black_lift(parse_u32(t, NULL)); }
+    scpy(path, g_ipc_dir); scat(path, "/pq_core");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) { t[n] = 0; rk_cvbs_set_pq_core(parse_u32(t, NULL)); }
+    scpy(path, g_ipc_dir); scat(path, "/ntsc_setup");
+    n = read_file(path, t, sizeof(t) - 1);
+    if (n > 0) {
+        t[n] = 0;
+        if (starts_with(t, "off") || t[0] == '0') rk_cvbs_set_setup_mode(0);
+        else if (starts_with(t, "on") || t[0] == '1') rk_cvbs_set_setup_mode(1);
+        else rk_cvbs_set_setup_mode(2);
+    }
     /* RX-away fence threshold in level codes (0.376 dB each); 0 disables. Default g_fence_drop. */
     scpy(path, g_ipc_dir); scat(path, "/rx_fence");
     n = read_file(path, t, sizeof(t) - 1);
@@ -3219,11 +3608,8 @@ int c_main(int argc, char **argv)
             nap_us(stream_live() ? 5000u : 50000u);
         }
         u64 t = now_ms();
-        if (t - last_cmd_poll >= 100u) { last_cmd_poll = t; poll_cmd_file(); }
-        if (S.live && S.mode == MODE_ANALOG && !ldi(&g_reader_busy) && g_usb < 0 && t >= retry_usb_at) {
-            retry_usb_at = t + 1000u;
-            if (tune_to(S.freq_mhz) < 0) usb_close();
-        }
+        /* Publish completed fields before periodic command/status/capture file I/O so
+         * filesystem latency on /dev or /data never delays canvas handoff to analog_view. */
         if (stream_live()) {
             /* continuous stream: the threads do the work, the main thread draws */
             static u32 seen_seq, rendered_seq;
@@ -3291,19 +3677,30 @@ int c_main(int argc, char **argv)
             }
             S.hsync = S.locked ? 100u : 0u;
             S.std = S.locked ? (u32)g_demod.detected_std : 0u;
-            if (S.locked) { g_last_lock_ms = now_ms(); g_last_std = S.std; }
             if (S.live && sq != rendered_seq && nu - last_render >= RENDER_MIN_US) {
                 rendered_seq = sq;
                 last_render = nu;
-                render_canvas();
-                S.t_render += now_us() - nu; S.n_frames++;
-                S.frames++;
+                u32 dsq = ld_acq(&g_disp_direct_seq);
+                if (g_canvas_viewer && dsq && (s32)(dsq - sq) >= 0) {
+                    /* Field already published directly by field_done(); only refresh OSD state. */
+                    struct rk_osd_state *osd = &g_shared_canvas->osd;
+                    rk_osd_write_begin(osd);
+                    osd_state(osd, S.locked, S.std);
+                    rk_osd_write_end(osd);
+                    S.n_frames++;
+                    S.frames++;
+                } else {
+                    render_canvas();
+                    S.t_render += now_us() - nu; S.n_frames++;
+                    S.frames++;
+                }
             } else if (S.live && now_ms() - last_field_ms > 300u && nu - last_render >= 200000u) {
-                last_render = nu;          /* no fields: keep the canvas fresh (NO VIDEO / hold) */
+                last_render = nu;          /* no fields: keep the canvas fresh while waiting on stream */
                 render_canvas();
             }
         } else if (ldi(&g_stream_want)) {
             stream_pause();
+            st_rel(&g_disp_direct_seq, 0u);
             S.locked = 0;
             S.hsync = 0;
         }
@@ -3319,6 +3716,12 @@ int c_main(int argc, char **argv)
                 render_canvas();
             }
         }
+        if (t - last_cmd_poll >= 100u) { last_cmd_poll = t; poll_cmd_file(); }
+        if (S.live && S.mode == MODE_ANALOG && !ldi(&g_reader_busy) && g_usb < 0 && t >= retry_usb_at) {
+            retry_usb_at = t + 1000u;
+            if (tune_to(S.freq_mhz) < 0) usb_close();
+        }
+        rec_service();
         if (t - last_status >= 1000u) { last_status = t; write_status(); }
     }
     stream_pause();

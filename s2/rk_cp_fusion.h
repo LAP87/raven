@@ -21,6 +21,11 @@ enum {
     RK_CP_D_CP_CYCLES_MIN,
     /* AP side again: the phase of a chunk (rk_cp_phase), and the gap between two pushes */
     RK_CP_D_AP_PHASE_LAST, RK_CP_D_AP_PHASE_MAX, RK_CP_D_AP_GAP_LAST, RK_CP_D_AP_GAP_MAX,
+    /* CP side on its own 32-byte cache line (words 24..25 = +0x60..+0x64, < 32 words):
+     *   RK_CP_D_WEIGHTS: packed real QuadFusion antenna weights w0|(w1<<8)|(w2<<16)|(w3<<24) (0..255 each)
+     *   RK_CP_D_CLIP:    (clip_count << 16) | peak_mag from strided real ADC IQ peak/clip probe */
+    RK_CP_D_WEIGHTS = 24,
+    RK_CP_D_CLIP = 25,
     RK_CP_D_N
 };
 /* bench: the CP's stock MPU map, 36 words (rk_cp_fusion.c cp_dump_mpu) */

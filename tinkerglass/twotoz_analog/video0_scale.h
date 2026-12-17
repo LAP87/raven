@@ -170,6 +170,50 @@ static __attribute__((noinline)) void v0_vertical(const uint8_t *m, const uint8_
 #endif
 }
 
+/* Multi-row vertical Catmull-Rom: loads the four shared source vectors (m, a, b, p) ONCE
+ * and emits cnt (1..4) output rows at their respective quarter phases directly into dst. */
+static __attribute__((noinline)) void v0_vertical_multi(const uint8_t *m, const uint8_t *a,
+                                                        const uint8_t *b, const uint8_t *p,
+                                                        const unsigned *phases, uint8_t *const *outs,
+                                                        unsigned cnt, unsigned width)
+{
+    if (cnt == 1u) {
+        v0_vertical(m, a, b, p, phases[0], outs[0], width);
+        return;
+    }
+#ifdef __aarch64__
+    uint8x16_t w0[4], w1[4], w2[4], w3[4];
+    for (unsigned k = 0; k < cnt; ++k) {
+        const uint8_t *w = v0_vw[phases[k]];
+        w0[k] = vdupq_n_u8(w[0]);
+        w1[k] = vdupq_n_u8(w[1]);
+        w2[k] = vdupq_n_u8(w[2]);
+        w3[k] = vdupq_n_u8(w[3]);
+    }
+    for (unsigned x = 0; x < width; x += 16) {
+        const uint8x16_t vm = vld1q_u8(m + x);
+        const uint8x16_t va = vld1q_u8(a + x);
+        const uint8x16_t vb = vld1q_u8(b + x);
+        const uint8x16_t vp = vld1q_u8(p + x);
+        for (unsigned k = 0; k < cnt; ++k) {
+            if (!phases[k]) {
+                vst1q_u8(outs[k] + x, va);
+            } else {
+                vst1q_u8(outs[k] + x, V0_CUBIC_NEON(vm, va, vb, vp, w0[k], w1[k], w2[k], w3[k], 7));
+            }
+        }
+    }
+#else
+    for (unsigned x = 0; x < width; ++x) {
+        const int mv = m[x], av = a[x], bv = b[x], pv = p[x];
+        for (unsigned k = 0; k < cnt; ++k) {
+            if (!phases[k]) outs[k][x] = (uint8_t)av;
+            else outs[k][x] = v0_cubic_px(mv, av, bv, pv, v0_vw[phases[k]], 7);
+        }
+    }
+#endif
+}
+
 /* docs/PICTURE-PLAN.md: the picture level of the field being scaled (0..256, from the canvas
  * header). Sharpening a noisy field sharpens its noise, so it fades out with the level. */
 static unsigned v0_pq_level;
@@ -219,36 +263,108 @@ static inline void v0_detail(const uint8_t *in, uint8_t *out)
  * two land half a field line apart, as they were filmed. Chroma rows are left in place. */
 static int v0_vshift;
 
-static inline void v0_resample(const struct v0_filter *f, const uint8_t *src,
-                               unsigned height, unsigned first, unsigned end,
-                               unsigned top, unsigned bottom, unsigned uv,
-                               uint8_t *dst, unsigned stride,
-                               void *ctx, int (*active)(void *, unsigned, unsigned),
-                               void (*blend)(void *, unsigned, unsigned, uint8_t *))
+/* Field-scoped 4-row horizontal cubic cache: preserves horizontally-filtered rows across
+ * streaming stripe calls of the same field (keyed by plane, source generation, geometry,
+ * picture settings, and caller-owned worker instance). */
+struct v0_row_cache {
+    uint8_t rows[4][1920] __attribute__((aligned(64)));
+    unsigned tag[4];
+    unsigned width, height, uv, pq_level;
+    int vshift;
+    uint32_t gen;
+    const uint8_t *src_base;
+    uint32_t hits, misses;
+};
+
+static inline void v0_row_cache_reset(struct v0_row_cache *rc)
 {
-    uint8_t cache[4][1920] __attribute__((aligned(64)));
-    unsigned tag[4] = {~0u, ~0u, ~0u, ~0u};
+    if (!rc) return;
+    rc->tag[0] = rc->tag[1] = rc->tag[2] = rc->tag[3] = ~0u;
+    rc->gen = 0u;
+    rc->src_base = NULL;
+}
+
+static inline void v0_resample_cached(const struct v0_filter *f, const uint8_t *src,
+                                      unsigned height, unsigned first, unsigned end,
+                                      unsigned avail_end, unsigned top, unsigned bottom,
+                                      unsigned uv, uint8_t *dst, unsigned stride,
+                                      void *ctx, int (*active)(void *, unsigned, unsigned),
+                                      void (*blend)(void *, unsigned, unsigned, uint8_t *),
+                                      struct v0_row_cache *rc, uint32_t gen,
+                                      const uint8_t *src_base)
+{
+    uint8_t local_cache[4][1920] __attribute__((aligned(64)));
+    unsigned local_tag[4] = {~0u, ~0u, ~0u, ~0u};
     /* sharpening: full on a clean field, none from half the picture level up */
     const unsigned pq = v0_pq_level < 128u ? v0_pq_level : 128u;
     const unsigned d_floor = 3u + pq / 32u, d_cap = 12u * (128u - pq) / 128u;
     const int shift = uv ? 0 : v0_vshift < -3 ? -3 : v0_vshift > 3 ? 3 : v0_vshift;
+    uint8_t (*cache)[1920] = local_cache;
+    unsigned *tag = local_tag;
+    if (rc) {
+        if (rc->width != f->width || rc->height != height || rc->uv != uv ||
+            rc->pq_level != pq || rc->vshift != shift || rc->gen != gen ||
+            rc->src_base != src_base) {
+            rc->tag[0] = rc->tag[1] = rc->tag[2] = rc->tag[3] = ~0u;
+            rc->width = f->width;
+            rc->height = height;
+            rc->uv = uv;
+            rc->pq_level = pq;
+            rc->vshift = shift;
+            rc->gen = gen;
+            rc->src_base = src_base;
+        }
+        cache = rc->rows;
+        tag = rc->tag;
+    }
+    unsigned max_row = avail_end > end ? avail_end : end;
+    if (max_row > height) max_row = height;
+    unsigned min_row = src_base ? 0u : first;
     unsigned panel = 1080 >> uv, pad = (1920 - f->width) / 2;
-    for (unsigned y = top; y < bottom; ++y) {
-        /* Centre aligned, clamp to published stripe boundaries. */
+    for (unsigned y = top; y < bottom; ) {
+        /* Centre aligned; use true lookahead within [min_row, max_row) when available. */
         int q = (int)(((2*y+1)*height*2 + panel/2) / panel) - 2 - shift;
-        if (q < (int)first*4) q = first*4;
-        if (q > (int)(end-1)*4) q = (end-1)*4;
+        if (q < (int)min_row*4) q = (int)min_row*4;
+        if (q > (int)(max_row-1)*4) q = (int)(max_row-1)*4;
         unsigned a = (unsigned)q / 4, rows[4];
         for (unsigned k = 0; k < 4; ++k) {
             int i = (int)a - 1 + (int)k;
-            if (i < (int)first) i = first;
-            if (i > (int)end - 1) i = end - 1;
+            if (i < (int)min_row) i = (int)min_row;
+            if (i < (int)first && !src_base && tag[(unsigned)i & 3u] != (unsigned)i) i = (int)first;
+            if (i > (int)max_row - 1) i = (int)max_row - 1;
             rows[k] = (unsigned)i;
         }
-        for (unsigned k = (q & 3) ? 0 : 1; k < ((q & 3) ? 4u : 2u); ++k) {
+        /* Group up to 4 consecutive non-blended output rows that share the exact same 4 source rows. */
+        unsigned phases[4];
+        uint8_t *outs[4];
+        unsigned cnt = 1u;
+        phases[0] = (unsigned)q & 3u;
+        int need_blend = active && active(ctx, y, uv);
+        if (!need_blend) {
+            outs[0] = dst + y * stride + pad;
+            while (cnt < 4u && y + cnt < bottom) {
+                unsigned y2 = y + cnt;
+                if (active && active(ctx, y2, uv)) break;
+                int q2 = (int)(((2*y2+1)*height*2 + panel/2) / panel) - 2 - shift;
+                if (q2 < (int)min_row*4) q2 = (int)min_row*4;
+                if (q2 > (int)(max_row-1)*4) q2 = (int)(max_row-1)*4;
+                unsigned a2 = (unsigned)q2 / 4;
+                if (a2 != a) break;
+                phases[cnt] = (unsigned)q2 & 3u;
+                outs[cnt] = dst + y2 * stride + pad;
+                cnt++;
+            }
+        }
+        int any_nonzero = 0;
+        for (unsigned k = 0; k < cnt; ++k) if (phases[k]) { any_nonzero = 1; break; }
+        for (unsigned k = any_nonzero ? 0u : 1u; k < (any_nonzero ? 4u : 2u); ++k) {
             unsigned i = rows[k];
-            if (tag[i&3] == i) continue;
-            const uint8_t *line = src + (i-first)*640;
+            if (tag[i&3] == i) {
+                if (rc) rc->hits++;
+                continue;
+            }
+            if (rc) rc->misses++;
+            const uint8_t *line = src_base ? (src_base + i*640) : (src + (i-first)*640);
             uint8_t detail[640] __attribute__((aligned(64)));
             if (!uv && d_cap) {
                 v0_detail_k(line, detail, d_floor, d_cap);
@@ -257,19 +373,41 @@ static inline void v0_resample(const struct v0_filter *f, const uint8_t *src,
             v0_horizontal(f, line, cache[i&3], uv);
             tag[i&3] = i;
         }
-        uint8_t scratch[1920] __attribute__((aligned(64)));
-        uint8_t *target = dst + y*stride;
-        uint8_t *row = active && active(ctx, y, uv) ? scratch : target;
-        if (pad) {
-            memset(row, uv ? 128 : 16, pad);
-            memset(row+1920-pad, uv ? 128 : 16, pad);
-        }
-        v0_vertical(cache[rows[0]&3], cache[rows[1]&3], cache[rows[2]&3], cache[rows[3]&3],
-                    q & 3, row+pad, f->width);
-        if (row == scratch) {
-            blend(ctx, y, uv, row);
-            memcpy(target, row, 1920);
+        if (need_blend) {
+            uint8_t scratch[1920] __attribute__((aligned(64)));
+            uint8_t *target = dst + y*stride;
+            if (pad) {
+                memset(scratch, uv ? 128 : 16, pad);
+                memset(scratch+1920-pad, uv ? 128 : 16, pad);
+            }
+            v0_vertical(cache[rows[0]&3], cache[rows[1]&3], cache[rows[2]&3], cache[rows[3]&3],
+                        phases[0], scratch+pad, f->width);
+            blend(ctx, y, uv, scratch);
+            memcpy(target, scratch, 1920);
+            y++;
+        } else {
+            if (pad) {
+                for (unsigned k = 0; k < cnt; ++k) {
+                    uint8_t *target = dst + (y + k) * stride;
+                    memset(target, uv ? 128 : 16, pad);
+                    memset(target + 1920 - pad, uv ? 128 : 16, pad);
+                }
+            }
+            v0_vertical_multi(cache[rows[0]&3], cache[rows[1]&3], cache[rows[2]&3], cache[rows[3]&3],
+                              phases, outs, cnt, f->width);
+            y += cnt;
         }
     }
+}
+
+static inline void v0_resample(const struct v0_filter *f, const uint8_t *src,
+                               unsigned height, unsigned first, unsigned end,
+                               unsigned top, unsigned bottom, unsigned uv,
+                               uint8_t *dst, unsigned stride,
+                               void *ctx, int (*active)(void *, unsigned, unsigned),
+                               void (*blend)(void *, unsigned, unsigned, uint8_t *))
+{
+    v0_resample_cached(f, src, height, first, end, end, top, bottom, uv, dst, stride,
+                       ctx, active, blend, NULL, 0u, NULL);
 }
 #endif

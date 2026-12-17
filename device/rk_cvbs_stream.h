@@ -37,6 +37,11 @@ int rk_cvbs_acc(void);
 void rk_cvbs_set_chroma_pct(unsigned pct);
 void rk_cvbs_set_acc_hold(int v);
 void rk_cvbs_set_pq_col_lo(float v);
+void rk_cvbs_set_pq_col_hi(float v);
+void rk_cvbs_set_pq_click_w(unsigned permille);
+void rk_cvbs_set_black_lift(unsigned permille);
+void rk_cvbs_set_pq_core(unsigned codes);
+void rk_cvbs_set_setup_mode(int mode);
 unsigned rk_cvbs_chroma_pct(void);
 /* Picture: noise-adaptive filtering (docs/PICTURE-PLAN.md). Mode 0 sharp (the old pixels, bit for
  * bit), 1 auto (the level follows the measured noise), 2 rescue (the strongest level, no colour).
@@ -101,7 +106,14 @@ struct rk_cvbs_field_end {
 void rk_cvbs_set_field_end(void (*field_end)(const struct rk_cvbs_field_end *f));
 void rk_cvbs_set_field_tag(uint64_t tag);
 int rk_cvbs_field_async(void);   /* 1 when field ends go to the callback (no drain) */
+void rk_cvbs_set_release_wake(void (*wake)(void));
 void rk_cvbs_decode_drain(void);
+/* Bounded overload recovery: cancel queued obsolete pixel work while letting any
+ * in-flight worker batch finish safely so sample/buffer ownership stays exact. */
+void rk_cvbs_decode_cancel(void);
+uint32_t rk_cvbs_decode_cancelled(void);
+void rk_cvbs_set_nonblocking(int on);
+uint32_t rk_cvbs_decode_omitted(void);
 unsigned rk_cvbs_decode_pending(void);
 /* The queued lines as time on the screen: pending lines x the workers' measured time per line
  * (rk_cvbs_set_clock gives the clock; without one, or before a measurement, a line period).

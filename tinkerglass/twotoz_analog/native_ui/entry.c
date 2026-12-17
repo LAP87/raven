@@ -181,7 +181,7 @@ static void leave_step(void)
 
 static void stock_ui_step(void)
 {
-    char status[256] = "", msg[STOCK_UI_MESSAGE] = "";
+    char status[256] = "", std_status[256] = "", msg[STOCK_UI_MESSAGE] = "";
     int on = view_runs();
     int connecting = 0;
     if (on && read_file(g_status, status, sizeof status) > 0) {
@@ -194,8 +194,9 @@ static void stock_ui_step(void)
             msg[len] = 0;
         }
     }
+    if (on) (void)read_file(RK_ANALOG_IPC "/analog.status", std_status, sizeof std_status);
     stock_ui_set(on, connecting, msg);
-    record_step(on);
+    record_step(on, std_status);
 }
 
 static void *worker(void *arg)

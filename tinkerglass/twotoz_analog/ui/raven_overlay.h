@@ -32,12 +32,14 @@
 #define RAVEN_OVL_BLOCKS (RAVEN_OVL_W / 16u)
 #define RAVEN_OVL_FLAT 0x80000000u
 #define RAVEN_OVL_OPAQUE 0x40000000u   /* every ia is 0: the block is a plain store */
-/* worst case: every block of every row has its own bytes (32 per luma block, 24 per chroma) */
-#define RAVEN_OVL_POOL (RAVEN_OVL_H * RAVEN_OVL_BLOCKS * 32u + RAVEN_OVL_H / 2u * RAVEN_OVL_BLOCKS * 24u)
+/* worst case per row pair (2 luma rows + 1 chroma row): 2*120*32 + 120*24 = 10560 bytes */
+#define RAVEN_OVL_PAIR_BYTES (2u * RAVEN_OVL_BLOCKS * 32u + RAVEN_OVL_BLOCKS * 24u)
+#define RAVEN_OVL_POOL ((RAVEN_OVL_H / 2u) * RAVEN_OVL_PAIR_BYTES)
 
 struct raven_ovl {
     uint8_t b0[RAVEN_OVL_H], b1[RAVEN_OVL_H];            /* luma row: blocks [b0, b1); equal: none */
     uint8_t c0[RAVEN_OVL_H / 2], c1[RAVEN_OVL_H / 2];    /* chroma row (960 U,V pairs) */
+    uint8_t y_lit[RAVEN_OVL_H], c_lit[RAVEN_OVL_H / 2];  /* literal block counts per row (for dirty updates) */
     /* per block: RAVEN_OVL_FLAT | ia << 8 | pre (luma), RAVEN_OVL_FLAT | ia << 16 | v << 8 | u
      * (chroma), else the block's byte offset in pool: luma pre[16] ia[16], chroma uv[16] ia[8];
      * RAVEN_OVL_OPAQUE on either: no ia is above 0 */
@@ -98,20 +100,17 @@ static inline int raven_row_blank(const uint32_t *p, unsigned *l, unsigned *r)
     return 0;
 }
 
-/* Rebuild from an ARGB canvas. Only rows [top, bottom) are looked at; every other row is empty. */
-static inline void raven_ovl_build(struct raven_ovl *o, const uint32_t *argb, unsigned top, unsigned bottom)
+/* Encode one 2-row pair (luma 2*cy, 2*cy+1 and chroma cy) into its dedicated pool slice. */
+static inline void raven_ovl_encode_pair(struct raven_ovl *o, const uint32_t *argb, unsigned cy)
 {
-    if (bottom > RAVEN_OVL_H) bottom = RAVEN_OVL_H;
-    top &= ~1u;
-    bottom = (bottom + 1u) & ~1u;
-    memset(o->b0, 0, sizeof o->b0);
-    memset(o->b1, 0, sizeof o->b1);
-    memset(o->c0, 0, sizeof o->c0);
-    memset(o->c1, 0, sizeof o->c1);
-    o->rows = o->literal = 0;
-    size_t used = 0;
+    size_t used = (size_t)cy * RAVEN_OVL_PAIR_BYTES;
     uint8_t pre[16], ia[16], uv[16], cia[8];
-    for (unsigned y = top; y < bottom; y++) {
+    for (unsigned sub = 0; sub < 2u; sub++) {
+        unsigned y = 2u * cy + sub;
+        if (o->b0[y] != o->b1[y]) o->rows--;
+        o->literal -= o->y_lit[y];
+        o->b0[y] = o->b1[y] = 0;
+        o->y_lit[y] = 0;
         const uint32_t *p = argb + (size_t)y * RAVEN_OVL_W;
         unsigned l, r;
         if (raven_row_blank(p, &l, &r)) continue;
@@ -122,6 +121,11 @@ static inline void raven_ovl_build(struct raven_ovl *o, const uint32_t *argb, un
         uint32_t last = 0;
         uint8_t lp = 0, la = 255;          /* a transparent pixel: pre 0, ia 255 (identity) */
         for (unsigned b = bl; b < br; b++) {
+            const uint64_t *p64 = (const uint64_t *)(p + 16u * b);
+            if (!(p64[0] | p64[1] | p64[2] | p64[3] | p64[4] | p64[5] | p64[6] | p64[7])) {
+                o->yb[y][b] = RAVEN_OVL_FLAT | (255u << 8);
+                continue;
+            }
             int flat = 1;
             for (unsigned k = 0; k < 16u; k++) {
                 uint32_t c = p[16u * b + k];
@@ -139,55 +143,91 @@ static inline void raven_ovl_build(struct raven_ovl *o, const uint32_t *argb, un
                 memcpy(o->pool + used, pre, 16);
                 memcpy(o->pool + used + 16u, ia, 16);
                 used += 32u;
+                o->y_lit[y]++;
                 o->literal++;
             }
         }
     }
-    for (unsigned cy = top / 2u; cy < bottom / 2u; cy++) {
-        unsigned y0 = 2u * cy, y1 = y0 + 1u;
-        unsigned bl = 255, br = 0;
-        if (o->b0[y0] != o->b1[y0]) { bl = o->b0[y0]; br = o->b1[y0]; }
-        if (o->b0[y1] != o->b1[y1]) {
-            if (o->b0[y1] < bl) bl = o->b0[y1];
-            if (o->b1[y1] > br) br = o->b1[y1];
+    o->literal -= o->c_lit[cy];
+    o->c0[cy] = o->c1[cy] = 0;
+    o->c_lit[cy] = 0;
+    unsigned y0 = 2u * cy, y1 = y0 + 1u;
+    unsigned bl = 255, br = 0;
+    if (o->b0[y0] != o->b1[y0]) { bl = o->b0[y0]; br = o->b1[y0]; }
+    if (o->b0[y1] != o->b1[y1]) {
+        if (o->b0[y1] < bl) bl = o->b0[y1];
+        if (o->b1[y1] > br) br = o->b1[y1];
+    }
+    if (bl >= br) return;
+    o->c0[cy] = (uint8_t)bl;
+    o->c1[cy] = (uint8_t)br;
+    const uint32_t *p0 = argb + (size_t)y0 * RAVEN_OVL_W, *p1 = argb + (size_t)y1 * RAVEN_OVL_W;
+    uint32_t last = 0;
+    int last_ok = 0;
+    uint8_t lu = 0, lv = 0, la = 255;
+    for (unsigned b = bl; b < br; b++) {
+        const uint64_t *q0 = (const uint64_t *)(p0 + 16u * b);
+        const uint64_t *q1 = (const uint64_t *)(p1 + 16u * b);
+        if (!((q0[0] | q0[1] | q0[2] | q0[3] | q0[4] | q0[5] | q0[6] | q0[7]) |
+              (q1[0] | q1[1] | q1[2] | q1[3] | q1[4] | q1[5] | q1[6] | q1[7]))) {
+            o->cb[cy][b] = RAVEN_OVL_FLAT | (255u << 16);
+            continue;
         }
-        if (bl >= br) continue;
-        o->c0[cy] = (uint8_t)bl;
-        o->c1[cy] = (uint8_t)br;
-        const uint32_t *p0 = argb + (size_t)y0 * RAVEN_OVL_W, *p1 = argb + (size_t)y1 * RAVEN_OVL_W;
-        uint32_t last = 0;
-        int last_ok = 0;
-        uint8_t lu = 0, lv = 0, la = 255;
-        for (unsigned b = bl; b < br; b++) {
-            int flat = 1;
-            for (unsigned k = 0; k < 8u; k++) {
-                unsigned x = 16u * b + 2u * k;
-                uint32_t c = p0[x];
-                int same = p0[x + 1u] == c && p1[x] == c && p1[x + 1u] == c;   /* one colour in the 2x2 */
-                if (!(same && last_ok && c == last)) {
-                    raven_px_uv(p0, p1, x, &lu, &lv, &la);
-                    last = c;
-                    last_ok = same;
-                }
-                uv[2u * k] = lu;
-                uv[2u * k + 1u] = lv;
-                cia[k] = la;
-                flat &= lu == uv[0] && lv == uv[1] && la == cia[0];
+        int flat = 1;
+        for (unsigned k = 0; k < 8u; k++) {
+            unsigned x = 16u * b + 2u * k;
+            uint32_t c = p0[x];
+            int same = p0[x + 1u] == c && p1[x] == c && p1[x + 1u] == c;   /* one colour in the 2x2 */
+            if (!(same && last_ok && c == last)) {
+                raven_px_uv(p0, p1, x, &lu, &lv, &la);
+                last = c;
+                last_ok = same;
             }
-            int opaque = 1;
-            for (unsigned k = 0; k < 8u; k++) opaque &= cia[k] == 0;
-            if (flat) {
-                o->cb[cy][b] = RAVEN_OVL_FLAT | (opaque ? RAVEN_OVL_OPAQUE : 0u) | (uint32_t)cia[0] << 16 |
-                               (uint32_t)uv[1] << 8 | uv[0];
-            } else {
-                o->cb[cy][b] = (uint32_t)used | (opaque ? RAVEN_OVL_OPAQUE : 0u);
-                memcpy(o->pool + used, uv, 16);
-                memcpy(o->pool + used + 16u, cia, 8);
-                used += 24u;
-                o->literal++;
-            }
+            uv[2u * k] = lu;
+            uv[2u * k + 1u] = lv;
+            cia[k] = la;
+            flat &= lu == uv[0] && lv == uv[1] && la == cia[0];
+        }
+        int opaque = 1;
+        for (unsigned k = 0; k < 8u; k++) opaque &= cia[k] == 0;
+        if (flat) {
+            o->cb[cy][b] = RAVEN_OVL_FLAT | (opaque ? RAVEN_OVL_OPAQUE : 0u) | (uint32_t)cia[0] << 16 |
+                           (uint32_t)uv[1] << 8 | uv[0];
+        } else {
+            o->cb[cy][b] = (uint32_t)used | (opaque ? RAVEN_OVL_OPAQUE : 0u);
+            memcpy(o->pool + used, uv, 16);
+            memcpy(o->pool + used + 16u, cia, 8);
+            used += 24u;
+            o->c_lit[cy]++;
+            o->literal++;
         }
     }
+}
+
+/* Rebuild only dirty rows [top, bottom) incrementally without scanning/clearing outside rows. */
+static inline void raven_ovl_update_rows(struct raven_ovl *o, const uint32_t *argb, unsigned top, unsigned bottom)
+{
+    if (bottom > RAVEN_OVL_H) bottom = RAVEN_OVL_H;
+    top &= ~1u;
+    bottom = (bottom + 1u) & ~1u;
+    if (top >= bottom) return;
+    for (unsigned cy = top / 2u; cy < bottom / 2u; cy++) raven_ovl_encode_pair(o, argb, cy);
+}
+
+/* Rebuild from an ARGB canvas. Only rows [top, bottom) are looked at; every other row is empty. */
+static inline void raven_ovl_build(struct raven_ovl *o, const uint32_t *argb, unsigned top, unsigned bottom)
+{
+    if (bottom > RAVEN_OVL_H) bottom = RAVEN_OVL_H;
+    top &= ~1u;
+    bottom = (bottom + 1u) & ~1u;
+    memset(o->b0, 0, sizeof o->b0);
+    memset(o->b1, 0, sizeof o->b1);
+    memset(o->c0, 0, sizeof o->c0);
+    memset(o->c1, 0, sizeof o->c1);
+    memset(o->y_lit, 0, sizeof o->y_lit);
+    memset(o->c_lit, 0, sizeof o->c_lit);
+    o->rows = o->literal = 0;
+    for (unsigned cy = top / 2u; cy < bottom / 2u; cy++) raven_ovl_encode_pair(o, argb, cy);
 }
 
 static inline int raven_ovl_y_active(const struct raven_ovl *o, unsigned y)
