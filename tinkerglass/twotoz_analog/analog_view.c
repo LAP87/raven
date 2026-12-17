@@ -1034,7 +1034,8 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     unsigned key_mask = 3u;
     while (1) {
         uint64_t loop_us = v0_now_us();
-        int housekeep_due = !beam.target && (!last_housekeep_us || (loop_us - last_housekeep_us >= 100000u));
+        /* Periodic housekeeping remains bounded (100 ms) even when continuous beam racing keeps beam.target active. */
+        int housekeep_due = !last_housekeep_us || (loop_us - last_housekeep_us >= 100000u);
         if (housekeep_due) {
             last_housekeep_us = loop_us;
             if (stop_requested()) break;
@@ -1064,7 +1065,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             else if (V0.active && shared_canvas && !aspect.crop)
                 start_beam_mode(&beam, allow_panel_sync, use_beam);
         }
-        if (housekeep_due || (!beam.target && vm.dirty)) {
+        if (housekeep_due || ((beam.worker_up || !beam.target) && vm.dirty)) {
             /* Never block on beam.state_mu held by the SCHED_FIFO stripe worker: skip diag snapshot if busy. */
             int got_mu = !beam.state_mu_init || pthread_mutex_trylock(&beam.state_mu) == 0;
             if (got_mu) {
@@ -1134,7 +1135,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         if (frame_watch >= 0) drain_canvas_watch(&frame_watch);
         uint32_t previous_sequence = shared_sequence;
         int status = start->demod_ready ? read_canvas(&shown) : -1;
-        if (!beam.target && (!last_osd_us || (loop_us - last_osd_us >= 100000u))) {
+        if (!last_osd_us || (loop_us - last_osd_us >= 100000u)) {
             last_osd_us = loop_us;
             #ifndef RK_NO_RAVEN_MENU
             int need_raster = !vm.ready && vm_topbar_visible(&vm);

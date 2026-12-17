@@ -212,11 +212,105 @@ def test_video_deadline_isolation_invariants():
 
     # Telemetry snapshot must never spin/block on SCHED_FIFO stripe worker's state_mu.
     assert "pthread_mutex_trylock(&beam.state_mu)" in av
-    # Housekeep timing must remain throttled in genlock mode (!beam.front must not bypass 100 ms interval).
-    assert "int housekeep_due = !beam.target && (!last_housekeep_us || (loop_us - last_housekeep_us >= 100000u));" in av
-    # Event-driven key polling from poll revents + no per-frame vm_render checks on open menu alone.
+    # Housekeeping and OSD polling must stay bounded (~100 ms) even while continuous beam racing keeps beam.target active.
+    assert "int housekeep_due = !last_housekeep_us || (loop_us - last_housekeep_us >= 100000u);" in av
+    assert "if (!last_osd_us || (loop_us - last_osd_us >= 100000u))" in av
+    # Event-driven key polling from poll revents + worker/target-aware dirty flush; dead vm_poll_keys removed.
     assert "vm_poll_events(&vm, vstats.menu_allowed, key_mask, housekeep_due)" in av
-    assert "if (housekeep_due || (!beam.target && vm.dirty))" in av
-    # Low-priority UI rendering thread and incremental dirty-rect updates.
+    assert "if (housekeep_due || ((beam.worker_up || !beam.target) && vm.dirty))" in av
+    assert "vm_poll_keys" not in vm and "vm_poll_keys" not in av
+    # Low-priority UI rendering thread and incremental dirty-rect updates (single cache, no periodic full redraws).
     assert "setpriority(PRIO_PROCESS, 0, 10)" in vm
     assert "raven_ovl_update_rows(vm->ovl[back], px, dirty_t[back], dirty_b[back])" in vm
+
+
+def test_continuous_beam_housekeep_and_dirty_rect_transitions(tmp_path):
+    """Simulate continuous active beam.target across 500 ms with menu dirty transitions & delayed events;
+    verify housekeeping remains bounded (~100 ms ticks) and incremental dirty union covers menu open/close."""
+    src = tmp_path / "test_cont_beam_ui.c"
+    exe = tmp_path / ("test_cont_beam_ui.exe" if sys.platform == "win32" else "test_cont_beam_ui")
+
+    src.write_text(
+        """
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ui/raven_overlay.h"
+
+static void vm_dirty_merge_ref(unsigned *dt, unsigned *db, unsigned t, unsigned b) {
+    if (t >= b) return;
+    if (*dt >= *db) { *dt = t; *db = b; return; }
+    if (t < *dt) *dt = t;
+    if (b > *db) *db = b;
+}
+
+int main(void) {
+    /* 1. Continuous beam.target != 0 across 500 ms (step = 8 ms): housekeeping fires ~every 100 ms */
+    uint64_t last_hk = 0u, last_osd = 0u;
+    int beam_target_active = 1;
+    int worker_up = 1;
+    int vm_dirty = 0;
+    int hk_ticks = 0, osd_ticks = 0, dirty_flushes = 0;
+
+    for (uint64_t loop_us = 0u; loop_us <= 500000u; loop_us += 8000u) {
+        if (loop_us == 136000u || loop_us == 280000u) vm_dirty = 1; /* delayed key/menu transition */
+        int housekeep_due = !last_hk || (loop_us - last_hk >= 100000u);
+        if (housekeep_due) { last_hk = loop_us; hk_ticks++; }
+        if (housekeep_due || ((worker_up || !beam_target_active) && vm_dirty)) {
+            dirty_flushes++;
+            vm_dirty = 0;
+        }
+        if (!last_osd || (loop_us - last_osd >= 100000u)) {
+            last_osd = loop_us;
+            osd_ticks++;
+        }
+    }
+    assert(hk_ticks == 6);
+    assert(osd_ticks == 6);
+    assert(dirty_flushes == 8); /* 6 hk ticks + 2 immediate menu transitions even with beam_target_active */
+
+    /* 2. Incremental overlay dirty-rect union preserves prior unupdated buffer slice on double-buffered ovl */
+    uint32_t *px = calloc((size_t)RAVEN_OVL_W * RAVEN_OVL_H, sizeof(uint32_t));
+    struct raven_ovl *ovl0 = calloc(1, sizeof *ovl0);
+    struct raven_ovl *ovl1 = calloc(1, sizeof *ovl1);
+    assert(px && ovl0 && ovl1);
+
+    unsigned dt[2] = {0, 0}, db[2] = {0, 0};
+    /* Initial full build on both buffers (empty) */
+    raven_ovl_build(ovl0, px, 0, RAVEN_OVL_H);
+    raven_ovl_build(ovl1, px, 0, RAVEN_OVL_H);
+
+    /* Menu opens on rows [120..420), flips front -> back=1 updated with [120..420) */
+    for (int y = 120; y < 420; y++)
+        for (int x = 200; x < 700; x++)
+            px[(size_t)y * RAVEN_OVL_W + (size_t)x] = 0xFF2288EEu;
+    vm_dirty_merge_ref(&dt[0], &db[0], 120u, 420u);
+    vm_dirty_merge_ref(&dt[1], &db[1], 120u, 420u);
+    raven_ovl_update_rows(ovl1, px, dt[1], db[1]);
+    dt[1] = db[1] = 0;
+
+    /* Next transition closes bottom submenu [300..420) BEFORE ovl0 is updated; ovl0 must catch BOTH updates */
+    for (int y = 300; y < 420; y++)
+        memset(px + (size_t)y * RAVEN_OVL_W, 0, RAVEN_OVL_W * 4u);
+    vm_dirty_merge_ref(&dt[0], &db[0], 300u, 420u);
+    vm_dirty_merge_ref(&dt[1], &db[1], 300u, 420u);
+    raven_ovl_update_rows(ovl0, px, dt[0], db[0]);
+    dt[0] = db[0] = 0;
+    raven_ovl_update_rows(ovl1, px, dt[1], db[1]);
+    dt[1] = db[1] = 0;
+
+    assert(ovl0->rows == 300 - 120 && ovl1->rows == 300 - 120);
+    assert(memcmp(ovl0->b0, ovl1->b0, sizeof ovl0->b0) == 0);
+    assert(memcmp(ovl0->b1, ovl1->b1, sizeof ovl0->b1) == 0);
+    assert(ovl0->b0[350] == 0 && ovl1->b0[350] == 0);
+
+    free(px); free(ovl0); free(ovl1);
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    _compile_and_run(src, exe, [tmp_path, MOD, MOD / "ui"])

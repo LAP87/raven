@@ -194,12 +194,6 @@ static void vm_poll_events(struct view_menu *vm, int video_up, unsigned key_mask
     }
 }
 
-/* Read the buttons; video_up: a picture (or the waiting card) is on VIDEO0, the menu may open. */
-static void vm_poll_keys(struct view_menu *vm, int video_up)
-{
-    vm_poll_events(vm, video_up, 3u, 1);
-}
-
 /* OSD visibility under OSD Mode (Classic | Rapid | Auto | Off). */
 static int vm_topbar_visible(const struct view_menu *vm)
 {
