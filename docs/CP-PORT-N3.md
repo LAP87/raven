@@ -143,9 +143,10 @@ If the ITCM really is the 512 KiB that region 0 maps, the ceiling could be
 
 Raven's fusion image is asserted to fit `0x1b00` and to have no `.data`
 (`s2build.py` rejects `entry != 0x6e500`, any `.data`, or `len > 0x1b00`). The
-two-lane N3 kernel is *smaller* than the four-lane G3 one, so `0x1b00` is
-comfortable. If a future build exceeds it, move the entry down to `0x69800`
-and raise the `.ld` length to `0x6800`.
+N3 fusion image uses the four-lane kernel, same as G3; the two-chain zero-weight
+path is only a stock/fallback fast path in the kernel, not a separate smaller
+two-lane image, so verify the image fits `0x1b00` on each build. If a future build
+exceeds it, move the entry down to `0x69800` and raise the `.ld` length to `0x6800`.
 
 ---
 
@@ -327,10 +328,11 @@ the rest tune it.
    AP's `request` (region 12 non-cacheable) and the AP sees `done`/output
    (invalidate). Also confirm no stock CP/AP task writes `0x611ff000`.
 4. **CP cycle budget.** G3 is 28–36k cycles / 1024 samples. N3 uses the
-   two-lane kernel (about half the MACs) but a possibly different CP clock;
-   measure `RK_CP_D_CP_CYCLES` and derive cycles/sample and the minimum core
-   clock for 15.36 MSPS. (The CP core clock is not yet measured; the AP is
-   ~622 MHz.)
+   four-lane kernel (same MAC count as G3; the zero-weight two-chain fast path is
+   only a stock/fallback path, not a smaller two-lane kernel) with a possibly
+   different CP clock; measure `RK_CP_D_CP_CYCLES` and derive cycles/sample and
+   the minimum core clock for 15.36 MSPS. (The CP core clock is not yet measured;
+   the AP is ~622 MHz.)
 5. **Cache attributes.** `cp-status` already dumps the CP MPU + `CCR`
    (`RK_CP_MPU_DUMP`, word 2 = `CCR`). Confirm `CCR.DC` (bit 16) is set (the
    init at `0x3432` sets it), regions 12/13/15 are as in §5, and that reading

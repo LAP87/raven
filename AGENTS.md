@@ -9,8 +9,9 @@ replacement architecture.
 ## The receive path (must remain)
 
 - **QuadFusion** (`docs/CP-FUSION.md`): the profile's live receive chains as IQ8X4 records in
-  the quiet DMA ring (G3 1600: four; N3 0900: two, `RXDFE2/3`, profile `lanes: 2`, chains 0/1
-  arrive as zero and get zero weight: four-lane fusion cannot work on the N3), combined coherently on the Sparrow2 CP M7 (`s2/rk_cp_fusion.c`, `quad8_iq`/`quad8_iq_avg`
+  the quiet DMA ring (G3 1600: four; N3 0900: four, profile `lanes: 4`, with the N3 loader patch
+  enabling `RXDFE0..3`; stock firmware clocks only `RXDFE2/3`, so an all-zero low pair is still
+  accepted as the stock/two-chain fallback and gets zero weight), combined coherently on the Sparrow2 CP M7 (`s2/rk_cp_fusion.c`, `quad8_iq`/`quad8_iq_avg`
   in `s2/demods/fm_quad/quad_fm.S`, weights from `quad8_weights` in `quad.c`), the FM phase of
   the combined sample on the AP M7 (`quad_iq16_phase`, `quad_phase.S`), FM_S8 blocks over USB.
   The AP and CP run as a pipeline (`s2/rk_cp_pipe.h`). Never substitute antenna switching,

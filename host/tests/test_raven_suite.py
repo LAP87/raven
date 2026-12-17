@@ -190,9 +190,10 @@ def test_quad8_layout_matches_iq8x4_and_rejects_iq16_words(quad_lib):
 
 
 def test_quad8_layout_accepts_the_n3_dead_low_pair(quad_lib):
-    """N3 0900: ant_mask 0x0f gives IQ8X4 with chains 0/1 exactly zero (stock clocks only
-    RXDFE2/3). The gate accepts that as two live chains, the kernel gives the dead pair zero
-    weight, and a merely-constant (not zero) low half is still refused."""
+    """Stock N3 0900 / two-chain fallback: ant_mask 0x0f gives IQ8X4 with chains 0/1 exactly
+    zero (stock clocks only RXDFE2/3). The gate accepts that as two live chains, the kernel
+    gives the dead pair zero weight, and a merely-constant (not zero) low half is still
+    refused. With the N3 loader patch all four chains are live and low_dead stays 0."""
     n = 1024
     chains, _ = _fm_scene(n, [0.0, 0.0, 30.0, 25.0], noise=6.0, seed=7)
     chains[:, 0] = 0.0
@@ -554,8 +555,9 @@ def test_cvbs_noisy_vsync_pair_and_vbi_skip_commit(tmp_path):
 
 def test_profiles_gain_sites():
     """The gain profile facts: the RF bus, the L1 core's per-chain gain words, the band table
-    pointer and the five gain-control tables. N3 has two clocked chains and its own addresses;
-    the stock words are the same as G3's."""
+    pointer and the five gain-control tables. N3 has its own addresses; its stock firmware
+    clocks two chains and gain.chains stays 0 (hook fast-gain disabled/untested on the
+    four-chain loader path); the stock words are the same as G3's."""
     sys.path.insert(0, str(ROOT / "host"))
     from raven_analog import profiles
 
@@ -579,7 +581,7 @@ def test_profiles_gain_sites():
 
     assert int(str(n3["fast_gain_word"]), 0) == 0x71273D4C
     assert int(str(n3["fast_table_ptr"]), 0) == 0x71273D84
-    assert int(n3["chains"]) == 0
+    assert int(n3["chains"]) == 0   # hook fast-gain disabled/untested on N3 four-chain path
     assert int(str(n3["gain_state"]), 0) == 0x7124C4F4
     assert int(str(n3["table_base"]), 0) == 0x7127DA2C
     assert int(str(n3["stock_a"]), 0) == 0x0AEC1900
@@ -625,8 +627,9 @@ def test_profile_header_emits_gain():
 
 def test_profiles_search_hold_sites():
     """search_hold is a profile fact: the L1C2 branch site, its guarded stock word, the hold
-    word and which RXDFE ticks. The N3 site (0x73029d70) was found live on fw 0900 and is a
-    different instruction from the G3 tbb entry."""
+    word and which RXDFE is the gate/tick reference (all four chains tick with the N3 loader
+    patch; RXDFE2 stays the reference). The N3 site (0x73029d70) was found live on fw 0900
+    and is a different instruction from the G3 tbb entry."""
     sys.path.insert(0, str(ROOT / "host"))
     from raven_analog import profiles
 
@@ -643,9 +646,10 @@ def test_profiles_search_hold_sites():
             int(str(g3.data["search_hold"]["hold_word"]), 0),
             int(g3.data["search_hold"]["rxdfe_tick_chain"])) == \
            (0x7302A690, 0xE027E146, 0xE11AE11B, 0)
-    # N3: case-2 entry patched to `b.n 0x73029e54; nop` (keep the RX window open), RXDFE2 ticks;
-    # case-3 entry (0x73029de4) also patched to `b.n 0x73029e54; movs r0,#0xba` so L1C's
-    # strong-signal sync-detect callback (state 2 -> 3) cannot close the RX window.
+    # N3: case-2 entry patched to `b.n 0x73029e54; nop` (keep the RX window open); RXDFE2 is
+    # the gate/tick reference (all four chains tick with the loader patch); case-3 entry
+    # (0x73029de4) also patched to `b.n 0x73029e54; movs r0,#0xba` so L1C's strong-signal
+    # sync-detect callback (state 2 -> 3) cannot close the RX window.
     assert (int(str(n3.data["search_hold"]["branch_addr"]), 0),
             int(str(n3.data["search_hold"]["stock_word"]), 0),
             int(str(n3.data["search_hold"]["hold_word"]), 0),

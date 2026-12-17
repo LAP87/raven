@@ -3,9 +3,9 @@
   "label": "Goggles N3 (e3t_zv300), firmware 01.00.0900 (build 29024)",
   "product": "e3t_zv300",
   "firmware": "01.00.0900",
-  "lanes": 2,
+  "lanes": 4,
   "status": "bringup",
-  "status_note": "Live 60 FPS continuous VIDEO0 bringup 2026-12-13 (fw 01.00.0900, build 29024, za530_lite, PC-assisted RAM-only bringup): hook + CP fusion image run at 100% duty cycle (940-944 FM-S8 blocks/s, 0 CP overruns over 305,918 jobs, AP push gap max 1.16 ms, AP phase max 0.084 ms, st_gap_overrun=0, st_drops=0, 57-58 FPS on native VIDEO0, >129 s soak). Key N3 fixes in tree: (1) CP idle branch at 4-aligned 0x70003bc8; (2) 2-chain IQ8X4 gate + 2-chain quad_fm.S fast path (host ARM qemu verified); (3) dual-site search_hold at 0x73029d70 (case 2) + 0x73029de4 (case 3, catching L1C sync-detect state 2->3 cutouts) + live-tick wait_active_rx_phase; (4) N3 rk_cal_align at SHARERAM 0x73195c40 + a*0x24 aligning RXDFE2/3 path modes; (5) 4.0 ms ap_ring (0x78000 + 0x8000 out) with RK_TASK_PRIO=0x15 and 20 ms cooperative yield; (6) 5-table gain control at 0x7127da2c + i*0x13c via clean re-hold (auto-gain converges to +15 dB, +9.18 dB CVBS SNR) and 5.0 s 51-ch hardware scan. Remains `bringup` until on-device LK bringup / SELinux standalone install is ported.",
+  "status_note": "Live 60 FPS continuous VIDEO0 bringup 2026-12-13 (fw 01.00.0900, build 29024, za530_lite, PC-assisted RAM-only bringup): hook + CP fusion image run at 100% duty cycle (940-944 FM-S8 blocks/s, 0 CP overruns over 305,918 jobs, AP push gap max 1.16 ms, AP phase max 0.084 ms, st_gap_overrun=0, st_drops=0, 57-58 FPS on native VIDEO0, >129 s soak). Live four-chain verification 2026-12-17: N3 loader patch enables RXDFE0..3 (stock firmware clocks only RXDFE2/3), all four chains tick (+0xb4=1, +0xb8/+0xbc advancing), four-chain IQ8X4 CP fusion path (low_dead=0, fusion_lanes=4), tune_error=0, link=1, signal ~-46 dB, stream=1, VIDEO0 60 FPS sustained (36 samples over 72 s all presenting, 0 st_drops, chroma_pct=100). Key N3 fixes in tree: (1) CP idle branch at 4-aligned 0x70003bc8; (2) four-chain IQ8X4 CP fusion path with the N3 loader patch enabling RXDFE0..3 (stock firmware clocks only RXDFE2/3; two-chain zero-low-pair path kept as stock/fallback); (3) dual-site search_hold at 0x73029d70 (case 2) + 0x73029de4 (case 3, catching L1C sync-detect state 2->3 cutouts) + live-tick wait_active_rx_phase; (4) N3 rk_cal_align at SHARERAM 0x73195c40 + a*0x24 aligning RXDFE0..3 path modes; (5) 4.0 ms ap_ring (0x78000 + 0x8000 out) with RK_TASK_PRIO=0x15 and 20 ms cooperative yield; (6) 5-table gain control at 0x7127da2c + i*0x13c via clean re-hold (auto-gain converges to +15 dB, +9.18 dB CVBS SNR) and 5.0 s 51-ch hardware scan. Remains `bringup` until on-device LK bringup / SELinux standalone install is ported.",
   "fingerprint": {
     "ro_build_incremental": "29024",
     "omc_check_addr": "0x88C",
@@ -154,7 +154,7 @@
   "iq8x4": {
     "dump_cfg": "0x00103100",
     "status": "upstream",
-    "note": "The stock post-filter word, the only one the L1C2 overlay writes; the same engine takes it on N3 0900. The format follows the selected chain count: two chains -> int16 lanes, three or four -> IQ8X4 (measured; chains 0/1 arrive as zero when they are not clocked)."
+    "note": "The stock post-filter word, the only one the L1C2 overlay writes; the same engine takes it on N3 0900. The format follows the selected chain count: two chains -> int16 lanes, three or four -> IQ8X4 (measured). Stock firmware clocks only RXDFE2/3 so chains 0/1 arrive as zero; with the N3 loader patch, mask 0x0f yields four live IQ8X4 chains, while the layout/weight code still handles the all-zero low pair as the stock/two-chain fallback."
   },
   "ap_ring": {
     "base": "0x73340000",
@@ -170,7 +170,7 @@
     "stock2_word": "0x20bae06d",
     "hold2_word": "0x20bae036",
     "rxdfe_tick_chain": 2,
-    "note": "N3 L1C2 tbb search state machine at 0x73029c00 (same ([r4+4]/10 % 48)>>4 3-phase cycle as G3 0x7302a688). Case 2 at 0x73029d70 (stock 0x0f01f1bb: cmp.w fp,#1) -> 0xbf00e070 (b.n 0x73029e54; nop) holds the STRONG phase. Case 3 at 0x73029de4 (stock 0x20bae06d: b.n 0x73029ec2; movs r0,#0xba) -> 0x20bae036 (b.n 0x73029e54; movs r0,#0xba) also keeps the window open when L1C's sync-detect callback at 0x71038354 transitions state 2 -> 3 on strong analog VTX energy, eliminating the ~60 Hz 6 ms RX cutouts (1805/1805 ticks continuous, 0 frozen)."
+    "note": "N3 L1C2 tbb search state machine at 0x73029c00 (same ([r4+4]/10 % 48)>>4 3-phase cycle as G3 0x7302a688). Case 2 at 0x73029d70 (stock 0x0f01f1bb: cmp.w fp,#1) -> 0xbf00e070 (b.n 0x73029e54; nop) holds the STRONG phase. Case 3 at 0x73029de4 (stock 0x20bae06d: b.n 0x73029ec2; movs r0,#0xba) -> 0x20bae036 (b.n 0x73029e54; movs r0,#0xba) also keeps the window open when L1C's sync-detect callback at 0x71038354 transitions state 2 -> 3 on strong analog VTX energy, eliminating the ~60 Hz 6 ms RX cutouts (1805/1805 ticks continuous, 0 frozen). RXDFE2 remains the gate/tick reference (rxdfe_tick_chain stays 2); all four chains tick once the loader patch runs."
   },
   "gain": {
     "fast_bus": "0x52008800",
@@ -186,6 +186,6 @@
     "table_stride": "0x13c",
     "stock_a": "0x0aec1900",
     "stock_b": ["0x06121e2d", "0x06121e2d", "0x06121e2d", "0x06121e28", "0x06121e2d"],
-    "note": "Live 2026-12-13: bidirectional test proved direct 0x25xx/0x2dxx RF bus writes on 0x52008800/0x52009000 do not change N3 RXDFE2/3 gain, so chains=0 disables hook fast-gain. Instead, the five L1C gain tables at 0x7127da2c + i*0x13c (same stock words as G3) drop a clipped 5806 MHz signal from 0x28ac59 -> 0x47b at 0 dB -> 0x1ac at -20 dB (eLNA off) and are driven by rk_analogd via clean search_hold release/re-hold (direct write of 1 to 0x7124c4f4 triggers L1C assert 0x232/0x2123)."
+    "note": "Live 2026-12-13: bidirectional test proved direct 0x25xx/0x2dxx RF bus writes on 0x52008800/0x52009000 do not change N3 RXDFE2/3 gain, so chains=0 disables hook fast-gain; with RXDFE0/1 live on the four-chain loader path, direct RF bus fast-gain remains disabled/untested and the five-table re-hold path remains in use. The five L1C gain tables at 0x7127da2c + i*0x13c (same stock words as G3) drop a clipped 5806 MHz signal from 0x28ac59 -> 0x47b at 0 dB -> 0x1ac at -20 dB (eLNA off) and are driven by rk_analogd via clean search_hold release/re-hold (direct write of 1 to 0x7124c4f4 triggers L1C assert 0x232/0x2123)."
   }
 }

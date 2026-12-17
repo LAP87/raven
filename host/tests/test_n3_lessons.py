@@ -38,11 +38,12 @@ def _walk(obj):
 
 # ---- the receive chains -------------------------------------------------------------------
 
-def test_n3_fuses_two_chains_not_four():
-    """N3 0900 (za530_lite) clocks only RXDFE2/3: four-lane QuadFusion cannot apply there.
-    The profile must say two lanes, so the fusion runs on RXDFE2/3 with chains 0/1 at zero
-    weight (test_quad8_layout_accepts_the_n3_dead_low_pair)."""
-    assert N3["lanes"] == 2
+def test_n3_loader_enables_four_chains():
+    """The N3 loader patch enables all four RXDFE0..3 chains, so the profile says four lanes
+    and four-chain QuadFusion applies. Stock firmware clocks only RXDFE2/3; the dead low pair
+    remains accepted as the stock/two-chain fallback (test_quad8_layout_accepts_the_n3_dead_low_pair).
+    RXDFE2 stays the gate/tick reference."""
+    assert N3["lanes"] == 4
     assert N3["search_hold"]["rxdfe_tick_chain"] == 2
 
 

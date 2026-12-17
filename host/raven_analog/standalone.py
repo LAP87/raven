@@ -45,7 +45,7 @@ MOD_SHELL = REPO / "tinkerglass" / MOD
 # Keep the release allowlist independent of the input profiles.
 TARGETS = {
     "g3_1600": ("e3t_zv902", "01.00.1600", "38460", "g3", 4),
-    "n3_0900": ("e3t_zv300", "01.00.0900", "29024", "n3", 2),
+    "n3_0900": ("e3t_zv300", "01.00.0900", "29024", "n3", 4),
 }
 STANDALONE_PROFILE = "g3_1600"
 # A profile is packaged when its firmware is a confirmed port ("supported") or a bring-up the

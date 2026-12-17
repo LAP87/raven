@@ -1,8 +1,8 @@
 /* rk_sync_probe.h: is there analog video on this channel? A short raw I/Q capture (16-bit I/Q,
- * the hook's CMD_IQ_CAPTURE with 8-byte records holding two antennas) is FM-demodulated and
- * checked for the line rhythm of analog video: one H-sync every 63.5-64 us. Noise and a
- * neighbouring transmitter leaking in have no such rhythm. Used by the band scan to tell
- * "video" from "carrier" (power alone ranks the quad's neighbours above its own channel).
+ * the hook's CMD_IQ_CAPTURE with 8-byte records holding a two-chain capture, RXDFE2/3) is
+ * FM-demodulated and checked for the line rhythm of analog video: one H-sync every 63.5-64 us.
+ * Noise and a neighbouring transmitter leaking in have no such rhythm. Used by the band scan
+ * to tell "video" from "carrier" (power alone ranks the quad's neighbours above its own channel).
  *
  * Freestanding (no libc, no libm): the daemon and the PC tests include it as is.
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -38,7 +38,7 @@ static inline float rk_sp_atan2(float y, float x)
     return y < 0 ? -r : r;
 }
 
-/* raw: n records of 4 s16 (I, Q of the first antenna, I, Q of the second); lane 0 or 1.
+/* raw: n records of 4 s16 (I, Q of the first chain, I, Q of the second); lane 0 or 1.
  * work: RK_SP_MAX floats. Returns 0, or -1 when the lane is silent or too short. */
 static inline int rk_sync_probe(const int16_t *raw, uint32_t n, unsigned lane, float *work,
                                 struct rk_sync_score *out)
