@@ -356,8 +356,9 @@ RK_COLD static uint32_t set_bw_code(uint32_t bw)
 /* N3 0900: the stock L1C2 search/AGC cycle mutes the receiver in STRONG/WEAK/DEAD phases
  * (~0.6 s, docs/N3-PORT.md). The DMA keeps writing through the mute, so a layout probe taken
  * then sees repeated zero records and refuses. RXDFE2's power word is the gate indicator
- * (RXDFE0 is idle on N3); wait for a STRONG window before arming/probing the picture stream.
- * The daemon fences the later DEAD phases from the per-block level; only the start is gated. */
+ * (stock firmware clocks only RXDFE2/3; the loader patch makes all four chains tick, RXDFE2
+ * remains the gate reference); wait for a STRONG window before arming/probing the picture
+ * stream. The daemon fences the later DEAD phases from the per-block level; only the start is gated. */
 #define N3_RX_PWR_REG   0x52043018u
 #define N3_RX_PWR_MIN   0x00000400u
 
@@ -366,7 +367,8 @@ static void wait_active_rx_phase(uint32_t max_ms)
     if (g_cfg.layout != LAYOUT_N3) return;
     /* Require RXDFE2's sample tick counter to advance alongside power >= N3_RX_PWR_MIN:
      * power holds its last value across a closed RX window, so checking ticks prevents
-     * search_hold from freezing a closed window (which caused 0xE000E112 on first arm). */
+     * search_hold from freezing a closed window (which caused 0xE000E112 on first arm).
+     * RXDFE2 remains the gate/tick reference; all four chains tick with the loader patch. */
     uint32_t prev_t = REG32(RXDFE_TICKS(RK_SEARCH_TICK_CHAIN));
     for (uint32_t ms = 0; ms < max_ms; ms++) {
         VTASK_DELAY(1);
@@ -1002,8 +1004,9 @@ static void rk_dma_wait(uint32_t *start)
  * Ported from tinkerglass mods/analog/hook/hook.c pk_cal_align (main 7e2587e, 2026-12-11;
  * the file is SPDX MIT, Copyright (c) 2026 LAP87 and contributors, OpenDJI-derived).
  * Evidence: reported by another implementation (fw 01.00.1600, 2026-12-09: "forced mode 2
- * on antenna 1 gave clean pairs at once"); not yet seen on our unit. Addresses are fw-1600
- * facts: G3 layout only. */
+ * on antenna 1 gave clean pairs at once"); also live-verified on N3 2026-12-13 (RXDFE2 mode 3
+ * vs RXDFE3 mode 2 aligned to 2). The G3 layout addresses are fw-1600 facts; N3 uses
+ * N3_L1C_CAL_RESULT below. */
 #define RK_L1C_CAL_MODE(a)   (0x7120eb50u + 2u * 0x70u + (a) * 0x1cu)
 #define RK_L1C_CAL_RESULT(a) (0x73194b30u + (a) * 0x24u)
 #define N3_L1C_CAL_RESULT(a) (0x73195c40u + (a) * 0x24u)
@@ -1013,7 +1016,9 @@ static void rk_cal_align(void)
         /* N3 0900 (za530_lite): L1C (0x7103a180) reads 5.8 GHz (band 3) cal results directly
          * from SHARERAM 0x73195c40 + a*0x24 (+0x00 mode, +0x04..+0x10 taps c0..c3, +0x20 valid).
          * Live-verified 2026-12-13: RXDFE2 was mode 3 while RXDFE3 was mode 2; shifting mode 3 -> 2
-         * with taps (0, c0, c1, c2+c3) flipped RXDFE2 descriptor 0x712136b0 from 0xb503 -> 0xb502. */
+         * with taps (0, c0, c1, c2+c3) flipped RXDFE2 descriptor 0x712136b0 from 0xb503 -> 0xb502.
+         * The loop covers all four RXDFE0..3 path modes; with the loader patch all four chains
+         * are live (2026-12-17). */
         for (uint32_t i = 0; i < 4u; i++) {
             const uint32_t r = N3_L1C_CAL_RESULT(i);
             if ((REG32(r) & 0xffu) != 3u || REG32(r + 0x20u) != 1u) continue;
@@ -1165,7 +1170,7 @@ __attribute__((noinline)) static void run_iq_stream_blk(void *dev, uint32_t ant_
         g_prof.cache_active = g_rk_cache_on;
         rk_cal_align();
         /* a window held from before the alignment keeps the old path modes for the whole
-         * stream (two antennas silent, upstream 4038b72): hold again in a fresh one */
+         * stream (stale path modes can silence chains, upstream 4038b72): hold again in a fresh one */
         if (g_search_held) { search_release(); (void)search_hold(1u); }
         wait_active_rx_phase(900u);   /* N3: start in a STRONG window, not an AGC mute */
         dump_arm_dst(base, ring_base, 0x00103100u, ring_len, 0x0fu, 0xffffu, 1u);

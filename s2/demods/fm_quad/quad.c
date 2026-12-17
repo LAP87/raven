@@ -83,9 +83,10 @@ uint32_t quad8_weights(struct quad_state *state, const uint32_t *rec,
     unsigned interval = samples / POINTS;
     unsigned step = interval * stride_words;
     const uint32_t *sample = rec + (interval / 2) * stride_words;
-    /* An unclocked chain (N3: RXDFE0/1) is an exact zero half. Mark it dead and give it a
-     * zero probe: the bias alone would otherwise look like a strong constant "signal" and
-     * could win the reference. Dead chains then get zero weights and add no bias. */
+    /* An unclocked chain (stock N3: RXDFE0/1; the N3 loader patch enables all four chains) is
+     * an exact zero half. Mark it dead and give it a zero probe: the bias alone would otherwise
+     * look like a strong constant "signal" and could win the reference. Dead chains then get
+     * zero weights and add no bias. */
     unsigned dead = 0u;
     for (unsigned a = 0; a < 4; ++a) {
         unsigned any = 0u;
@@ -364,10 +365,11 @@ int quad8_layout_matches(const uint32_t *words, unsigned stride)
     for (unsigned b = 0; b < 8; ++b)
         if (magnitude[b] > high) high = magnitude[b];
     quad8_layout_high = high;
-    /* Two live chains (N3 0900): stock clocks only RXDFE2/3, so an ant_mask 0x0f record
-     * carries chains 0/1 as an exact zero half. Accept that only when the whole low half is
-     * zero (changes and magnitude), not merely constant: an IQ16 word's low bytes are a
-     * uniform ~64, so it can never pass. The kernel skips the dead pair (quad8_weights). */
+    /* Stock N3 0900 / two-chain fallback: stock clocks only RXDFE2/3, so an ant_mask 0x0f
+     * record carries chains 0/1 as an exact zero half (with the N3 loader patch all four
+     * chains are live and low_dead stays 0). Accept that only when the whole low half is zero
+     * (changes and magnitude), not merely constant: an IQ16 word's low bytes are a uniform
+     * ~64, so it can never pass. The kernel skips the dead pair (quad8_weights). */
     unsigned low_dead = 1u;
     for (unsigned b = 0; b < 4u; ++b)
         if (changes[b] >= 8u || magnitude[b] != 0u) low_dead = 0u;

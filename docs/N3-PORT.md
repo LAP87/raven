@@ -1,14 +1,20 @@
 # Goggles N3 port notes (`zv300`, fw `01.00.0900`)
 
-**Status: live 60 FPS continuous VIDEO0 bringup (2026-12-13).** On Goggles N3
-(`e3t_zv300`, fw `01.00.0900`, build `29024`, `za530_lite`), the hook + CP fusion image
+**Status: live 60 FPS continuous VIDEO0 bringup (2026-12-13; four-chain live verification 2026-12-17).**
+On Goggles N3 (`e3t_zv300`, fw `01.00.0900`, build `29024`, `za530_lite`), the hook + CP fusion image
 deliver **940–944 FM-S8 blocks/s (100 % duty cycle)** with **0 CP overruns** across
 305,918 consecutive jobs (`AP push gap max = 1.16 ms`), **0 drops / 0 gap_overrun**,
 **57–58 FPS** on native `VIDEO0`, **+9.2–10.3 dB** auto-gain CVBS SNR, and a **5.0 s**
 51-channel hardware scan (`R5 5806 MHz -50 dBm hit=2`). Passed >129 s continuous soak
-without Sparrow2 AP watchdog reset. `s2/profiles/n3_0900.json` keeps `"status": "bringup"`
-until on-device LK bringup / SELinux standalone install is ported (currently PC-assisted
-RAM-only bringup). See “Zero-overrun continuous streaming (2026-12-13)” below.
+without Sparrow2 AP watchdog reset. On **2026-12-17**, with the N3 loader patch enabling
+all four RXDFE chains (`RXDFE0..3`), a live cold-boot trial verified `tune_error=0`,
+`link=1`, signal ~`-46 dB`, `stream=1`, **60 FPS sustained on native `VIDEO0`** (36 samples
+over 72 s all presenting, `st_drops=0`, `chroma_pct=100`), all four RXDFE chains ticking
+(`+0xb4=1`, `+0xb8/+0xbc` advancing), IQ8X4 layout accepted with `low_dead=0` (four live
+chains), `fusion_lanes=4`. `s2/profiles/n3_0900.json` keeps `"status": "bringup"` until
+on-device LK bringup / SELinux standalone install is ported (currently PC-assisted RAM-only
+bringup). See “Zero-overrun continuous streaming (2026-12-13)” and “Four-chain live
+verification (2026-12-17)” below.
 
 ## Why this is not a profile clone
 
@@ -16,16 +22,16 @@ RAM-only bringup). See “Zero-overrun continuous streaming (2026-12-13)” belo
 | --- | --- | --- |
 | Firmware / build | `01.00.1600` / `38460` | `01.00.0900` / `29024` |
 | Radio module | `wa521` | `za530_lite` |
-| Live RXDFE chains | all four (`RXDFE0..3`) | **two** (`RXDFE2/3`) — the hardware has four, stock firmware clocks two |
+| Live RXDFE chains | all four (`RXDFE0..3`) | stock **two** (`RXDFE2/3`); Raven loader **four** (`RXDFE0..3`) — the hardware has four, stock firmware clocks two |
 | `cp.img` | `509,312 B` | `411,200 B` |
 | `l1c.img` | `644,736 B` | `547,616 B` |
 | Stock I/Q dump destination | `0x731d8000` | `0x731d8000` |
 | Quiet window used by Raven | `0x732f0000..0x733a3fff` (768 KiB) | **not quiet**; use `0x73340000..0x733bffff` (512 KiB) |
 
 The AP side is a different firmware: every AP symbol and every L1C DTCM address moves.
-The radio side is a different board: two receive chains instead of four, and a CP image
-that is 96 KiB smaller. A profile file cannot bridge that; the CP kernel and the UI
-plane need their own work.
+The radio side is a different board: stock firmware clocks only two receive chains instead
+of four, and the CP image is 96 KiB smaller. A profile file cannot bridge that; the CP kernel
+and the UI plane need their own work.
 
 ## What the N3 already does
 
@@ -34,15 +40,16 @@ Not nothing — this is why a port is plausible at all:
 - **Root ADB on `0900`** through the stock `dji_blackbox` log-export handler (session
   only; `01.00.1000` added a character whitelist). The same constraint would apply to
   an N3 Raven: no root, no port.
-- **Live 15.36 MSPS I/Q** from `RXDFE2/3` through the L1C dump engine, and a 47-channel
-  hardware scan.
+- **Live 15.36 MSPS I/Q** from the RXDFE chains (stock `RXDFE2/3`; all four with the Raven
+  loader patch) through the L1C dump engine, and a 47-channel hardware scan.
 - **FM-CVBS decode on the A55** with the decoder that Raven already vendors
   (`third_party/opendji/fm_cvbs_demod.h`): a real 5.8 GHz NTSC VTX at `-40..-45 dBm`
   produced an NTSC B/W `640×360` canvas on the N3. It tore and never locked colour
   because of the stock gain cycle, not because the decoder cannot run there.
 
-So the missing half is exactly Raven's contribution: **combine before demodulation** and
-**present on the native `VIDEO0` plane**. Both are unported on N3.
+Raven's contribution is exactly that missing half — **combine before demodulation** and
+**present on the native `VIDEO0` plane** — and both run in the live bench bring-up below;
+what remains unported is the on-device LK / SELinux install path.
 
 ## Address map: G3 `1600` → N3 `0900`
 
@@ -71,7 +78,16 @@ words**) are filled from the plaintext `l1c_bllk` image and the live bringup seq
 only remaining `null` is `l1c_runtime.stock`, so `profiles cfg` refuses and bringup stays
 blocked — deliberately, because a hook that cannot be configured must not be pushed.
 
-## Hard problem 1: four antennas, two live chains
+## Hard problem 1: four antennas, two live chains — **resolved 2026-12-17**
+
+**Resolved 2026-12-17 by the N3 loader patch in `sparrow_load.h`.** The loader patch enables
+all four RXDFE chains (`RXDFE0..3`); live cold-boot verification measured all four chains
+ticking (`+0xb4=1`, `+0xb8/+0xbc` advancing), `tune_error=0`, `link=1`, signal ~`-46 dB`,
+`stream=1`, sustained 60 FPS `VIDEO0` with `chroma_pct=100` and 0 `st_drops` over 72 s, and
+four-chain IQ8X4 accepted (`low_dead=0`, `fusion_lanes=4`). `rk_cal_align` aligns RXDFE0..3
+path modes. The stock-firmware history below is kept for context: statements that only
+RXDFE2/3 clock or that four-lane/four-chain fusion cannot work on N3 describe stock firmware
+and are superseded by the loader patch.
 
 QuadFusion is four-lane end to end: IQ8X4 records (four lanes packed per 64-bit beat),
 `ant_mask = 0x0f`, `quad8_weights`/`quad8_iq`/`quad8_lanes`, and a CP budget of 28–36k
@@ -82,16 +98,18 @@ exhibit 7755384) lists `Ant0`–`Ant3`, all 5.8 GHz and all linear: `Ant0`/`Ant1
 right/left external omni (2.50 dBi), `Ant2`/`Ant3` are internal (4.00 dBi). DJI's own N3 page
 says **2T4R**. So "two antennas" was our runtime observation, not the board.
 
-**The firmware clocks two.** Only `RXDFE2/3` tick (`ant_mask = 0x0c`); `RXDFE0/1` sample
-counters stay at 0. But all four blocks answer with the RFIC id (`0xc4680000`), all four have
-fully programmed descriptor rings (`+0xa4`/`+0xac`: `0x71210e80`, `0x71212280`,
-`0x71213680`, `0x71214a80` — the last two match the known-good rings), and only `+0xb4`
-differs (`0, 0, 1, 1`). No single-bit enable exists in `0x5204xxxx` or the safe
-`0x5200xxxx`/`0x5204xxxx` windows; `+0xb4` reads as a "running" status. The best lead is the
-G3 precedent: the O4 search *computes* a receiver count (2 at `bw=5`) and a four-byte
-call-site patch restores four chains — a code path in L1C, not a register. Confirming it
-statically is blocked: the N3 `l1c.img` is an `IM*H` container whose generation key is not
-public (all five public o-gs keys fail `plain_cksum`).
+**Stock firmware clocks two (superseded by the loader patch).** Only `RXDFE2/3` tick
+(`ant_mask = 0x0c`) under stock; `RXDFE0/1` sample counters stay at 0. But all four blocks
+answer with the RFIC id (`0xc4680000`), all four have fully programmed descriptor rings
+(`+0xa4`/`+0xac`: `0x71210e80`, `0x71212280`, `0x71213680`, `0x71214a80` — the last two match
+the known-good rings), and only `+0xb4` differs (`0, 0, 1, 1`). No single-bit enable exists in
+`0x5204xxxx` or the safe `0x5200xxxx`/`0x5204xxxx` windows; `+0xb4` reads as a "running"
+status. The best lead is the G3 precedent: the O4 search *computes* a receiver count (2 at
+`bw=5`) and a four-byte call-site patch restores four chains — a code path in L1C, not a
+register. Confirming it statically was blocked: the N3 `l1c.img` is an `IM*H` container whose
+generation key is not public (all five public o-gs keys fail `plain_cksum`). That lead was
+taken on 2026-12-17 by the N3 loader patch in `sparrow_load.h`, which enables all four chains
+live.
 
 **The payoff is modest, and that changes the priority.** The measured pair correlation is
 `0.685`, so ideal two-branch MRC over the live pair is only ≈ **+0.75 dB**; the +1.25 dB
@@ -100,27 +118,30 @@ decorrelated external omni branches in multipath or off-axis, not as a headline 
 Also, the DMA has two word lanes: a four-chain view is always a *sequence* of captures, so
 four-chain coherent fusion needs the engine's four-chain (8-bit) format, not four captures.
 
-**The format follows the chain count.** Measured on one tuning: `ant_mask 0x0c` (two chains)
-gives int16 lanes; `ant_mask 0x0f` (four) gives IQ8X4 with chains 0/1 exactly zero. So the
-day the fourth chain is enabled, `0x0f` is four live chains at 8-bit and Raven's existing
-four-lane kernel applies unchanged — which is why the four-chain work is worth doing before
-any two-lane special case.
+**The format follows the chain count.** Measured on one tuning: `ant_mask 0x0c` (stock two
+chains) gives int16 lanes; `ant_mask 0x0f` (four) gives IQ8X4, with chains 0/1 exactly zero
+under stock firmware. With the N3 loader patch, `0x0f` yields four live IQ8X4 chains
+(`low_dead=0`) and Raven's existing four-lane kernel applies unchanged; the layout/weight
+code still handles the all-zero low pair as the stock/two-chain fallback.
 
-Three ways forward for the two-live-chain case, in order of how much they change:
+Three ways forward that were considered for the stock two-live-chain case (superseded by
+the four-chain loader patch; option 2's IQ8X4 format is the one retained as the
+stock/two-chain fallback):
 
 1. **Two-lane kernel.** The two-chain capture is dual IQ16 (`0x0c`), so this is an IQ16x2
    kernel, not a narrower IQ8X4 one. Half the MACs and 16-bit precision, but it cannot read
    the `0x0f` format; the existing IQ8X4 kernel already covers two live chains at 8-bit.
 2. **Use the IQ8X4 format with two live chains.** `ant_mask 0x0f` delivers the dead pair as
-   zeros and the two-lane gate accepts it (measured, `why=0`). That is the draft two-lane
-   kernel; it costs 4 bits of precision against the IQ16 capture and is the bringup path,
-   not the best-quality one.
+   zeros and the two-lane gate accepts it (measured, `why=0`). That was the bring-up path
+   under stock firmware; it costs 4 bits of precision against the IQ16 capture and remains
+   only as the stock/two-chain fallback once the loader patch enables all four chains.
 3. **Switch between the two chains** at subframe boundaries (the existing antenna-switch
    mechanism). Cheap on the CP, but it is diversity by selection, not the coherent
    combine this project is built around.
 
-The CP budget on N3 is unmeasured. G3 numbers do not transfer: different `cp.img`,
-different link map, and (probably) the same M7 clock.
+The CP budget on N3 was unmeasured at the time of this stock analysis; later bring-up
+measured ~29.6k cycles/job (see the bench bring-up below). G3 numbers do not transfer:
+different `cp.img`, different link map, and (probably) the same M7 clock.
 
 ## Hard problem 2: the CP image is G3-linked — **resolved 2026-12-13**
 
@@ -161,9 +182,9 @@ Each step has a stop criterion; do not continue past a failed one.
    overrun, `CMD_RESTORE_DIGITAL` puts stock back.
 3. **Quiet window.** Adopt `0x73340000..0x733bffff`. Stop: 60 s with the cache on and no
    stock overwrite.
-4. **Two-lane fusion on the CP.** The kernel side exists in its own PR (`RK_QUAD_LANES=2`);
-   the N3 entry point and link map do not. Stop: CP job under the
-   per-subframe budget with a real VTX, picture on the canvas.
+4. **Fusion on the CP (four-chain via the loader patch; two-lane draft retained as stock
+   fallback).** Done in the live bench bring-up below: CP job under the per-subframe budget
+   with a real VTX, picture on the canvas.
 5. **Native presentation.** `ANALOG` in the N3 `libew_gls` menu (`0900` auto-object
    `0x640c730`) and the `VIDEO0` plane on `zv300`. Stop: analog under the DJI OSD, stock
    digital restored on exit.
@@ -242,31 +263,30 @@ Two honest caveats:
   overloads the front end; that is the same effect we measured on B8 in December, and it is
   independent of the capture format. A clean frame needs a lower RF level (distance or an
   attenuator), not a different kernel.
-- **There is no 8-bit mode on the N3 to compare against.** Every capture we took — including
-  `ant_mask 0x0f` — is int16 lanes; `0x0f` only changes which chains land in the two words.
-  So the 16-bit path is not a choice, it is what the engine delivers. The quantization
-  headroom it buys is real (`69 dB` vs `45 dB` at this signal power), but the current
+- **No 8-bit mode on the stock two-chain path to compare against.** The stock two-chain
+  (`ant_mask 0x0c`) captures are int16 lanes (dual IQ16); with `ant_mask 0x0f` stock firmware
+  writes IQ8X4 with chains 0/1 as an exact zero half, and with the N3 loader patch four live
+  chains use IQ8X4 (`low_dead=0`, `fusion_lanes=4`). The quantization headroom the stock
+  16-bit capture buys is real (`69 dB` vs `45 dB` at this signal power), but the current
   limiter is RF level.
 
-That is the case for an IQ16x2 kernel: it reads what the hardware actually writes, at full
-precision, and leaves the overload question to the gain/AGC work.
+That was the case for an IQ16x2 kernel under stock two-chain firmware; the live four-chain
+bring-up uses Raven's IQ8X4 kernel.
 
 ## What is still open
 
-- The CP half is **specified but not run**: [CP-PORT-N3](CP-PORT-N3.md) shows the entry
-  `0x6e500` is still free (the image ends at `0x69714`, and the CP's ITCM region 0 is
-  read-only, so no BSS or stack can live there), gives the idle park `0x70003BC6`, the
-  branch word `0xbc9bf06a`, the unchanged AP pages, and the one real change — the ring
-  window and CP MPU regions 13/14. What remains is code plus die measurements, not
-  discovery.
-- Everything else in the profile is filled, and `can_bringup()` still refuses it because
-  `status` is `unported`.
+- The CP half has since been built and run (see the 2026-12-13/17 bring-up and
+  [CP-PORT-N3](CP-PORT-N3.md)): the entry `0x6e500`, idle branch at `0x70003bc8`, AP pages
+  and N3 ring window/MPU regions 13/14 are in use. What remains open is the on-device LK
+  bring-up / SELinux standalone install path.
+- The N3 profile remains `status: "bringup"` in `s2/profiles/n3_0900.json` until that
+  install path is ported.
 
 ## What is not verified
 
-- No N3 build of the hook or the CP image has been produced here.
-- The two-chain claim is measured on one N3 unit with `za530_lite`; another module variant
-  could behave differently.
+- The stock two-chain observation is measured on one N3 unit with `za530_lite`; another
+  module variant could behave differently. The 2026-12-17 four-chain verification is
+  likewise one live cold-boot trial on an N3 unit.
 - The `0900` constraint is a root constraint, not an analog one: nothing above says
   anything about `1000+`.
 
@@ -309,12 +329,14 @@ python3 sdr/s2_ap_bringup_new.py --allow-size-mismatch \
    `cp.idle_branch_at` (G3 `0x70004118`, N3 `0x70003bc8`) and `cp.idle_branch`
    (`0xbc9af06a`, PC+4 relative). The G3 keeps its park step; the N3 does not need one
    because the CP falls through `wfi` into the `b.n`.
-2. **Two live chains.** With `ant_mask 0x0f` the dump engine writes IQ8X4 with chains 0/1
-   **exactly zero** (stock clocks only RXDFE2/3). `quad8_layout_matches` used to refuse a
-   constant lane; it now accepts exactly the “whole low half zero, high half live” case
-   (an IQ16 word has a uniform low byte and is still refused) and `quad8_weights` marks an
-   all-zero chain dead so its bias cannot win the reference. The four-lane kernel then
-   combines the two live chains unchanged.
+2. **Stock two live chains / two-chain fallback.** Under stock firmware, with
+   `ant_mask 0x0f` the dump engine writes IQ8X4 with chains 0/1 **exactly zero** (stock
+   clocks only RXDFE2/3). `quad8_layout_matches` used to refuse a constant lane; it now
+   accepts exactly the “whole low half zero, high half live” case (an IQ16 word has a
+   uniform low byte and is still refused) and `quad8_weights` marks an all-zero chain dead
+   so its bias cannot win the reference. The four-lane kernel combines all four live chains
+   unchanged with the loader patch (2026-12-17), or the two live chains as the
+   stock/two-chain fallback.
 
 ### The search hold (the L1C2 fix) — measured 2026-12-13
 
@@ -333,7 +355,7 @@ The site is now a profile fact (`search_hold.branch_addr` / `stock_word` / `hold
 | --- | --- | --- |
 | branch site | `0x7302a690` | `0x73029d70` |
 | stock → hold | `0xe027e146` → `0xe11ae11b` | `0x0f01f1bb` → `0xbf00e070` |
-| RXDFE tick chain | 0 | 2 (RXDFE2) |
+| RXDFE tick chain | 0 | 2 (RXDFE2 gate reference; all four chains tick with the loader patch) |
 
 Measured live on the bench unit with `CMD_RX_DIAG` (1 ms, 1200 records, RXDFE2 power
 `0x52043018`):
@@ -358,17 +380,17 @@ longer ring needs a smaller USB output window (the 32 KiB block pair is fixed) o
 different quiet window; the daemon already retries a refused stream and fences the gap.
 
 
-## Receive gain (fast gain) — ported 2026-12-13
+## Receive gain (fast gain) — stock two-chain tests, disabled on four-chain N3
 
-The G3 fast-gain path (`rk_fast_gain.h`) is now profile-driven and runs on N3. The RF bus is
-the same RFIC interface (`0x52008800`, `GO` word `0xa42001` for chain 0/1); a page-0 write and
-a gain write both ack (`DONE` bit 1). The L1 core's per-chain gain words live at
-**`0x71273d4c`** (two live chains; gain byte 21, step 0) and the band's gain table pointer at
-**`0x71273d84`** (points into `0x73002b54..0x73003000`). The five gain-control tables are at
-**`0x7127da2c + i*0x13c`** with the same stock words as G3 (`0x0aec1900` / `0x06121e2d`,
-one `0x06121e28`).
+The G3 fast-gain path (`rk_fast_gain.h`) is profile-driven; its live tests on N3 were on the
+stock two-chain setup (`RXDFE2/3`). The RF bus is the same RFIC interface (`0x52008800`, `GO`
+word `0xa42001` for chain 0/1); a page-0 write and a gain write both ack (`DONE` bit 1). The L1
+core's per-chain gain words live at **`0x71273d4c`** (stock two-chain capture; gain byte 21,
+step 0) and the band's gain table pointer at **`0x71273d84`** (points into
+`0x73002b54..0x73003000`). The five gain-control tables are at **`0x7127da2c + i*0x13c`** with
+the same stock words as G3 (`0x0aec1900` / `0x06121e2d`, one `0x06121e28`).
 
-Measured live:
+Measured live on the stock two-chain setup:
 
 - writing gain byte `0x10` instead of `0x15` on chains 0/1 lowered RXDFE2 power; restoring
   `0x15` brings it back (the RF bus and the register map are right);
@@ -376,10 +398,12 @@ Measured live:
   **all 29 real blocks** of a 2 MiB request, and the loop stepped 45 dB → 31 dB on a strong
   signal (`cvr` bit 7 on, bits 0-6 = dB + 64).
 
-The daemon enables the flag when the hook advertises `RK_FM_CAP_FAST_GAIN` and the gain table
-is not ported (`g_gain_ok == 0`), i.e. N3. The manual five-table path (`CMD_SET_GAIN`) still
-needs the N3 `GAIN_STATE` word (the G3 `0x71248f40` is zero on N3); the fast path is the one
-in use and it is the one that works with the held window.
+A later 2026-12-13 bidirectional test proved direct `0x25xx`/`0x2dxx` RF bus writes do not
+change N3 RXDFE2/3 gain, so the profile keeps `gain.chains: 0`: hook fast-gain is disabled on
+N3. With the 2026-12-17 four-chain loader patch `RXDFE0/1` are live too, but direct RF bus
+fast-gain remains disabled/untested; the five-table re-hold path (`0x7127da2c + i*0x13c`,
+driven via clean search_hold release/re-hold) remains in use. The manual `CMD_SET_GAIN` path
+needs the N3 `GAIN_STATE` word (the G3 `0x71248f40` is zero on N3); re-hold avoids it.
 
 ## First picture on the N3 (2026-12-13, PC bringup)
 
@@ -483,10 +507,12 @@ taking the stream from ~640 blocks/s with ~60 Hz 6 ms dropouts (`st_gap_overrun 
 2. **N3 RXDFE I/Q calibration alignment (`rk_cal_align`).**
    `l1c_bllk` (`0x7103a180`) reads 5.8 GHz (`band = 3`) RXDFE I/Q cal from SHARERAM
    `0x73195c40 + a*0x24` (`+0x00` mode, `+0x04..+0x10` taps `c0..c3`, `+0x20` valid).
-   On this unit `RXDFE2` (`0x73195c88`) was calibrated in path mode 3 (`0x712136b0 = 0xb503`)
-   while `RXDFE3` (`0x73195cac`) was in mode 2 (`0x71214ab0 = 0xb502`) — 1 sample out of
-   phase between the two live chains. Shifting mode `3 → 2` with taps `(0, c0, c1, c2 + c3)`
-   aligned both descriptors (`0xb502`).
+   On this unit under stock two-chain capture, `RXDFE2` (`0x73195c88`) was calibrated in path
+   mode 3 (`0x712136b0 = 0xb503`) while `RXDFE3` (`0x73195cac`) was in mode 2
+   (`0x71214ab0 = 0xb502`) — 1 sample out of phase between the two live chains. Shifting mode
+   `3 → 2` with taps `(0, c0, c1, c2 + c3)` aligned both descriptors (`0xb502`).
+   `rk_cal_align` now checks all four RXDFE0..3 path modes; with the loader patch all four
+   chains are live and aligned (2026-12-17).
 3. **4.0 ms AP ring (`0x78000`) + AP task priority `0x15` with 20 ms cooperative yield.**
    Enlarged `ap_ring.length` from `0x5a000` (3 ms) to `0x78000` (4 ms) with `out_base = 0x733b8000`,
    `out_length = 0x8000` inside the verified 512 KiB quiet window (`0x73340000..0x733bffff`).
@@ -520,6 +546,21 @@ taking the stream from ~640 blocks/s with ~60 Hz 6 ms dropouts (`st_gap_overrun 
 | 51-ch `search all` scan | locked / hung | **5.0 s** (`R5 5806 MHz -50 dBm hit=2`) |
 | Continuous soak | stalled | **>129 s** (`usb=1, link=1, 0 overruns`) |
 
+## Four-chain live verification (2026-12-17)
+
+With the N3 loader patch in `sparrow_load.h` enabling all four RXDFE chains (`RXDFE0..3`;
+stock firmware clocks only `RXDFE2/3`), a live cold-boot trial on N3 0900 measured:
+
+- all four chains ticking: `+0xb4=1`, `+0xb8/+0xbc` sample counters advancing;
+- `tune_error=0`, `link=1`, signal ~`-46 dB`, `stream=1`;
+- sustained 60 FPS on native `VIDEO0`: 36 samples over 72 s all presenting, `st_drops=0`;
+- `chroma_pct=100`;
+- IQ8X4 layout accepted with `low_dead=0` (four live chains), `fusion_lanes=4`.
+
+The profile keeps `search_hold.rxdfe_tick_chain: 2` (RXDFE2 remains the gate/tick reference
+and power register pairing), `gain.chains: 0` (direct RF bus fast-gain disabled/untested on
+the live four-chain N3; five-table re-hold path still in use), and `lanes: 4`.
+
 ## Lessons from OpenN3Display (2026-12-14)
 
 Source: `nitinbngowda/OpenN3Display` commit `016d653` (2026-12-12), `docs/ANALOG_RESEARCH.md`
@@ -530,9 +571,11 @@ N3 `0900` bench unit, unless a line says otherwise.
 
 ### What it confirms
 
-- **Two chains.** `za530_lite` clocks only `RXDFE2`/`RXDFE3` (`0x04`/`0x08`). Four-lane
-  QuadFusion cannot work on the N3; ours fuses the two live chains (profile `lanes: 2`,
-  chains 0/1 at zero weight). Their dual-antenna MRC on the CP reaches 60 fps, like ours.
+- **Two chains (their stock-firmware observation; superseded by the 2026-12-17 loader patch).**
+  They report stock `za530_lite` clocks only `RXDFE2`/`RXDFE3` (`0x04`/`0x08`), so four-lane
+  QuadFusion cannot work on stock firmware. The Raven N3 loader patch enables all four RXDFE
+  chains (`RXDFE0..3`, profile `lanes: 4`); the zero-weight low pair remains only as the
+  stock/two-chain fallback. Their dual-antenna MRC on the CP reaches 60 fps, like ours.
 - **The CP idle branch** (`wfi; b` at `0x70003bc6`, free CP ITCM `0x7006c000..0x7006ffff`) and
   the **USB TX pool** symbols (`0x279df` / `0x27aaf`, `f_bulk` write `0xb138`) match our profile.
 - **The RFIC gain LUT** sits at SHARERAM `0x73002e34` (pointer `0x71273d84`): inside the

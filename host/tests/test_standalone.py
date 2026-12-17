@@ -161,7 +161,7 @@ def test_release_profiles_are_distinct(tmp_path):
     g3 = sa.target("g3_1600")
     n3 = sa.target("n3_0900")
     assert (g3["model"], g3["firmware"], g3["lanes"]) == ("G3", ["01.00.1600"], 4)
-    assert (n3["model"], n3["firmware"], n3["lanes"]) == ("N3", ["01.00.0900"], 2)
+    assert (n3["model"], n3["firmware"], n3["lanes"]) == ("N3", ["01.00.0900"], 4)
     # Both ship an installable package: G3 ported, N3 bring-up (boot-start off). The receiver and
     # the on-goggles loader are both profile-driven, so both firmwares are packaged.
     fw = sa.firmware()["firmware"]

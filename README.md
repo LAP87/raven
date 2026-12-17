@@ -52,7 +52,7 @@ needed, and the only thing it adds to DJI's menus is **ANALOG** in *Select Aircr
 
 Deep dive: **[How QuadFusion works](docs/CP-FUSION.md)** · questions and flight reports: **[Discord](https://discord.gg/dETRDc6Jw2)**
 
-Goggles N3 (`zv300`) is **not a supported target**: the radio has two live chains instead of four and the CP image is G3-linked. What a port would need is in **[N3 port notes](docs/N3-PORT.md)**.
+Goggles N3 (`zv300`) is **not a supported target yet** (**bring-up**): stock firmware clocks only two RXDFE chains (`RXDFE2/3`), the N3 loader patch enables all four (`RXDFE0..3`), and a live four-chain 60 FPS `VIDEO0` bring-up was verified on 2026-12-17; the on-goggles install path is still unverified. Details are in **[N3 port notes](docs/N3-PORT.md)**.
 
 ## ✦ For developers: try on tinkerglass
 

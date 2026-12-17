@@ -74,7 +74,8 @@
     pop.w {r4-r11, pc}
     .if \avg == 0
 .Lhi2_start\@:
-    // Chains 0/1 have zero weights (N3: RXDFE0/1 unclocked): skip low half and keep bias in r4.
+    // Chains 0/1 have zero weights (stock N3: RXDFE0/1 unclocked; loader patch enables all four
+    // chains): skip low half and keep bias in r4.
     mov r4, r8
     adds r0, r0, #4
 .Lhi2\@:

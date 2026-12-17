@@ -1179,7 +1179,7 @@ static int gain_frame(u32 code, u32 ns, int now)
     if (total) {
         int top_db = top + GAIN_BIN0;                         /* at a gain of 0 */
         int aim = gain_clamp(GAIN_HIGH_DB - GAIN_ROOM_DB - top_db);
-        int fine_db = g_gain_state ? GAIN_FINE_DB : 48;       /* N3 (2 chains): +3..4 dB SNR up to ~56 dB */
+        int fine_db = g_gain_state ? GAIN_FINE_DB : 48;       /* N3 (stock two-chain capture): +3..4 dB SNR up to ~56 dB */
         if (aim <= now - 4) to = aim;                          /* too close to the clip */
         else if (aim >= now + 6 && !G.hold && top_db + now < fine_db) to = aim;  /* weak */
     }
@@ -1990,10 +1990,10 @@ static int scan_hit(u32 rms, u32 noise_rms)
     return rms >= 250u && (u64)rms * 10u >= (u64)noise_rms * 18u;
 }
 
-/* Video check after the power scan: the strongest carriers (up to SYNC_PROBE_N) get a 4 ms raw
- * capture of two antennas each, scored for the line rhythm of analog video (rk_sync_probe.h).
- * Power alone puts a close quad's neighbours above its own channel; sync doesn't. The scores go
- * to <ipc>/scan-sync.txt. */
+/* Video check after the power scan: the strongest carriers (up to SYNC_PROBE_N) get a 4 ms
+ * two-chain raw capture (RXDFE2/3) each, scored for the line rhythm of analog video
+ * (rk_sync_probe.h). Power alone puts a close quad's neighbours above its own channel; sync
+ * doesn't. The scores go to <ipc>/scan-sync.txt. */
 #define SYNC_PROBE_N     5u
 #define SYNC_PROBE_REC   61440u            /* 4 ms at 15.36 MS/s, 8-byte records */
 #define SYNC_VIDEO_PM    250               /* score_pm: video ~600+, noise / bare carrier ~0 */
@@ -2007,7 +2007,7 @@ static int scan_cancelled(void);
 static int scan_sync_check(int all, u32 noise, u32 total)
 {
     static char log[1024];
-    char *lp = p_str(log, "# mhz rms line_pm off_pm score_pm lag lane (lane 0/1 = the two antennas)\n");
+    char *lp = p_str(log, "# mhz rms line_pm off_pm score_pm lag lane (lane 0/1 = the two-chain capture, RXDFE2/3)\n");
     int cancelled = 0;
     g_scan_check_n = 0;
     for (u32 i = 0; i < g_scan_n; i++) {
@@ -2028,6 +2028,7 @@ static int scan_sync_check(int all, u32 noise, u32 total)
         u32 lane_best = 0;
         if (s2_cmd(CMD_TUNE_5G, mhz_to_nf(g_scan[bi].mhz), 0, 0, 0, NULL, 0, &rsp, res, sizeof(res), 3000) == 0 &&
             !rsp.status &&
+            /* two-chain capture (RXDFE2/3), not two live chains */
             s2_cmd(CMD_IQ_CAPTURE, 0x00103100u, sizeof(g_sp_raw), 0x0cu, 0xffffu, NULL, 0, &rsp, g_sp_raw,
                    sizeof(g_sp_raw), 3000) == 0) {
             u32 n = rsp.len / 8u;
