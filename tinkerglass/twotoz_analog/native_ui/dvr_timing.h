@@ -90,7 +90,7 @@ static inline int dvr_is_ours_rate(uint32_t num, uint32_t den)
            (num == DVR_PAL_FPS_NUM && den == DVR_PAL_FPS_DEN);
 }
 
-/* Compute next recorder frame-rate adjustment (1 = set to *to_num/*to_den, 0 = leave untouched).
+/* Compute next recorder frame-rate adjustment (1 = set to *to_num / *to_den, 0 = leave untouched).
  * Distinguishes start requests (requiring known camera standard) from idle restoration of
  * DJI's previously saved rate (or 60/1 default if unread). */
 static inline int dvr_select_rate(int start, int standard, int idle, int pending,
