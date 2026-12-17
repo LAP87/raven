@@ -1031,9 +1031,11 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
     v0_observe_returns(return_fd, NULL);
     uint64_t last_housekeep_us = 0u, last_osd_us = 0u;
     int cached_paused = 0;
+    unsigned key_mask = 3u;
     while (1) {
         uint64_t loop_us = v0_now_us();
-        int housekeep_due = !beam.target && (!beam.front || !last_housekeep_us || (loop_us - last_housekeep_us >= 100000u));
+        /* Periodic housekeeping remains bounded (100 ms) even when continuous beam racing keeps beam.target active. */
+        int housekeep_due = !last_housekeep_us || (loop_us - last_housekeep_us >= 100000u);
         if (housekeep_due) {
             last_housekeep_us = loop_us;
             if (stop_requested()) break;
@@ -1045,7 +1047,10 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         vstats.menu_allowed = v0_menu_allowed();
         vstats.menu_ready = vm.ready;
         vstats.buttons_ready = vm.key_fd[0] >= 0 && vm.key_fd[1] >= 0;
-        vm_poll_keys(&vm, vstats.menu_allowed);
+        if (key_mask || housekeep_due) {
+            vm_poll_events(&vm, vstats.menu_allowed, key_mask, housekeep_due);
+            key_mask = 0u;
+        }
         vstats.menu_open = vm.open;
 #endif
         if (housekeep_due) view_stats_tick(&vstats);
@@ -1060,50 +1065,52 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
             else if (V0.active && shared_canvas && !aspect.crop)
                 start_beam_mode(&beam, allow_panel_sync, use_beam);
         }
-        if (housekeep_due || (!beam.target && (vm.dirty || vm.open))) {
-            int active_now = 0;
-            if (beam.state_mu_init) pthread_mutex_lock(&beam.state_mu);
-            active_now = (use_beam == 1)
-                ? (beam.tracing && beam.genlock_pushed_us && loop_us - beam.genlock_pushed_us < 500000u)
-                : (beam.front && beam.completed_us && loop_us - beam.completed_us < 500000u);
-            int is_fallback = !shared_canvas || beam.failed ||
-                              (use_beam == 2 && beam.pacer.fallback_whole) ||
-                              (V0.active && beam.clock_fd < 0);
-            int state = aspect.crop ? RAVEN_CROPPED :
-                is_fallback ? RAVEN_FALLBACK :
-                active_now ? RAVEN_ACTIVE : RAVEN_SYNCING;
-            if (vm.m.beam_state != state) { vm.m.beam_state = state; vm.dirty = 1; }
-            if (!use_beam) {
-                snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info, "off");
-                vm.diag.beam_ok = 1;
-            } else if (state == RAVEN_FALLBACK) {
-                int gen_fb = (use_beam == 2 && beam.pacer.fallback_whole && beam.genlock_pushed_us &&
-                              loop_us - beam.genlock_pushed_us < 500000u);
-                const char *why = !shared_canvas ? "no_shm"
-                    : beam.clock_fd < 0 ? (!V0.active ? "no_v0" : "no_clk")
-                    : beam.fail_reason == 1 ? "eof"
-                    : beam.fail_reason == 2 ? "tmo"
-                    : beam.fail_reason == 3 ? "ack0"
-                    : beam.fail_reason == 4 ? "hv"
-                    : gen_fb ? "genlock"
-                    : (beam.fail_reason == 5 || beam.pacer.fallback_whole) ? "syncs"
-                    : "err";
-                snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info, "fb:%s p%d s%u m%+d",
-                         why, beam.pacer.pll_locked, beam.pacer.syncs_used, beam.last_missed_us);
-                vm.diag.beam_ok = 0;
-            } else if (state == RAVEN_ACTIVE) {
-                snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info,
-                         (use_beam == 1) ? "gen +%.1fms %+.0fppm p%d" : "act +%.1fms %+.0fppm p%d",
-                         (double)beam.pacer.last_third_lead * 1e-3, beam.pll_clock_ppm,
-                         beam.pacer.pll_locked);
-                vm.diag.beam_ok = 1;
-            } else {
-                snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info,
-                         (use_beam == 1) ? "gen sync p%d %ux%u" : "sync p%d %ux%u tr%d",
-                         beam.pacer.pll_locked, beam.set_h, beam.set_v, beam.clock_thread_up);
-                vm.diag.beam_ok = 1;
+        if (housekeep_due || ((beam.worker_up || !beam.target) && vm.dirty)) {
+            /* Never block on beam.state_mu held by the SCHED_FIFO stripe worker: skip diag snapshot if busy. */
+            int got_mu = !beam.state_mu_init || pthread_mutex_trylock(&beam.state_mu) == 0;
+            if (got_mu) {
+                int active_now = (use_beam == 1)
+                    ? (beam.tracing && beam.genlock_pushed_us && loop_us - beam.genlock_pushed_us < 500000u)
+                    : (beam.front && beam.completed_us && loop_us - beam.completed_us < 500000u);
+                int is_fallback = !shared_canvas || beam.failed ||
+                                  (use_beam == 2 && beam.pacer.fallback_whole) ||
+                                  (V0.active && beam.clock_fd < 0);
+                int state = aspect.crop ? RAVEN_CROPPED :
+                    is_fallback ? RAVEN_FALLBACK :
+                    active_now ? RAVEN_ACTIVE : RAVEN_SYNCING;
+                if (vm.m.beam_state != state) { vm.m.beam_state = state; vm.dirty = 1; }
+                if (!use_beam) {
+                    snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info, "off");
+                    vm.diag.beam_ok = 1;
+                } else if (state == RAVEN_FALLBACK) {
+                    int gen_fb = (use_beam == 2 && beam.pacer.fallback_whole && beam.genlock_pushed_us &&
+                                  loop_us - beam.genlock_pushed_us < 500000u);
+                    const char *why = !shared_canvas ? "no_shm"
+                        : beam.clock_fd < 0 ? (!V0.active ? "no_v0" : "no_clk")
+                        : beam.fail_reason == 1 ? "eof"
+                        : beam.fail_reason == 2 ? "tmo"
+                        : beam.fail_reason == 3 ? "ack0"
+                        : beam.fail_reason == 4 ? "hv"
+                        : gen_fb ? "genlock"
+                        : (beam.fail_reason == 5 || beam.pacer.fallback_whole) ? "syncs"
+                        : "err";
+                    snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info, "fb:%s p%d s%u m%+d",
+                             why, beam.pacer.pll_locked, beam.pacer.syncs_used, beam.last_missed_us);
+                    vm.diag.beam_ok = 0;
+                } else if (state == RAVEN_ACTIVE) {
+                    snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info,
+                             (use_beam == 1) ? "gen +%.1fms %+.0fppm p%d" : "act +%.1fms %+.0fppm p%d",
+                             (double)beam.pacer.last_third_lead * 1e-3, beam.pll_clock_ppm,
+                             beam.pacer.pll_locked);
+                    vm.diag.beam_ok = 1;
+                } else {
+                    snprintf(vm.diag.beam_info, sizeof vm.diag.beam_info,
+                             (use_beam == 1) ? "gen sync p%d %ux%u" : "sync p%d %ux%u tr%d",
+                             beam.pacer.pll_locked, beam.set_h, beam.set_v, beam.clock_thread_up);
+                    vm.diag.beam_ok = 1;
+                }
+                if (beam.state_mu_init) pthread_mutex_unlock(&beam.state_mu);
             }
-            if (beam.state_mu_init) pthread_mutex_unlock(&beam.state_mu);
             vm_render(&vm);
         }
 #endif
@@ -1128,7 +1135,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
         if (frame_watch >= 0) drain_canvas_watch(&frame_watch);
         uint32_t previous_sequence = shared_sequence;
         int status = start->demod_ready ? read_canvas(&shown) : -1;
-        if (!beam.target && (!last_osd_us || (loop_us - last_osd_us >= 100000u))) {
+        if (!last_osd_us || (loop_us - last_osd_us >= 100000u)) {
             last_osd_us = loop_us;
             #ifndef RK_NO_RAVEN_MENU
             int need_raster = !vm.ready && vm_topbar_visible(&vm);
@@ -1375,12 +1382,14 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                                   {.fd = VM_KEY_FD(0), .events = POLLIN},
                                   {.fd = VM_KEY_FD(1), .events = POLLIN}};
             poll(pfd, 4, 50);
+            key_mask = ((pfd[2].revents & POLLIN) ? 1u : 0u) | ((pfd[3].revents & POLLIN) ? 2u : 0u);
             /* Service a stripe synchronously only if the RT worker is not active. */
             if (!beam.worker_up && beam.front && (pfd[0].revents & POLLIN) && rk_beam_peek(&shared_canvas->beam))
                 v0_beam_update(&beam, &shared_canvas->beam, beam_height);
         } else {
             struct pollfd pfd[] = {{.fd = VM_KEY_FD(0), .events = POLLIN}, {.fd = VM_KEY_FD(1), .events = POLLIN}};
             poll(pfd, 2, *message ? 100 : 8);
+            key_mask = ((pfd[0].revents & POLLIN) ? 1u : 0u) | ((pfd[1].revents & POLLIN) ? 2u : 0u);
         }
     }
 
