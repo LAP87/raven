@@ -12,45 +12,46 @@ S2_DIR = ROOT / "s2"
 
 def _write_stubs(stubs: Path) -> None:
     (stubs / "sys").mkdir(parents=True, exist_ok=True)
-    (stubs / "pthread.h").write_text(
-        "#pragma once\n"
-        "typedef int pthread_t;\n"
-        "typedef int pthread_mutex_t;\n"
-        "typedef int pthread_attr_t;\n"
-        "struct sched_param { int sched_priority; };\n"
-        "#define PTHREAD_MUTEX_INITIALIZER 0\n"
-        "#define SCHED_FIFO 1\n"
-        "#define PTHREAD_CREATE_DETACHED 0\n"
-        "static inline int pthread_mutex_init(pthread_mutex_t *m, const void *a){(void)m;(void)a;return 0;}\n"
-        "static inline int pthread_mutex_destroy(pthread_mutex_t *m){(void)m;return 0;}\n"
-        "static inline int pthread_mutex_lock(pthread_mutex_t *m){(void)m;return 0;}\n"
-        "static inline int pthread_mutex_unlock(pthread_mutex_t *m){(void)m;return 0;}\n"
-        "static inline int pthread_create(pthread_t *t, const void *a, void *(*f)(void *), void *arg)"
-        "{(void)t;(void)a;(void)f;(void)arg;return -1;}\n"
-        "static inline int pthread_join(pthread_t t, void **r){(void)t;(void)r;return 0;}\n"
-        "static inline pthread_t pthread_self(void){return 0;}\n"
-        "static inline int pthread_setschedparam(pthread_t t, int p, const struct sched_param *s){(void)t;(void)p;(void)s;return 0;}\n"
-        "static inline int pthread_attr_init(pthread_attr_t *a){(void)a;return 0;}\n"
-        "static inline int pthread_attr_destroy(pthread_attr_t *a){(void)a;return 0;}\n"
-        "static inline int pthread_attr_setdetachstate(pthread_attr_t *a, int d){(void)a;(void)d;return 0;}\n",
-        encoding="utf-8",
-    )
-    (stubs / "poll.h").write_text(
-        "#pragma once\nstruct pollfd { int fd; short events; short revents; };\n#define POLLIN 1\n"
-        "static inline int poll(struct pollfd *p, unsigned long n, int t){(void)p;(void)n;(void)t;return 0;}\n",
-        encoding="utf-8",
-    )
-    (stubs / "sched.h").write_text("#pragma once\n", encoding="utf-8")
-    (stubs / "sys" / "eventfd.h").write_text(
-        "#pragma once\n#define EFD_NONBLOCK 0\n#define EFD_CLOEXEC 0\n"
-        "static inline int eventfd(unsigned int i, int f){(void)i;(void)f;return -1;}\n",
-        encoding="utf-8",
-    )
-    (stubs / "sys" / "resource.h").write_text(
-        "#pragma once\n#define PRIO_PROCESS 0\n"
-        "static inline int setpriority(int w, int who, int p){(void)w;(void)who;(void)p;return 0;}\n",
-        encoding="utf-8",
-    )
+    if sys.platform == "win32":
+        (stubs / "pthread.h").write_text(
+            "#pragma once\n"
+            "typedef int pthread_t;\n"
+            "typedef int pthread_mutex_t;\n"
+            "typedef int pthread_attr_t;\n"
+            "struct sched_param { int sched_priority; };\n"
+            "#define PTHREAD_MUTEX_INITIALIZER 0\n"
+            "#define SCHED_FIFO 1\n"
+            "#define PTHREAD_CREATE_DETACHED 0\n"
+            "static inline int pthread_mutex_init(pthread_mutex_t *m, const void *a){(void)m;(void)a;return 0;}\n"
+            "static inline int pthread_mutex_destroy(pthread_mutex_t *m){(void)m;return 0;}\n"
+            "static inline int pthread_mutex_lock(pthread_mutex_t *m){(void)m;return 0;}\n"
+            "static inline int pthread_mutex_unlock(pthread_mutex_t *m){(void)m;return 0;}\n"
+            "static inline int pthread_create(pthread_t *t, const void *a, void *(*f)(void *), void *arg)"
+            "{(void)t;(void)a;(void)f;(void)arg;return -1;}\n"
+            "static inline int pthread_join(pthread_t t, void **r){(void)t;(void)r;return 0;}\n"
+            "static inline pthread_t pthread_self(void){return 0;}\n"
+            "static inline int pthread_setschedparam(pthread_t t, int p, const struct sched_param *s){(void)t;(void)p;(void)s;return 0;}\n"
+            "static inline int pthread_attr_init(pthread_attr_t *a){(void)a;return 0;}\n"
+            "static inline int pthread_attr_destroy(pthread_attr_t *a){(void)a;return 0;}\n"
+            "static inline int pthread_attr_setdetachstate(pthread_attr_t *a, int d){(void)a;(void)d;return 0;}\n",
+            encoding="utf-8",
+        )
+        (stubs / "poll.h").write_text(
+            "#pragma once\nstruct pollfd { int fd; short events; short revents; };\n#define POLLIN 1\n"
+            "static inline int poll(struct pollfd *p, unsigned long n, int t){(void)p;(void)n;(void)t;return 0;}\n",
+            encoding="utf-8",
+        )
+        (stubs / "sched.h").write_text("#pragma once\n", encoding="utf-8")
+        (stubs / "sys" / "eventfd.h").write_text(
+            "#pragma once\n#define EFD_NONBLOCK 0\n#define EFD_CLOEXEC 0\n"
+            "static inline int eventfd(unsigned int i, int f){(void)i;(void)f;return -1;}\n",
+            encoding="utf-8",
+        )
+        (stubs / "sys" / "resource.h").write_text(
+            "#pragma once\n#define PRIO_PROCESS 0\n"
+            "static inline int setpriority(int w, int who, int p){(void)w;(void)who;(void)p;return 0;}\n",
+            encoding="utf-8",
+        )
     (stubs / "sys" / "system_properties.h").write_text(
         "#pragma once\n#define PROP_VALUE_MAX 92\n"
         "static inline int __system_property_get(const char *k, char *v){(void)k;v[0]=0;return 0;}\n",
@@ -76,11 +77,6 @@ def test_beam_controller_fast_resync_and_consistent_late_feedback(tmp_path):
 #ifdef _WIN32
 #include <BaseTsd.h>
 typedef SSIZE_T ssize_t;
-static inline int mock_close(int fd) { (void)fd; return 0; }
-#ifdef close
-#undef close
-#endif
-#define close mock_close
 static inline int pipe(int fds[2]) { (void)fds; return -1; }
 static inline int usleep(unsigned u) { (void)u; return 0; }
 #define EFD_NONBLOCK 0
@@ -90,7 +86,14 @@ static inline int usleep(unsigned u) { (void)u; return 0; }
 #define F_SETFD 0
 #define FD_CLOEXEC 0
 static inline int fcntl(int f, int c, ...) { (void)f; (void)c; return 0; }
+#else
+#include <unistd.h>
 #endif
+static inline int mock_close(int fd) { (void)fd; return 0; }
+#ifdef close
+#undef close
+#endif
+#define close mock_close
 
 static uint8_t g_msg_buf[8 * 64];
 static size_t g_msg_len[8];
@@ -336,6 +339,8 @@ int main(void) {
         f"-I{stubs}", f"-I{MOD}", f"-I{S2_DIR}",
         str(src), "-o", str(exe),
     ]
+    if sys.platform != "win32":
+        cmd.extend(["-D_GNU_SOURCE", "-lpthread"])
     res = subprocess.run(cmd, capture_output=True, text=True)
     assert res.returncode == 0, f"compile failed:\n{res.stdout}\n{res.stderr}"
     run = subprocess.run([str(exe)], capture_output=True, text=True)
