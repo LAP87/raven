@@ -10,7 +10,7 @@
 #define RECORD_BY_QUICK_BAR 0
 
 void record_start(const tg_host *host);
-void record_step(int analog);
+void record_step(int analog, const char *status);
 int record_runs(void);
 int record_press(int trigger, int long_press);
 void record_invalidate_bg_cache(void);
