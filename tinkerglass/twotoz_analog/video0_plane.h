@@ -431,15 +431,48 @@ static void v0_return_free_buf(v0_buf_t *b)
     pthread_mutex_unlock(&V0.mu);
 }
 
-static int v0_push_stage_frame(v0_buf_t *b)
+static inline uint32_t v0_returned_count(void)
+{
+    return __atomic_load_n(&V0.returned, __ATOMIC_RELAXED);
+}
+
+/* Indirectly confirm `front` (submitted when V0.returned == push_ret at push_us) should now
+ * be active on scanout: all older V0_QUEUED buffers were popped AND either a pop occurred after
+ * push or a panel VSync edge elapsed. (V0H exposes no scanout-FB register, so validate on HW.) */
+static int v0_beam_front_active(const v0_buf_t *front, uint64_t push_us,
+                                uint32_t push_ret, uint64_t edge_us)
+{
+    if (!front) return 0;
+    if (!V0.active)
+        return edge_us > push_us;
+    int older_queued = 0;
+    uint32_t ret = 0u;
+    pthread_mutex_lock(&V0.mu);
+    ret = V0.returned;
+    for (int i = 0; i < V0_BUFS; i++) {
+        if (V0.buf[i].state == V0_QUEUED && (int32_t)(V0.buf[i].seq - front->seq) < 0) {
+            older_queued = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&V0.mu);
+    if (older_queued) return 0;
+    return (ret != push_ret) || (edge_us > push_us);
+}
+
+static int v0_push_stage_ex(v0_buf_t *b, int as_front, v0_buf_t *old_front,
+                            uint64_t *out_push_us, uint32_t *out_ret)
 {
     if (!b || !V0.active || !V0.disp || !V0H.push_frame) return -1;
     if (V0H.mem_sync && b->fb) V0H.mem_sync(V0_PTR(b->fb, V0_FRM_MEM), 1);
     uint64_t submit = v0_now_us();
     pthread_mutex_lock(&V0.mu);
-    b->state = V0_QUEUED;
+    if (old_front && old_front->state == V0_BEAM_FRONT)
+        old_front->state = V0_QUEUED;
+    b->state = as_front ? V0_BEAM_FRONT : V0_QUEUED;
     b->seq = V0.pushed++;
     b->submit_us = submit;
+    uint32_t ret_before = V0.returned;
     pthread_mutex_unlock(&V0.mu);
     pthread_mutex_lock(&V0.push_mu);
     int r = V0H.push_frame(V0.disp, V0.plane, b->fb);
@@ -447,10 +480,19 @@ static int v0_push_stage_frame(v0_buf_t *b)
     if (r != 0) {
         pthread_mutex_lock(&V0.mu);
         b->state = V0_FREE;
+        if (old_front && old_front->state == V0_QUEUED)
+            old_front->state = V0_BEAM_FRONT;
         pthread_mutex_unlock(&V0.mu);
         return -1;
     }
+    if (out_push_us) *out_push_us = v0_now_us();
+    if (out_ret) *out_ret = ret_before;
     return 0;
+}
+
+static int v0_push_stage_frame(v0_buf_t *b)
+{
+    return v0_push_stage_ex(b, 0, NULL, NULL, NULL);
 }
 
 /* Hand a retired beam-raced front buffer back to V0_QUEUED so v0_on_pop reclaims it

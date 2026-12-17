@@ -194,6 +194,12 @@ static int v0_child_exec_cmd(const struct v0_beam_cmd *cmd, void *display,
     return 0;
 }
 
+enum {
+    V0_BEAM_WHOLE  = 0,
+    V0_BEAM_ARMING = 1,
+    V0_BEAM_RACING = 2,
+};
+
 struct v0_beam_state {
     int clock_fd;
     int cmd_fd;
@@ -210,14 +216,16 @@ struct v0_beam_state {
     struct rk_beam_pacer pacer;
     v0_buf_t *front;
     v0_buf_t *stage;
-    uint64_t ready_after, last_progress, target, last_cmd_us;
+    uint64_t arming_started_us, arming_push_us, last_progress, target, last_cmd_us;
     uint64_t completed_us, syncing_since, fallback_since, cooldown_until, unlocked_since;
     uint64_t genlock_pushed_us;
+    uint32_t arming_push_ret;
     uint32_t field, aborted_field, reset, period;
     uint32_t cmd_gen, set_h, set_v, pending_op;
     unsigned next_row, height;
     unsigned rendered_y, rendered_uv;   /* already-rendered output rows for current beam field */
     int mode;                           /* 0=off, 1=safe genlock, 2=beam racing */
+    int handover;                       /* V0_BEAM_WHOLE, V0_BEAM_ARMING, V0_BEAM_RACING */
     int seed, failed, tracing, panel_sync_allowed;
     int fail_reason;                    /* 0=none, 1=eof, 2=tmo, 3=ack0, 4=hv, 5=syncs */
     int32_t last_missed_us;
@@ -432,6 +440,10 @@ static void v0_beam_release_front(struct v0_beam_state *beam)
         v0_retire_beam_front(beam->front);
         beam->front = NULL;
     }
+    beam->handover = V0_BEAM_WHOLE;
+    beam->arming_started_us = 0;
+    beam->arming_push_us = 0;
+    beam->arming_push_ret = 0;
     beam->seed = 0;
     beam->completed_us = 0;
     beam->genlock_pushed_us = 0;
@@ -620,6 +632,77 @@ static void v0_beam_handle_window_decision(struct v0_beam_state *beam, struct rk
     }
 }
 
+/* Scale one stripe into `beam->stage` for whole-field presentation (Genlock or Arming handover).
+ * When `as_front` is non-zero, promotes the completed frame to `beam->front` so display keeps
+ * streaming live frames while waiting for confirmed scanout ownership. */
+static void v0_beam_stage_stripe(struct v0_beam_state *beam, struct rk_beam_ring *ring,
+                                 unsigned height, uint32_t field, uint16_t slot, uint32_t sgen,
+                                 unsigned row, unsigned end, int32_t vshift,
+                                 unsigned from_y, unsigned ready_y,
+                                 unsigned from_uv, unsigned ready_uv, int has_write,
+                                 int as_front)
+{
+    if (!row) {
+        v0_beam_release_stage(beam);
+        beam->stage = v0_borrow_free_buf();
+        beam->field = field;
+        beam->next_row = 0u;
+        beam->rendered_y = 0u;
+        beam->rendered_uv = 0u;
+    }
+    if (!beam->stage || field != beam->field || row != beam->next_row) {
+        v0_beam_release_stage(beam);
+        beam->aborted_field = field;
+        rk_beam_consume(ring);
+        return;
+    }
+    if (has_write && !v0_beam_scale_stripe(beam, ring, beam->stage, field, slot, sgen,
+                                           height, end, vshift,
+                                           from_y, ready_y, from_uv, ready_uv)) {
+        v0_beam_release_stage(beam);
+        beam->aborted_field = field;
+        rk_beam_consume(ring);
+        return;
+    }
+    rk_beam_consume(ring);
+    beam->next_row = end;
+    beam->last_progress = v0_now_us();
+    if (end != height) return;
+
+    v0_buf_t *ready_buf = beam->stage;
+    beam->stage = NULL;
+    if (as_front) {
+        uint64_t push_us = 0u;
+        uint32_t push_ret = 0u;
+        if (v0_push_stage_ex(ready_buf, 1, beam->front, &push_us, &push_ret) == 0) {
+            beam->front = ready_buf;
+            if (!beam->arming_started_us) beam->arming_started_us = push_us;
+            beam->arming_push_us = push_us;
+            beam->arming_push_ret = push_ret;
+            beam->completed_us = beam->syncing_since = beam->last_progress = push_us;
+            __atomic_add_fetch(&ring->shown, 1u, __ATOMIC_RELAXED);
+        } else {
+            v0_return_free_buf(ready_buf);
+        }
+        return;
+    }
+    if (v0_push_stage_frame(ready_buf) == 0) {
+        uint64_t pushed_us = v0_now_us();
+        beam->completed_us = beam->syncing_since = beam->last_progress = pushed_us;
+        beam->genlock_pushed_us = pushed_us;
+        __atomic_add_fetch(&ring->shown, 1u, __ATOMIC_RELAXED);
+        if (!beam->pacer.fallback_whole) {
+            beam->pacer.phase_aligned = 1u;
+            rk_beam_pacer_begin_field(&beam->pacer);
+            rk_beam_pacer_observe_row(&beam->pacer, &beam->clock, 0u, pushed_us);
+            if (rk_beam_pacer_finish_field(&beam->pacer, beam->clock.period_us))
+                v0_beam_handle_window_decision(beam, ring, height);
+        }
+    } else {
+        v0_return_free_buf(ready_buf);
+    }
+}
+
 static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring, unsigned height)
 {
     if (beam->clock_fd < 0 || !ring || beam->failed) return;
@@ -683,8 +766,15 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
     if (!beam->syncing_since || beam->height != height) beam->syncing_since = now;
     beam->height = height;
     /* Keep beam->front armed continuously across brief signal noise/stalls (tinkerglass chase
-     * philosophy); only release back to whole-field after > 2 s of sustained zero progress. */
-    if (beam->front && now > (beam->completed_us ? beam->completed_us : beam->ready_after) + 2000000u) {
+     * philosophy); release if Arming has not confirmed within 250 ms of arming_started_us
+     * (never postponed by intermediate stage pushes) or after > 2 s of zero progress. */
+    uint64_t arming_ref = beam->arming_started_us ? beam->arming_started_us : beam->arming_push_us;
+    uint64_t progress_ref = beam->completed_us ? beam->completed_us : beam->arming_push_us;
+    if (beam->front &&
+        ((beam->handover == V0_BEAM_ARMING && arming_ref &&
+          now > arming_ref + 250000u &&
+          !v0_beam_front_active(beam->front, beam->arming_push_us, beam->arming_push_ret, beam->clock.edge_us)) ||
+         now > progress_ref + 2000000u)) {
         v0_beam_release_front(beam);
         beam->syncing_since = now;
     }
@@ -779,48 +869,8 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         /* Safe Genlock mode (and fallback-to-Genlock): pre-scale stripes into a staging buffer
          * and flip whole fields cleanly on VSync without falling back to 100 Hz. */
         if (genlock_stage) {
-            if (!row) {
-                v0_beam_release_stage(beam);
-                beam->stage = v0_borrow_free_buf();
-                beam->field = field;
-                beam->next_row = 0u;
-                beam->rendered_y = 0u;
-                beam->rendered_uv = 0u;
-            }
-            if (!beam->stage || field != beam->field || row != beam->next_row) {
-                v0_beam_release_stage(beam);
-                beam->aborted_field = field;
-                rk_beam_consume(ring);
-                continue;
-            }
-            if (has_write && !v0_beam_scale_stripe(beam, ring, beam->stage, field, slot, sgen,
-                                                   height, end, s->vshift,
-                                                   from_y, ready_y, from_uv, ready_uv)) {
-                v0_beam_release_stage(beam);
-                beam->aborted_field = field;
-                rk_beam_consume(ring);
-                continue;
-            }
-            rk_beam_consume(ring);
-            beam->next_row = end;
-            beam->last_progress = v0_now_us();
-            if (end == height) {
-                v0_buf_t *ready_buf = beam->stage;
-                beam->stage = NULL;
-                if (v0_push_stage_frame(ready_buf) == 0) {
-                    uint64_t pushed_us = v0_now_us();
-                    beam->completed_us = beam->syncing_since = beam->last_progress = pushed_us;
-                    beam->genlock_pushed_us = pushed_us;
-                    __atomic_add_fetch(&ring->shown, 1u, __ATOMIC_RELAXED);
-                    if (!beam->pacer.fallback_whole) {
-                        beam->pacer.phase_aligned = 1u;
-                        rk_beam_pacer_begin_field(&beam->pacer);
-                        rk_beam_pacer_observe_row(&beam->pacer, &beam->clock, 0u, pushed_us);
-                        if (rk_beam_pacer_finish_field(&beam->pacer, beam->clock.period_us))
-                            v0_beam_handle_window_decision(beam, ring, height);
-                    }
-                }
-            }
+            v0_beam_stage_stripe(beam, ring, height, field, slot, sgen, row, end, s->vshift,
+                                 from_y, ready_y, from_uv, ready_uv, has_write, 0);
             continue;
         }
 
@@ -860,15 +910,45 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             continue;
         }
 
-        v0_beam_release_stage(beam);
         if (!beam->front) {
+            v0_beam_release_stage(beam);
             beam->seed = 1;
+            beam->handover = V0_BEAM_WHOLE;
             rk_beam_consume(ring);
             continue;
         }
 
         now = v0_now_us();
-        if (!row) {
+        if (beam->handover != V0_BEAM_RACING) {
+            if (!row) {
+                unsigned win_top = has_write ? write_top : top;
+                unsigned win_bot = has_write ? write_bot : bottom;
+                uint64_t target = v0_beam_front_active(beam->front, beam->arming_push_us,
+                                                       beam->arming_push_ret, beam->clock.edge_us)
+                    ? rk_beam_target_window(&beam->clock, now, win_top, win_bot,
+                                            RK_BEAM_ACTIVE_LEAD_US, RK_BEAM_MAX_START_LEAD_US)
+                    : 0u;
+                if (target) {
+                    v0_beam_release_stage(beam);
+                    beam->handover = V0_BEAM_RACING;
+                    rk_beam_pacer_begin_field(&beam->pacer);
+                    beam->target = target;
+                    beam->field = field;
+                    beam->next_row = 0u;
+                    beam->rendered_y = 0u;
+                    beam->rendered_uv = 0u;
+                } else {
+                    /* Keep whole-field streaming cleanly while display confirms beam->front. */
+                    v0_beam_stage_stripe(beam, ring, height, field, slot, sgen, row, end, s->vshift,
+                                         from_y, ready_y, from_uv, ready_uv, has_write, 1);
+                    continue;
+                }
+            } else {
+                v0_beam_stage_stripe(beam, ring, height, field, slot, sgen, row, end, s->vshift,
+                                     from_y, ready_y, from_uv, ready_uv, has_write, 1);
+                continue;
+            }
+        } else if (!row) {
             if (beam->target) {
                 /* Previous field missed its final stripe(s); finalize & start new field cleanly */
                 if (rk_beam_pacer_finish_field(&beam->pacer, beam->clock.period_us))
@@ -877,11 +957,6 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
                 if (!beam->front) { rk_beam_consume(ring); return; }
             }
             rk_beam_pacer_begin_field(&beam->pacer);
-            if (now < beam->ready_after) {
-                rk_beam_consume(ring);
-                beam->aborted_field = field;
-                continue;
-            }
             unsigned win_top = has_write ? write_top : top;
             unsigned win_bot = has_write ? write_bot : bottom;
             uint64_t target = rk_beam_target_window(&beam->clock, now, win_top, win_bot,
@@ -889,6 +964,8 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
             if (!target) {
                 target = beam->clock.edge_us + ((now - beam->clock.edge_us) / beam->clock.period_us) * beam->clock.period_us;
                 __atomic_add_fetch(&ring->late_stripes, 1u, __ATOMIC_RELAXED);
+                int32_t late = rk_beam_pacer_observe_row(&beam->pacer, &beam->clock, win_top, now);
+                rk_beam_pacer_note_late_field(&beam->pacer, late);
             }
             beam->target = target;
             beam->field = field;
@@ -917,7 +994,11 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         now = v0_now_us();
         if (has_write && !rk_beam_can_write_lead(&beam->clock, beam->target, now,
                                                  write_top, write_bot, RK_BEAM_ACTIVE_LEAD_US)) {
+            /* Keep scaling/writing through the late stripe to avoid mid-field abort glitches;
+             * feed note_late_field so aim_lead_us widens at window end (accepts rare stripe tear). */
             __atomic_add_fetch(&ring->late_stripes, 1u, __ATOMIC_RELAXED);
+            int32_t late = rk_beam_pacer_observe_row(&beam->pacer, &beam->clock, write_top, now);
+            rk_beam_pacer_note_late_field(&beam->pacer, late);
         }
 
         if (has_write && !v0_beam_scale_stripe(beam, ring, beam->front, field, slot, sgen,
@@ -932,8 +1013,10 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         uint64_t post_flush_now = v0_now_us();
         int32_t lead = rk_beam_pacer_observe_row(&beam->pacer, &beam->clock,
                                                  has_write ? write_top : top, post_flush_now);
-        if (has_write && lead < (int32_t)RK_BEAM_POST_FLUSH_LEAD_US)
+        if (has_write && lead < (int32_t)RK_BEAM_POST_FLUSH_LEAD_US) {
             __atomic_add_fetch(&ring->late_stripes, 1u, __ATOMIC_RELAXED);
+            rk_beam_pacer_note_late_field(&beam->pacer, lead);
+        }
 
         rk_beam_consume(ring);
         beam->next_row = end;
