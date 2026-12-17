@@ -312,17 +312,19 @@ int main(void) {
     assert(hring.shown == 2u);
     assert(g_stage_pushes == 1u); /* Field 2 went directly to beam front, not stage! */
 
-    /* Stalled Arming (>250ms with unconfirmed display) releases back to Whole-field cleanly. */
+    /* Stalled Arming (>250ms from arming_started_us, even with fresh stage pushes advancing
+     * arming_push_us) must still trigger the watchdog and release back to Whole-field cleanly. */
     hbeam.front = &front;
     hbeam.handover = V0_BEAM_ARMING;
-    hbeam.arming_push_us = 3000000u;
-    hbeam.completed_us = 3000000u;
+    hbeam.arming_started_us = 3000000u;
+    hbeam.arming_push_us = 3240000u; /* Recent stage push only 60ms ago, but arming started 300ms ago! */
+    hbeam.completed_us = 3240000u;
     g_mock_front_active = 0;
     g_msg_r = 0; g_msg_w = 0;
     push_clock_msg(3000000u, T);
     g_now_us = 3300000u;
     v0_beam_update(&hbeam, &hring, 240u);
-    assert(hbeam.front == NULL && hbeam.handover == V0_BEAM_WHOLE);
+    assert(hbeam.front == NULL && hbeam.handover == V0_BEAM_WHOLE && hbeam.arming_started_us == 0);
     return 0;
 }
 """,

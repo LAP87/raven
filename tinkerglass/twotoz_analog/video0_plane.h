@@ -436,9 +436,9 @@ static inline uint32_t v0_returned_count(void)
     return __atomic_load_n(&V0.returned, __ATOMIC_RELAXED);
 }
 
-/* Confirm that `front` (submitted when V0.returned == push_ret at push_us) has reached
- * display scanout: all older V0_QUEUED buffers ahead of it have been popped AND either a
- * pop occurred after submission or a panel VSync edge elapsed after submission. */
+/* Indirectly confirm `front` (submitted when V0.returned == push_ret at push_us) should now
+ * be active on scanout: all older V0_QUEUED buffers were popped AND either a pop occurred after
+ * push or a panel VSync edge elapsed. (V0H exposes no scanout-FB register, so validate on HW.) */
 static int v0_beam_front_active(const v0_buf_t *front, uint64_t push_us,
                                 uint32_t push_ret, uint64_t edge_us)
 {

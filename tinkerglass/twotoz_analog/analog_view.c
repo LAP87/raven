@@ -1323,6 +1323,7 @@ static int run_video0_loop(struct menu_start *start, int lock_fd)
                 uint64_t pushed_us = v0_now_us();
                 beam.front = seeded_front;
                 beam.handover = V0_BEAM_ARMING;
+                beam.arming_started_us = pushed_us;
                 beam.arming_push_us = pushed_us;
                 beam.arming_push_ret = seed_ret_before;
                 beam.last_progress = pushed_us;

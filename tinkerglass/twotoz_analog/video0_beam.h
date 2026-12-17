@@ -216,7 +216,7 @@ struct v0_beam_state {
     struct rk_beam_pacer pacer;
     v0_buf_t *front;
     v0_buf_t *stage;
-    uint64_t arming_push_us, last_progress, target, last_cmd_us;
+    uint64_t arming_started_us, arming_push_us, last_progress, target, last_cmd_us;
     uint64_t completed_us, syncing_since, fallback_since, cooldown_until, unlocked_since;
     uint64_t genlock_pushed_us;
     uint32_t arming_push_ret;
@@ -441,6 +441,7 @@ static void v0_beam_release_front(struct v0_beam_state *beam)
         beam->front = NULL;
     }
     beam->handover = V0_BEAM_WHOLE;
+    beam->arming_started_us = 0;
     beam->arming_push_us = 0;
     beam->arming_push_ret = 0;
     beam->seed = 0;
@@ -675,6 +676,7 @@ static void v0_beam_stage_stripe(struct v0_beam_state *beam, struct rk_beam_ring
         uint32_t push_ret = 0u;
         if (v0_push_stage_ex(ready_buf, 1, beam->front, &push_us, &push_ret) == 0) {
             beam->front = ready_buf;
+            if (!beam->arming_started_us) beam->arming_started_us = push_us;
             beam->arming_push_us = push_us;
             beam->arming_push_ret = push_ret;
             beam->completed_us = beam->syncing_since = beam->last_progress = push_us;
@@ -764,12 +766,13 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
     if (!beam->syncing_since || beam->height != height) beam->syncing_since = now;
     beam->height = height;
     /* Keep beam->front armed continuously across brief signal noise/stalls (tinkerglass chase
-     * philosophy); release if Arming never gets display confirmation within 250 ms or after
-     * > 2 s of sustained zero progress. */
+     * philosophy); release if Arming has not confirmed within 250 ms of arming_started_us
+     * (never postponed by intermediate stage pushes) or after > 2 s of zero progress. */
+    uint64_t arming_ref = beam->arming_started_us ? beam->arming_started_us : beam->arming_push_us;
     uint64_t progress_ref = beam->completed_us ? beam->completed_us : beam->arming_push_us;
     if (beam->front &&
-        ((beam->handover == V0_BEAM_ARMING && beam->arming_push_us &&
-          now > beam->arming_push_us + 250000u &&
+        ((beam->handover == V0_BEAM_ARMING && arming_ref &&
+          now > arming_ref + 250000u &&
           !v0_beam_front_active(beam->front, beam->arming_push_us, beam->arming_push_ret, beam->clock.edge_us)) ||
          now > progress_ref + 2000000u)) {
         v0_beam_release_front(beam);
@@ -991,6 +994,8 @@ static void v0_beam_update(struct v0_beam_state *beam, struct rk_beam_ring *ring
         now = v0_now_us();
         if (has_write && !rk_beam_can_write_lead(&beam->clock, beam->target, now,
                                                  write_top, write_bot, RK_BEAM_ACTIVE_LEAD_US)) {
+            /* Keep scaling/writing through the late stripe to avoid mid-field abort glitches;
+             * feed note_late_field so aim_lead_us widens at window end (accepts rare stripe tear). */
             __atomic_add_fetch(&ring->late_stripes, 1u, __ATOMIC_RELAXED);
             int32_t late = rk_beam_pacer_observe_row(&beam->pacer, &beam->clock, write_top, now);
             rk_beam_pacer_note_late_field(&beam->pacer, late);
