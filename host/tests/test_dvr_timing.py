@@ -216,7 +216,13 @@ int main(void) {{
 
     /* Duplicate repeated frames stretched to 60 entries do NOT fake unique_fps >= 59.94 */
     dvr_audit_capture(pts, 120u, 60u, 120.0 * (1001.0 / 60000.0), DVR_STD_NTSC, &r);
-    assert(r.repeated_frames == 60u && r.cadence == DVR_CADENCE_HALF);
+    assert(r.unique_content_known && !r.timing_is_dts &&
+           r.repeated_frames == 60u && r.cadence == DVR_CADENCE_HALF);
+
+    /* Unmeasured unique_frames (0) leaves unique_content_known == 0 and unique_fps == 0.0 */
+    dvr_audit_capture(pts, 120u, 0u, 120.0 * (1001.0 / 60000.0), DVR_STD_NTSC, &r);
+    assert(!r.unique_content_known && r.unique_frames == 0u && r.unique_fps == 0.0 &&
+           r.measured_fps > 59.0 && !r.timing_is_dts && r.cadence == DVR_CADENCE_FULL);
 
     /* Non-monotonic PTS detected cleanly */
     pts[25] = pts[24];
@@ -227,18 +233,21 @@ int main(void) {{
     dvr_audit_capture(pts_half, 5u, 5u, 0.16, DVR_STD_NTSC, &r);
     assert(r.cadence == DVR_CADENCE_SHORT);
 
-    /* 4. ISO-BMFF (.MOV) read-only audits */
+    /* 4. Offline/diagnostic ISO-BMFF (.MOV) audits: encoded sample rate & DTS, never unique content */
     audit_mov_path("{ntsc_full.as_posix()}", 10.01, DVR_STD_NTSC, &r, 0);
-    assert(r.cadence == DVR_CADENCE_FULL && r.duration_ok && r.monotonic_ok && r.frames == 600u);
+    assert(r.cadence == DVR_CADENCE_FULL && r.duration_ok && r.monotonic_ok && r.frames == 600u &&
+           !r.unique_content_known && r.unique_frames == 0u && r.unique_fps == 0.0 && r.timing_is_dts);
 
     audit_mov_path("{ntsc_half.as_posix()}", 10.01, DVR_STD_NTSC, &r, 0);
-    assert(r.cadence == DVR_CADENCE_HALF && r.duration_ok && r.frames == 300u);
+    assert(r.cadence == DVR_CADENCE_HALF && r.duration_ok && r.frames == 300u &&
+           !r.unique_content_known && r.unique_fps == 0.0 && r.timing_is_dts);
 
     audit_mov_path("{pal_full.as_posix()}", 10.00, DVR_STD_PAL, &r, 0);
-    assert(r.cadence == DVR_CADENCE_FULL && r.duration_ok && r.frames == 500u);
+    assert(r.cadence == DVR_CADENCE_FULL && r.duration_ok && r.frames == 500u &&
+           !r.unique_content_known && r.timing_is_dts);
 
     audit_mov_path("{nonmono_mov.as_posix()}", 10.00, DVR_STD_PAL, &r, 0);
-    assert(!r.monotonic_ok && r.cadence == DVR_CADENCE_IRREGULAR);
+    assert(!r.monotonic_ok && r.cadence == DVR_CADENCE_IRREGULAR && r.timing_is_dts);
 
     audit_mov_path("{bad_mov.as_posix()}", 10.00, DVR_STD_PAL, &r, -1);
     return 0;
@@ -253,13 +262,6 @@ int main(void) {{
 def test_dvr_record_lifecycle_and_rate_handoff(tmp_path):
     stubs = tmp_path / "stubs"
     _write_stubs(stubs)
-
-    dcim = tmp_path / "DCIM" / "100MEDIA"
-    dcim.mkdir(parents=True)
-    # Only DJI_0001.MOV exists initially; DJI_0002.MOV is written during Step 5 recording.
-    old_mov = dcim / "DJI_0001.MOV"
-    new_mov = dcim / "DJI_0002.MOV"
-    old_mov.write_bytes(_build_mov_bytes(50000, 100, 1000))
 
     src = tmp_path / "test_record_lifecycle.c"
     exe = tmp_path / ("test_record_lifecycle.exe" if sys.platform == "win32" else "test_record_lifecycle")
@@ -342,8 +344,6 @@ int main(void) {{
     bgrec_cache_init(&g_bgrec, 1);
     REC_STORE(g_bgrec_ready, 1);
     snprintf(g_note, sizeof g_note, "%s/recorder.rate", "{tmp_path.as_posix()}");
-    g_dcim = "{(tmp_path / 'DCIM').as_posix()}";
-
     R.get = mock_get; R.start = mock_start; R.stop = mock_stop; R.state = mock_state; R.instance = &M.instance;
     P.get = mock_get_param; P.set = mock_set_param;
     *(void **)(M.mgr + RM_HANDLE) = M.mgr;
@@ -404,24 +404,7 @@ int main(void) {{
     assert(M.state == STARTING && M.num == DJI60 && !P.lent);
     M.set_fails = 0; M.state = IDLE; record_step(1, "state=viewing\\nstandard=1\\n");
 
-    /* 5. Read-only DCIM audit completes cleanly once stopped */
-    REC_STORE(F.armed, 0);
-    memcpy(g_last_mov, "100MEDIA/DJI_0001.MOV", 22);
-    assert(record_press(BY_RC, 0) == 1);
-    M.state = RECORDING; record_step(1, "state=viewing\\nstandard=2\\n");
-    FILE *mf = fopen("{new_mov.as_posix()}", "wb");
-    assert(mf != NULL);
-    /* Write a valid MOV header+moov matching old_mov layout */
-    uint8_t movbuf[256];
-    FILE *of = fopen("{old_mov.as_posix()}", "rb");
-    size_t ml = fread(movbuf, 1, sizeof movbuf, of);
-    fclose(of);
-    assert(ml > 16u && fwrite(movbuf, 1, ml, mf) == ml);
-    fclose(mf);
-    M.state = IDLE; record_step(1, "state=viewing\\nstandard=2\\n");
-    assert(!REC_LOAD(F.armed) && strcmp(g_last_mov, "100MEDIA/DJI_0002.MOV") == 0);
-
-    /* 6. O4 rate set while idle is never overwritten by analog restore */
+    /* 5. O4 rate set while idle is never overwritten by analog restore */
     uint32_t dji50 = 50u * DJI_DEN;
     M.num = dji50; M.den = DJI_DEN;
     record_step(1, "state=viewing\\nstandard=1\\n");

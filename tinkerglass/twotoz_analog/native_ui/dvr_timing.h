@@ -34,19 +34,21 @@ enum {
 };
 
 struct dvr_audit_result {
-    int cadence;                /* DVR_CADENCE_* */
-    int monotonic_ok;           /* 1 if all frame PTS/deltas are strictly positive */
+    int cadence;                /* DVR_CADENCE_* (based on unique_fps if known, else encoded sample rate) */
+    int monotonic_ok;           /* 1 if all timestamps/deltas are strictly positive */
     int duration_ok;            /* 1 if container/captured duration matches elapsed wall time */
+    int unique_content_known;   /* 1 only if unique_frames was independently measured from pixels/hashes */
+    int timing_is_dts;          /* 1 when derived from MOV stts decode-sample durations rather than PTS */
     uint32_t frames;            /* total encoded samples */
-    uint32_t unique_frames;     /* distinct frame contents observed */
+    uint32_t unique_frames;     /* distinct frame contents observed (0 when !unique_content_known) */
     uint32_t dropped_intervals; /* intervals exceeding 1.5x expected frame period */
-    uint32_t repeated_frames;   /* frames - unique_frames when unique_frames <= frames */
+    uint32_t repeated_frames;   /* frames - unique_frames when unique_content_known && unique <= frames */
     uint32_t non_monotonic;     /* count of non-increasing timestamp steps */
     uint32_t timescale;         /* MOV mdhd timescale (0 if N/A) */
     double wall_s;              /* elapsed monotonic capture time (s) */
     double container_s;         /* duration declared by timestamps/container (s) */
-    double measured_fps;        /* frames / wall_s */
-    double unique_fps;          /* unique_frames / wall_s */
+    double measured_fps;        /* encoded sample rate: frames / wall_s */
+    double unique_fps;          /* distinct content rate: unique_frames / wall_s (0.0 if unknown) */
     double nominal_fps;         /* expected camera cadence (50 or 59.94) */
     double duration_err_ms;     /* (container_s - wall_s) * 1000 */
 };
@@ -109,17 +111,21 @@ static inline int dvr_select_rate(int start, int standard, int idle, int pending
     return !dvr_same_fps(cur_num, cur_den, *to_num, *to_den);
 }
 
-/* Audit captured frame timestamps/cadence against wall-clock duration and camera standard.
- * Never fabricates or stretches duration; strictly reports actual measured cadence. */
+/* Offline/diagnostic capture cadence audit against wall-clock duration and camera standard.
+ * Pass unique_frames == 0 when distinct image content was not independently measured; never
+ * synthesizes unique content cadence from PTS sample counts alone. */
 static inline void dvr_audit_capture(const uint64_t *pts_ns, uint32_t frames, uint32_t unique_frames,
                                      double wall_s, int standard, struct dvr_audit_result *out)
 {
     memset(out, 0, sizeof *out);
     out->frames = frames;
+    out->unique_content_known = (unique_frames > 0u) ? 1 : 0;
     out->unique_frames = unique_frames;
+    out->timing_is_dts = 0;
     out->wall_s = wall_s;
     out->nominal_fps = dvr_nominal_fps(standard);
-    out->repeated_frames = (frames > unique_frames) ? (frames - unique_frames) : 0u;
+    out->repeated_frames = (out->unique_content_known && frames > unique_frames)
+                         ? (frames - unique_frames) : 0u;
     out->monotonic_ok = 1;
 
     if (frames < 10u || wall_s < 0.25 || out->nominal_fps <= 0.0) {
@@ -147,12 +153,13 @@ static inline void dvr_audit_capture(const uint64_t *pts_ns, uint32_t frames, ui
     }
 
     out->measured_fps = (double)frames / wall_s;
-    out->unique_fps = (double)unique_frames / wall_s;
+    out->unique_fps = out->unique_content_known ? ((double)unique_frames / wall_s) : 0.0;
     out->duration_err_ms = (out->container_s - wall_s) * 1000.0;
     double rel_dur_err = fabs(out->container_s - wall_s) / wall_s;
     out->duration_ok = (out->monotonic_ok && (rel_dur_err <= 0.03 || fabs(out->duration_err_ms) <= 150.0));
 
-    double ratio = out->unique_fps / out->nominal_fps;
+    double cadence_fps = out->unique_content_known ? out->unique_fps : out->measured_fps;
+    double ratio = cadence_fps / out->nominal_fps;
     if (!out->monotonic_ok) out->cadence = DVR_CADENCE_IRREGULAR;
     else if (ratio >= 0.94 && ratio <= 1.06 && out->dropped_intervals <= frames / 20u)
         out->cadence = DVR_CADENCE_FULL;
@@ -264,6 +271,9 @@ static inline int dvr_scan_boxes(int fd, uint64_t start, uint64_t end,
     return 0;
 }
 
+/* Explicit offline/diagnostic MOV container audit. Container stts/stsz sample tables measure
+ * encoded sample rate and decode-duration timing (timing_is_dts = 1), NOT unique image contents
+ * or presentation PTS; leave unique_frames/unique_fps unknown (unique_content_known = 0). */
 static inline int dvr_audit_mov_fd(int fd, uint64_t file_size, double wall_s, int standard,
                                    struct dvr_audit_result *out)
 {
@@ -278,7 +288,10 @@ static inline int dvr_audit_mov_fd(int fd, uint64_t file_size, double wall_s, in
 
     out->timescale = ts;
     out->frames = samples;
-    out->unique_frames = samples;
+    out->unique_content_known = 0;
+    out->unique_frames = 0u;
+    out->unique_fps = 0.0;
+    out->timing_is_dts = 1;
     out->wall_s = wall_s;
     out->nominal_fps = dvr_nominal_fps(standard);
     uint64_t ticks = stts_ticks ? stts_ticks : mdhd_dur;
@@ -288,7 +301,6 @@ static inline int dvr_audit_mov_fd(int fd, uint64_t file_size, double wall_s, in
 
     if (wall_s >= 0.25 && out->nominal_fps > 0.0) {
         out->measured_fps = (double)samples / wall_s;
-        out->unique_fps = out->measured_fps;
         out->duration_err_ms = (out->container_s - wall_s) * 1000.0;
         double rel = fabs(out->container_s - wall_s) / wall_s;
         out->duration_ok = out->monotonic_ok && (rel <= 0.05 || fabs(out->duration_err_ms) <= 250.0);

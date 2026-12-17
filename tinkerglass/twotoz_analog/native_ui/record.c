@@ -1,24 +1,20 @@
 /*
- * record — DJI native recorder bridge & cadence/timing verification while analog is active
+ * record — DJI native recorder bridge & cadence/lifecycle handoff while analog is active
  * (Goggles 3, fw 01.00.1600). Adapted from Tinkerglass mods/analog/record.c (AGPL-3.0-or-later).
  *
  * Uses only supported RecordManager / libMediaRecorderClient.so public APIs (no protected
- * service patching or container re-timing/stretching). Post-stop container checks are
- * strictly read-only diagnostics distinguishing requested, applied, and actual cadence.
+ * service patching, container re-timing/stretching, or live filesystem/DCIM scanning).
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include <dirent.h>
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <time.h>
 #include <unistd.h>
@@ -35,7 +31,6 @@ enum { IDLE = 1, STARTING, RECORDING, STOPPING };
 #define REC_SETTLE_MS    5000LL
 #define REC_RATE_TRIES   3
 #define REC_RATE_PAUSE   40   /* rounds (10 s) backoff after repeated failure */
-#define REC_FILES_MAX    8
 
 #define REC_LOAD(x)    __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
 #define REC_STORE(x,v) __atomic_store_n(&(x), (v), __ATOMIC_RELEASE)
@@ -69,13 +64,10 @@ static volatile int g_ours;
 static struct bgrec_cache g_bgrec = { .lock = PTHREAD_MUTEX_INITIALIZER };
 static volatile int g_bgrec_ready;
 static char g_note[256];
-static const char *g_dcim = "/storage/sdcard0/DCIM";
-static char g_last_mov[64];
 
 static struct {
-    int armed, seen, again;
-    int64_t t0, t1, real0, pending;
-    int standard, audit_std;
+    int64_t pending;
+    int standard;
 } F;
 
 static int64_t rec_now_ms(void)
@@ -234,122 +226,6 @@ static void rate_step(void *rm)
     pthread_mutex_unlock(&g_rate);
 }
 
-static int is_mov_file(const char *dir, const char *name)
-{
-    size_t l = strlen(name);
-    return l > 8u && l <= 39u && strlen(dir) <= 23u &&
-           !strncmp(name, "DJI_", 4u) && !strcmp(name + l - 4u, ".MOV");
-}
-
-static void newest_mov(char last[64])
-{
-    DIR *top = opendir(g_dcim);
-    struct dirent *d, *e;
-    while (top && (d = readdir(top))) {
-        if (d->d_name[0] == '.') continue;
-        char dir[288], name[64];
-        snprintf(dir, sizeof dir, "%.200s/%.80s", g_dcim, d->d_name);
-        DIR *sub = opendir(dir);
-        while (sub && (e = readdir(sub))) {
-            if (!is_mov_file(d->d_name, e->d_name)) continue;
-            snprintf(name, sizeof name, "%.23s/%.39s", d->d_name, e->d_name);
-            if (strcmp(name, last) > 0) memcpy(last, name, sizeof name);
-        }
-        if (sub) closedir(sub);
-    }
-    if (top) closedir(top);
-}
-
-static int collect_our_movs(char paths[][560], char names[][64], time_t from)
-{
-    int n = 0;
-    DIR *top = opendir(g_dcim);
-    struct dirent *d, *e;
-    while (top && n >= 0 && (d = readdir(top))) {
-        if (d->d_name[0] == '.') continue;
-        char dir[288];
-        snprintf(dir, sizeof dir, "%.200s/%.80s", g_dcim, d->d_name);
-        DIR *sub = opendir(dir);
-        while (sub && n >= 0 && (e = readdir(sub))) {
-            char path[560], name[64];
-            struct stat st;
-            if (!is_mov_file(d->d_name, e->d_name)) continue;
-            snprintf(name, sizeof name, "%.23s/%.39s", d->d_name, e->d_name);
-            snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
-            if (stat(path, &st) || !S_ISREG(st.st_mode) ||
-                (g_last_mov[0] ? strcmp(name, g_last_mov) <= 0 : st.st_mtime < from - 1))
-                continue;
-            if (n == REC_FILES_MAX) { n = -1; break; }
-            memcpy(paths[n], path, sizeof path);
-            memcpy(names[n], name, sizeof name);
-            n++;
-        }
-        if (sub) closedir(sub);
-    }
-    if (top) closedir(top);
-    return n;
-}
-
-static int audit_finished_movs(double wall_s, int std)
-{
-    char paths[REC_FILES_MAX][560], names[REC_FILES_MAX][64];
-    int n = collect_our_movs(paths, names, (time_t)REC_LOAD(F.real0));
-    if (n < 0) {
-        TG_LOG(H, TG_WARN, "recording: more than %d files; skipping audit", REC_FILES_MAX);
-        return 1;
-    }
-    if (n == 0) return 0;
-
-    int all_ready = 1;
-    for (int i = 0; i < n; i++) {
-        struct stat st;
-        int fd = open(paths[i], O_RDONLY | O_CLOEXEC);
-        struct dvr_audit_result res;
-        if (fd < 0 || fstat(fd, &st) < 0 || dvr_audit_mov_fd(fd, (uint64_t)st.st_size, wall_s, std, &res) < 0) {
-            all_ready = 0;
-        } else {
-            const char *cad = res.cadence == DVR_CADENCE_FULL ? "full"
-                            : res.cadence == DVR_CADENCE_HALF ? "half"
-                            : res.cadence == DVR_CADENCE_SHORT ? "short" : "irregular";
-            TG_LOG(H, (res.monotonic_ok && res.duration_ok) ? TG_INFO : TG_WARN,
-                   "recording: %s: %u frames in %.2fs (%.2f fps, nom %.2f, cadence %s, cont %.2fs, err %+.0fms%s)",
-                   names[i], res.frames, res.wall_s, res.measured_fps, res.nominal_fps,
-                   cad, res.container_s, res.duration_err_ms, res.monotonic_ok ? "" : ", non-monotonic");
-        }
-        if (fd >= 0) close(fd);
-    }
-    if (all_ready) {
-        for (int i = 0; i < n; i++)
-            if (strcmp(names[i], g_last_mov) > 0) memcpy(g_last_mov, names[i], sizeof g_last_mov);
-    }
-    return all_ready;
-}
-
-static void audit_step(void *rm)
-{
-    int64_t t0 = REC_LOAD(F.t0), t1 = REC_LOAD(F.t1);
-    int s = state_of(rm);
-    int64_t t = rec_now_ns(CLOCK_MONOTONIC);
-    if (s == RECORDING && (REC_LOAD(F.again) || (t1 && t - t1 > 1000000000LL))) {
-        TG_LOG(H, TG_INFO, "recording: new clip started before prior audit; skipping");
-        REC_STORE(F.armed, 0);
-        return;
-    }
-    if (s == RECORDING) REC_STORE(F.seen, 1);
-    if (s != IDLE) return;
-    if (!REC_LOAD(F.seen)) {
-        if (t - t0 > REC_SETTLE_MS * 1000000LL) REC_STORE(F.armed, 0);
-        return;
-    }
-    if (!t1) { REC_STORE(F.t1, t); t1 = t; }   /* recorder stopped externally (card full / stop) */
-    if (audit_finished_movs((double)(t1 - t0) * 1.0e-9, REC_LOAD(F.audit_std))) {
-        REC_STORE(F.armed, 0);
-    } else if (t - t1 > REC_SETTLE_MS * 1000000LL) {
-        TG_LOG(H, TG_WARN, "recording: finalized file not readable within %lld ms", REC_SETTLE_MS);
-        REC_STORE(F.armed, 0);
-    }
-}
-
 static int record_wanted(int trigger, int long_press, int running)
 {
     if (long_press) return -1;
@@ -377,21 +253,6 @@ int record_press(int trigger, int long_press)
     if (r && want) REC_STORE(F.pending, 0);
     record_invalidate_bg_cache();
     if (r == 0) g_ours = want;
-    if (r == 0 && want) {
-        if (!REC_LOAD(F.armed) || (!REC_LOAD(F.seen) && !REC_LOAD(F.t1))) {
-            REC_STORE(F.again, 0);
-            REC_STORE(F.seen, 0);
-            REC_STORE(F.t1, 0);
-            REC_STORE(F.t0, rec_now_ns(CLOCK_MONOTONIC));
-            REC_STORE(F.real0, rec_now_ns(CLOCK_REALTIME) / 1000000000LL);
-            REC_STORE(F.audit_std, REC_LOAD(F.standard));
-            REC_STORE(F.armed, 1);
-        } else {
-            REC_STORE(F.again, 1);
-        }
-    } else if (r == 0) {
-        REC_STORE(F.t1, rec_now_ns(CLOCK_MONOTONIC));
-    }
     TG_LOG(H, r ? TG_WARN : TG_INFO, "recording: %s (trigger %d, was %d): %d",
            want ? "start" : "stop", trigger, s, r);
     return 1;
@@ -438,30 +299,14 @@ void record_step(int analog, const char *status)
 
     int std_now = analog ? dvr_parse_standard(status) : DVR_STD_NONE;
     REC_STORE(F.standard, std_now);
-    if (std_now && REC_LOAD(F.armed) && !REC_LOAD(F.audit_std))
-        REC_STORE(F.audit_std, std_now);
 
     void *rm = manager_existing();
-    if (rm) {
-        rate_step(rm);
-        if (REC_LOAD(F.armed)) audit_step(rm);
-        if (analog && !REC_LOAD(F.armed) && !REC_LOAD(F.pending) && state_of(rm) == IDLE) {
-            static int look;
-            if (look-- <= 0) {
-                look = 20;
-                char last[64] = "";
-                newest_mov(last);
-                if (last[0] && !REC_LOAD(F.armed) && !REC_LOAD(F.pending) && state_of(rm) == IDLE)
-                    memcpy(g_last_mov, last, sizeof g_last_mov);
-            }
-        }
-    }
+    if (rm) rate_step(rm);
 
     if (analog || !g_ours) return;
     g_ours = 0;
     if (record_runs()) {
         int sr = R.stop(R.get());
-        if (sr == 0) REC_STORE(F.t1, rec_now_ns(CLOCK_MONOTONIC));
         TG_LOG(H, TG_INFO, "recording: stopped with analog: %d", sr);
     }
     record_invalidate_bg_cache();
