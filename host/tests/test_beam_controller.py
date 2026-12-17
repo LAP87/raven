@@ -338,3 +338,19 @@ int main(void) {
     assert res.returncode == 0, f"compile failed:\n{res.stdout}\n{res.stderr}"
     run = subprocess.run([str(exe)], capture_output=True, text=True)
     assert run.returncode == 0, f"binary failed ({run.returncode}):\n{run.stdout}\n{run.stderr}"
+
+
+def test_live_receiver_continuous_no_fake_static_no_hold():
+    daemon = (ROOT / "device" / "rk_analogd.c").read_text(encoding="utf-8")
+    vm = (MOD / "view_menu.h").read_text(encoding="utf-8")
+
+    # Never synthesize fake PRNG static or artificially freeze the last locked picture on sync loss.
+    assert "static_slot" not in daemon
+    assert "LOCK_HOLD_MS" not in daemon
+    assert "if (hold) return;" not in daemon
+    assert "if (!S.locked) {" not in daemon
+    # Unlocked raw decoded fields must still publish directly and report honest lock state on OSD.
+    assert "int synced = ldi(&g_stream_synced);" in daemon
+    assert "osd_state(osd, S.locked, S.std);" in daemon
+    # Blocking center "No video" popup must stay disabled.
+    assert "sc.novideo = 0;" in vm

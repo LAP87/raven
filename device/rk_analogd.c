@@ -1793,9 +1793,11 @@ static void field_done(u32 frames_completed, unsigned out_h, int rendered, u64 r
         g_disp_slot_vshift[nx] = g_field_vshift;
         g_disp_rx_us[nx] = rx_us;
         u32 epoch = __atomic_load_n(&g_disp_epoch, __ATOMIC_SEQ_CST);
+        int synced = ldi(&g_stream_synced);
         if (g_canvas_viewer && g_shared_canvas && __atomic_load_n(&S.live, __ATOMIC_RELAXED) &&
-            __atomic_load_n(&S.mode, __ATOMIC_RELAXED) == MODE_ANALOG && ldi(&g_stream_synced)) {
+            __atomic_load_n(&S.mode, __ATOMIC_RELAXED) == MODE_ANALOG) {
             u32 slot = (u32)nx + 1u;
+            u32 source = synced ? seq : 0u;
             struct rk_canvas_header *header = &g_shared_canvas->frames[nx].hdr;
             header->magic = RK_NV12_MAGIC;
             header->w = RK_CANVAS_WIDTH;
@@ -1805,12 +1807,12 @@ static void field_done(u32 frames_completed, unsigned out_h, int rendered, u64 r
             header->freq_mhz = __atomic_load_n(&S.freq_mhz, __ATOMIC_RELAXED);
             header->signal_db = __atomic_load_n(&S.dbm, __ATOMIC_RELAXED);
             header->ant_sel = __atomic_load_n(&S.ant, __ATOMIC_RELAXED) + 1u;
-            header->hsync_score = 100u;
+            header->hsync_score = synced ? 100u : 0u;
             header->published_ms = now_ms();
-            header->reserved[RK_CANVAS_FIELD_SEQ] = seq;
+            header->reserved[RK_CANVAS_FIELD_SEQ] = source;
             header->reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
             header->reserved[RK_CANVAS_PQ] = rk_canvas_pq(rk_cvbs_picture(), rk_cvbs_pq_level(), g_field_vshift);
-            rk_canvas_set_rx_us(header, g_bench ? rx_us : 0u);
+            rk_canvas_set_rx_us(header, (g_bench && synced) ? rx_us : 0u);
             if (canvas_publish_monotonic(slot, epoch, seq, 0, 0u)) {
                 u64 wake = 1u;
                 (void)sys_write(g_canvas_event, &wake, sizeof(wake));
@@ -2151,10 +2153,6 @@ static void apply_std(u32 std) /* 0 auto (demod decides), 1 NTSC, 2 PAL */
     }
 }
 
-#define LOCK_HOLD_MS  1000u   /* the canvas keeps the last locked picture this long */
-static u64 g_last_lock_ms;
-static u32 g_last_std;
-
 static int pause_video(void)
 {
     if (stream_pause() != 0) return -1;
@@ -2180,7 +2178,6 @@ static void reset_video(void)
     rk_canvas_release_slot(g_canvas_reserved, ready);
     g_demod_init = 0;
     g_field_height = 0;
-    g_last_lock_ms = 0;
     S.locked = 0;
     S.hsync = 0;
     sti(&g_stream_synced, 0);
@@ -2713,32 +2710,27 @@ static void scan_keepalive(void)
     rk_canvas_release_slot(g_canvas_reserved, slot);
 }
 
-/* Publish the newest decoded field (or a dark NO VIDEO field) as it is, plus the OSD values.
- * The field's rows are never written after the decoder finished them. */
+/* Publish the newest decoded field as received (locked or raw unlocked receiver output)
+ * instead of blanking or freezing the last frame on sync loss. */
 static void render_canvas(void)
 {
     static int video_slot = -1;
     u32 obs_epoch = 0u, obs_seq = 0u;
     canvas_pub_snapshot(&obs_epoch, &obs_seq);
-    u32 hold = g_last_lock_ms && now_ms() - g_last_lock_ms < LOCK_HOLD_MS;
     u32 slot = __atomic_exchange_n(&g_canvas_ready, 0u, __ATOMIC_SEQ_CST);
-    if (!S.locked) {
-        rk_canvas_release_slot(g_canvas_reserved, slot);
-        slot = 0;
-    }
     if (slot) {
         video_slot = (int)slot - 1;
     } else {
-        if (hold) return; /* Keep the already published picture during a brief gap. */
         slot = rk_canvas_reserve(g_shared_canvas, g_canvas_reserved);
         if (!slot) return;
         video_slot = -1;
         blank_slot(&g_shared_canvas->frames[slot - 1u].pixels);
     }
     struct rk_nv12_frame *frame = &g_shared_canvas->frames[slot - 1u];
-    u32 show_lock = video_slot >= 0;
-    u32 show_std = S.locked ? S.std : g_last_std;
-    u32 height = show_lock ? g_disp_slot_height[video_slot] : RK_CANVAS_HEIGHT;
+    u32 has_video = video_slot >= 0;
+    u32 show_lock = has_video && S.locked;
+    u32 show_std = S.locked ? S.std : 0u;
+    u32 height = has_video ? g_disp_slot_height[video_slot] : RK_CANVAS_HEIGHT;
 
     struct rk_osd_state *osd = &g_shared_canvas->osd;
     rk_osd_write_begin(osd);
@@ -2757,12 +2749,13 @@ static void render_canvas(void)
     header->hsync_score = S.hsync;
     header->published_ms = now_ms();
     u32 source = show_lock ? g_disp_slot_seq[video_slot] : 0u;
+    u32 pub_seq = has_video ? g_disp_slot_seq[video_slot] : 0u;
     header->reserved[RK_CANVAS_FIELD_SEQ] = source;
     header->reserved[RK_CANVAS_FIELD_META] = RK_CANVAS_FIELD_TAG;
     header->reserved[RK_CANVAS_PQ] = rk_canvas_pq(rk_cvbs_picture(), rk_cvbs_pq_level(),
-                                                  show_lock ? g_disp_slot_vshift[video_slot] : 0);
+                                                  has_video ? g_disp_slot_vshift[video_slot] : 0);
     rk_canvas_set_rx_us(header, g_bench && source ? g_disp_rx_us[video_slot] : 0u);
-    if (canvas_publish_monotonic(slot, obs_epoch, source, 1, obs_seq)) {
+    if (canvas_publish_monotonic(slot, obs_epoch, pub_seq, pub_seq == 0u, obs_seq)) {
         if (g_canvas_viewer) {
             u64 wake = 1u;
             (void)sys_write(g_canvas_event, &wake, sizeof(wake));
@@ -3683,7 +3676,6 @@ int c_main(int argc, char **argv)
             }
             S.hsync = S.locked ? 100u : 0u;
             S.std = S.locked ? (u32)g_demod.detected_std : 0u;
-            if (S.locked) { g_last_lock_ms = now_ms(); g_last_std = S.std; }
             if (S.live && sq != rendered_seq && nu - last_render >= RENDER_MIN_US) {
                 rendered_seq = sq;
                 last_render = nu;
@@ -3692,7 +3684,7 @@ int c_main(int argc, char **argv)
                     /* Field already published directly by field_done(); only refresh OSD state. */
                     struct rk_osd_state *osd = &g_shared_canvas->osd;
                     rk_osd_write_begin(osd);
-                    osd_state(osd, 1u, S.std);
+                    osd_state(osd, S.locked, S.std);
                     rk_osd_write_end(osd);
                     S.n_frames++;
                     S.frames++;
@@ -3702,7 +3694,7 @@ int c_main(int argc, char **argv)
                     S.frames++;
                 }
             } else if (S.live && now_ms() - last_field_ms > 300u && nu - last_render >= 200000u) {
-                last_render = nu;          /* no fields: keep the canvas fresh (NO VIDEO / hold) */
+                last_render = nu;          /* no fields: keep the canvas fresh while waiting on stream */
                 render_canvas();
             }
         } else if (ldi(&g_stream_want)) {
