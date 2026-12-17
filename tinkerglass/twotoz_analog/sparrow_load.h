@@ -490,8 +490,10 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
 #ifdef RK_N3
     /* N3 01.00.0900: enable all four RXDFE chains for RAVEN quad reception.
      * Every stock word is verified first; the 4-chain counter sync replaces the
-     * stock 2-chain copy helper, and the diagnostic record queue send is made a
-     * non-blocking no-op so a full log ring cannot stall task10. */
+     * stock 2-chain copy helper, and the 0x71045200 record-queue wrapper only sends
+     * when its queue is empty: a busy/full ring drops just that whole record (returns
+     * 0) instead of retrying forever in task10, while other queue users keep stock
+     * delivery and records are still sent whenever the consumer has drained. */
     {
         static const struct { uint32_t addr, stock, ours; const char *what; } p[] = {
             { 0x7302ecb4u, 0x7b9618c4u, 0x260418c4u, "L1C2 receiver count 4" },
@@ -505,7 +507,8 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
             { 0x7301aeb0u, 0x0108f895u, 0x0004f04fu, "L1C2 RF calibration 4 chains" },
             { 0x71035138u, 0x0419f890u, 0x000ff04fu, "BLLK entry mask 0x0f" },
             { 0x7100d208u, 0x7009f810u, 0xbf00464fu, "BLLK source chain index" },
-            { 0x71045200u, 0x07ca8901u, 0x47702000u, "trace record queue non-blocking" },
+            { 0x71045214u, 0xf0006800u, 0xf0076800u, "L1C2 trace queue call check" },
+            { 0x71045218u, 0x0000bac3u, 0x0000ba13u, "L1C2 trace queue call target" },
         };
         static const uint32_t cfgsync[22] = {
             0x4602b430u, 0x2000b673u, 0x6310f640u, 0x0301f2c2u,
@@ -514,6 +517,11 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
             0xb2ad3d01u, 0xd9072d10u, 0x6310f640u, 0x0301f2c2u,
             0x4020f843u, 0x4020f842u, 0xb2c03001u, 0xdbdb2804u,
             0xbc30b663u, 0x00004770u,
+        };
+        static const uint32_t trace_cave[10] = {
+            0xb140b411u, 0xb1336803u, 0x6a5c6a18u, 0xd10242a0u,
+            0x4294689cu, 0xbc18d202u, 0x47702000u, 0x2301bc11u,
+            0xb89ef7f9u, 0x00000000u,
         };
         const uint32_t cave = 0x7104c5e8u;
         int ok = 1;
@@ -524,6 +532,10 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
         for (unsigned i = 0; ok && i < 22u; i++) {
             ok = sp_word_is(logf, tty, cave + i * 4u, 0u);
             if (!ok) sp_log(logf, "N3 4-chain: sync cave not zero at %u", i);
+        }
+        for (unsigned i = 0; ok && i < 10u; i++) {
+            ok = sp_word_is(logf, tty, 0x7104c640u + i * 4u, 0u);
+            if (!ok) sp_log(logf, "N3 4-chain: trace cave not zero at %u", i);
         }
         if (ok) {
             ok = sp_word_is(logf, tty, 0x7102e0d8u, 0xb6734602u);
@@ -541,6 +553,13 @@ static int sparrow_prepare_on_device(const char *ipc_dir, const char *cfg_path, 
             if (sp_set_word(logf, tty, cave + i * 4u, cfgsync[i]) < 0 ||
                 !sp_word_is(logf, tty, cave + i * 4u, cfgsync[i])) {
                 sp_log(logf, "N3 4-chain: sync cave write failed at %u", i);
+                goto out;
+            }
+        }
+        for (unsigned i = 0; i < 10u; i++) {
+            if (sp_set_word(logf, tty, 0x7104c640u + i * 4u, trace_cave[i]) < 0 ||
+                !sp_word_is(logf, tty, 0x7104c640u + i * 4u, trace_cave[i])) {
+                sp_log(logf, "N3 4-chain: trace cave write failed at %u", i);
                 goto out;
             }
         }
